@@ -633,6 +633,38 @@ lost.
 
 ---
 
+### What step 4 added to the restore design
+
+Three things the implementation established that §6 had left implicit.
+
+**Every operation is idempotent, and recovery depends on it.** A process can die between
+writing a file and recording that it did, so the journal is always allowed to be one
+operation behind reality. Rather than trying to close that window, every operation is safe to
+repeat: deleting an absent path succeeds, writing a file that already holds the target
+content is a no-op. Recovery is then free to redo anything it is unsure about, and a test
+applies the same plan three times asserting an unchanged result.
+
+**`failed` is an unresolved state, not a finished one.** A restore that failed at operation 3
+of 10 left the working tree exactly as half-rewritten as one that was killed; the process
+merely lived long enough to say so. The startup scan therefore looks for `planned`,
+`applying` *and* `failed` — only `applied` and `rolled_back` mean the worktree is somewhere
+the user asked for. `RestoreState` now distinguishes `needs_recovery` (crash states) from
+`is_unresolved` (worktree may be partial), because conflating them meant a failed restore was
+never reported again.
+
+**Rollback is computed as a fresh diff, not by inverting the operation list.** A partially
+applied restore sits somewhere between the pre-image and the target, and an inverted op list
+assumes it knows where. Diffing target → pre-image produces a superset of what is needed,
+which idempotency makes harmless, whereas an under-approximation would leave the worktree
+wrong.
+
+The symlinked-parent guard deserves a note because a string check cannot catch it.
+`RelPath` rejects `..` at construction, but a path whose *parent directory is a symlink* —
+`escape/` pointing outside the worktree, so writing `escape/victim.txt` lands elsewhere —
+passes every textual test. Every intermediate component is therefore verified to be a real
+directory, and there is a test that plants such a link over a real directory and asserts the
+file outside the worktree is untouched.
+
 ### Two security bugs found by the step 3 pipeline tests
 
 Both were in the seam between components, both would have shipped credentials into the
@@ -772,8 +804,13 @@ test suite.
   into `needs_full_scan`. 64 tests including 8 end-to-end pipeline tests that drive real
   filesystem writes through a real watcher into a real git snapshot. **Two security bugs
   found by those pipeline tests — see below.**
-- [ ] **4. Restore**, including crash recovery, with a fault-injection test that kills the
-  process mid-apply and asserts both forward-finish and reverse leave no data lost.
+- [x] **4. Restore**, with crash recovery and a durable SQLite journal. 29 tests. The
+  fault-injection tests kill a **real child process** with `abort()` mid-apply — no
+  unwinding, no destructors, no flush — then drive recovery over whatever survived on disk,
+  in both directions. A separate test aborts at six different points and asserts every file
+  is either wholly the old content or wholly the new one, never torn. Simulating a crash
+  with an error return would have tested the recovery logic while quietly guaranteeing the
+  filesystem was left tidy, which is the part a crash does not guarantee.
 - [ ] **5. MCP server** against the 2026-07-28 revision, with agent-initiated restore
   gated behind MRTR approval.
 - [ ] **6. CLI.** Then stop and use it for a week before writing a single line of UI.

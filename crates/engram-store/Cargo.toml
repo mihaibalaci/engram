@@ -10,6 +10,11 @@ authors.workspace = true
 
 [dependencies]
 engram-core = { workspace = true, features = ["sql"] }
+# The restore journal persists a domain object defined in engram-git (its RestoreJournal
+# trait and Plan/Op types). Persistence living next to the rest of the persistence beats
+# an adapter layer whose only job is to forward calls.
+engram-git.workspace = true
+gix = { version = "0.87.1", default-features = false, features = ["sha1"] }
 # `bundled` compiles SQLite into the binary. Non-negotiable: the daemon ships as a
 # single static binary with nothing to install, and we depend on features (STRICT
 # tables, FTS5) that a system libsqlite3 may predate.
@@ -18,4 +23,5 @@ thiserror = "2.0.17"
 tracing = "0.1.41"
 
 [dev-dependencies]
-tempfile = "3.24.0"
+engram-git = { path = "../engram-git", features = ["testing"] }
+tempfile = "3.27.0"

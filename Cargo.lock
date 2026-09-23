@@ -523,6 +523,8 @@ name = "engram-store"
 version = "0.1.0"
 dependencies = [
  "engram-core",
+ "engram-git",
+ "gix",
  "rusqlite",
  "tempfile",
  "thiserror",

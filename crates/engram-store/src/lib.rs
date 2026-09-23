@@ -13,8 +13,10 @@ pub mod error;
 pub mod migrate;
 pub mod open;
 pub mod queries;
+pub mod restores;
 
 pub use error::{Error, Result};
 pub use migrate::{MIGRATIONS, SCHEMA_VERSION, applied_version, migrate};
 pub use open::{Store, StoreMode};
 pub use queries::{MAX_PAGE_LIMIT, Page, TimelineCursor};
+pub use restores::{InterruptedRestore, SqliteRestoreJournal, find_interrupted, last_applied};

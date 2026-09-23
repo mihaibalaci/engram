@@ -20,9 +20,10 @@ engram undo                      # and that was reversible too
 
 ## Status
 
-**Under construction.** Steps 1-3 of the [build order](docs/DESIGN-PHASE1.md#17-build-order)
-are done: the data model, snapshot capture against real git objects, and the watcher with its
-capture policy. 161 tests. Restore, the MCP server and the CLI are not written yet.
+**Under construction.** Steps 1-4 of the [build order](docs/DESIGN-PHASE1.md#17-build-order)
+are done: the data model, snapshot capture against real git objects, the watcher with its
+capture policy, and restore with crash recovery. 191 tests. The MCP server and the CLI are not
+written yet.
 
 Nothing here is usable as a tool yet — `engram` exits 70 on every command. The daemon can
 create and migrate its index, and the library can capture snapshots.
@@ -51,6 +52,10 @@ This tool writes to your working tree, so the contract is the product:
 - **Every restore is preceded by its own snapshot**, so every restore is undoable. This is
   enforced by a `NOT NULL` in the schema, not by application code that could be refactored
   away.
+- **A crash cannot leave a torn file.** Every write goes to a temporary file inside `.git`,
+  is fsynced, then `rename(2)`d into place, so a reader sees the old content or the new one
+  and never half of either. The fault-injection tests kill a real process mid-restore and
+  check exactly this.
 - **Secrets are default-deny.** Untracked-file capture skips `.env*`, keys, `*.tfstate` and
   friends, and a repo-committed config can only *add* deny rules, never remove a builtin
   one. Every refusal is recorded and surfaced, because letting you believe a restore was
@@ -66,7 +71,7 @@ as well; and `git push --mirror` would publish `refs/engram/*`.
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 161 tests
+cargo test --workspace        # 191 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin engramd       # creates and migrates the index, then exits
 ```
@@ -79,7 +84,7 @@ semantics, and path-casing work; it buys no phase 1 learning.
 ```
 crates/engram-core     domain types; enums mirroring the SQL CHECK constraints
 crates/engram-store    the only module that knows SQL
-crates/engram-git      snapshot against the git object database; restore TODO
+crates/engram-git      snapshot and restore against the git object database
 crates/engram-watch    watching, burst detection, capture policy, secret scan
 crates/engram-intent   MCP server, session adapters, attribution          (attribution done)
 crates/engram-rpc      wire types shared by daemon, CLI, extension, MCP   (scaffold)

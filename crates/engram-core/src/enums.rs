@@ -377,10 +377,25 @@ sql_enum! {
 }
 
 impl RestoreState {
-    /// Whether finding this state at startup means a restore was interrupted.
+    /// Whether this state means the process died before it could record an outcome.
+    ///
+    /// Narrower than [`Self::is_unresolved`]: these are the states only a crash produces,
+    /// because a live process always writes a terminal state before returning.
     #[must_use]
     pub const fn needs_recovery(&self) -> bool {
         matches!(self, Self::Planned | Self::Applying)
+    }
+
+    /// Whether the working tree may still be partially rewritten.
+    ///
+    /// This, not [`Self::needs_recovery`], is what a startup scan must look for. A `Failed`
+    /// restore is not "interrupted" — the process lived long enough to record the failure —
+    /// but it stopped at operation 3 of 10 and left the worktree in exactly the same
+    /// half-applied state as a crash would. Only `Applied` and `RolledBack` mean the
+    /// worktree is somewhere the user asked for.
+    #[must_use]
+    pub const fn is_unresolved(&self) -> bool {
+        matches!(self, Self::Planned | Self::Applying | Self::Failed)
     }
 }
 
@@ -535,5 +550,28 @@ mod tests {
         assert!(RestoreState::Applying.needs_recovery());
         assert!(!RestoreState::Applied.needs_recovery());
         assert!(!RestoreState::RolledBack.needs_recovery());
+        assert!(
+            !RestoreState::Failed.needs_recovery(),
+            "a failed restore was not interrupted: the process recorded the failure"
+        );
+    }
+
+    #[test]
+    fn only_applied_and_rolled_back_leave_the_worktree_resolved() {
+        // What a startup scan must look for. A failed restore stopped part-way and left the
+        // worktree half-rewritten, which needs a decision just as much as a crash does.
+        for s in [
+            RestoreState::Planned,
+            RestoreState::Applying,
+            RestoreState::Failed,
+        ] {
+            assert!(
+                s.is_unresolved(),
+                "{s} leaves the worktree in an unknown state"
+            );
+        }
+        for s in [RestoreState::Applied, RestoreState::RolledBack] {
+            assert!(!s.is_unresolved(), "{s} is somewhere the user asked for");
+        }
     }
 }

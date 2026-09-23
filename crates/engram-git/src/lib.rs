@@ -50,6 +50,7 @@ pub mod error;
 pub mod policy;
 pub mod refs;
 pub mod repo;
+pub mod restore;
 pub mod snapshot;
 pub mod trailers;
 
@@ -61,6 +62,10 @@ pub use entry::{EntryKind, RelPath};
 pub use error::{Error, Result};
 pub use policy::{CaptureAll, CapturePolicy, Decision, DenyList};
 pub use repo::Worktree;
+pub use restore::{
+    Applied, Interrupted, NoFaults, NullJournal, Op, PathFilter, Plan, PlanSummary, Recovery,
+    RestoreJournal, apply, plan, recover,
+};
 pub use snapshot::{CaptureContext, Omission, Snapshot, Snapshotter, changed_set};
 pub use trailers::Trailers;
 
