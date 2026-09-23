@@ -1,0 +1,15 @@
+[package]
+name = "engram-intent"
+description = "Intent capture: MCP server, agent session adapters, and burst attribution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+engram-core.workspace = true
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0.17"
+tracing = "0.1.41"

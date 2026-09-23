@@ -1,0 +1,24 @@
+[package]
+name = "engramd"
+description = "The Engram daemon: owns the index, the snapshot namespace, and the watchers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "engramd"
+path = "src/main.rs"
+
+[dependencies]
+engram-core.workspace = true
+engram-store.workspace = true
+engram-git.workspace = true
+engram-watch.workspace = true
+engram-intent.workspace = true
+engram-rpc.workspace = true
+directories = "6.0.0"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }

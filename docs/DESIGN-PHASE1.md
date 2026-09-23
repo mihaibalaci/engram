@@ -1,0 +1,716 @@
+# Engram — Phase 1 Engineering Design
+
+**Date:** 2026-09-23
+**Status:** Draft for review
+**Parent:** [`DESIGN.md`](../DESIGN.md) — problem framing, prior art, phasing
+**Scope:** the phase 1 slice only — daemon, storage, snapshot/restore, burst detection, MCP, CLI.
+No UI, no blast radius, no GitHub. Those get their own documents.
+
+---
+
+## 1. What phase 1 has to prove
+
+The parent doc makes a bet: the painkiller is restore, not visualisation, and if restore isn't
+magical from a terminal no UI will save it. Phase 1 exists to settle that bet, so it is scoped
+to the narrowest thing that can settle it.
+
+**Acceptance criteria.** A developer finishes an agent session that went subtly wrong. Without
+reading documentation, and in under ten seconds of wall clock:
+
+1. `engram list` shows the session by its prompt, not by a commit sha.
+2. `engram diff <id>` shows what it did.
+3. `engram restore --before <id>` puts the working tree back to before it started.
+4. Every unrelated change made in that window survives, tracked or not.
+5. `engram undo` reverses step 3 exactly.
+6. `git log`, `git status -sb` and the current branch are byte-identical before and after,
+   except for working-tree content.
+
+Criterion 6 is the trust contract. If any of this tool's operations can surprise someone about
+the state of their git repository, nothing else about it matters.
+
+**Non-goals for phase 1.** Symbol graphs, test impact, any UI, GitHub, team sync, Windows,
+JetBrains, and anything that pushes to a remote.
+
+---
+
+## 2. Architecture
+
+```
+  agents / editors                    engramd (one per machine)                 stores
+  ────────────────                    ─────────────────────────                 ──────
+  Claude Code ─┐                     ┌──────────────────────────┐
+  Cursor ──────┤ MCP (stdio)         │  RpcServer  (UDS)        │
+  Kiro ────────┼────────────────────▶│  McpBridge               │      ┌──────────────────┐
+  aider ───────┘                     │                          │─────▶│ SQLite (WAL)     │
+                                     │  RepoActor per worktree  │      │ index + journal  │
+  VS Code ext ─── JSON-RPC ─────────▶│    ├ BurstMachine        │      └──────────────────┘
+                                     │    ├ WorktreeCache       │
+  engram CLI ──── JSON-RPC ─────────▶│    ├ Snapshotter ────────┼──┐   ┌──────────────────┐
+                                     │    └ Restorer            │  └──▶│ git ODB          │
+  session logs ── tail ─────────────▶│  AdapterPool             │      │ refs/engram/*    │
+                                     │  GcWorker                │      └──────────────────┘
+                                     └──────────────────────────┘
+```
+
+Three properties do the work:
+
+**One writer.** `engramd` owns the SQLite file and the `refs/engram/*` namespace. Clients never
+open either; they speak JSON-RPC. This is why a single-writer embedded database is the right
+storage engine rather than a limitation to route around.
+
+**One actor per worktree.** A `RepoActor` is a single Tokio task owning its burst state machine
+and worktree cache outright. No locks, no shared mutable state between repos, and a panic in one
+repo cannot corrupt another. Expensive work (hashing, blob writes) is dispatched to a bounded
+blocking pool; the actor stays responsive.
+
+**Git is the store, SQLite is the index.** Content lives in the repository's own object database
+as ordinary commits, trees and blobs. SQLite holds everything you'd want to query — intents,
+bursts, per-file deltas, the journal — none of which is efficiently answerable by walking trees.
+If Engram is deleted tomorrow, `git log refs/engram/snapshot/*` still works and the data is
+still there.
+
+### Process lifecycle
+
+Launched on demand: the CLI, the extension and the MCP bridge all try to connect to the socket
+and, on `ENOENT`/`ECONNREFUSED`, fork the daemon and retry with backoff. A stale socket is
+detected by `flock` on a sibling lockfile, not by pinging the socket. Idle timeout: the daemon
+exits after 30 minutes with no attached repos, never while a repo is being watched.
+
+### On-disk layout
+
+| Path | Contents |
+|---|---|
+| `$STATE/engram/engram.db` | the index. `$STATE` = `~/Library/Application Support` (macOS), `$XDG_DATA_HOME` (Linux) |
+| `$STATE/engram/daemon.sock` | Unix domain socket. **Must stay under 104 bytes** — macOS `sun_path` limit, and this is a real constraint, not a theoretical one. Measured at 61 bytes on a typical account. Note this rules out the `directories` crate's default reverse-DNS naming, which would spend 11 bytes on `dev.engram.engram` for no benefit |
+| `$STATE/engram/daemon.lock` | `flock` holder, PID + version |
+| `$CONFIG/engram/config.toml` | machine-wide config and policy |
+| `<repo>/engram.toml` | committed, team-shared policy. May only *narrow* capture (see §5) |
+| `<repo>/.git/engram/local.toml` | per-clone overrides, uncommitted |
+| `<repo>/.git/engram/tmp/` | staging for atomic restore writes — same filesystem, so `rename(2)` is atomic |
+
+The index is per machine, not per repository, so `engram list` can answer across repos and so
+state survives `git clean -xfd`. Repos are identified by realpath and re-attached by root commit
+sha when a directory is moved.
+
+---
+
+## 3. Data model
+
+DDL: [`schema/0001_init.sql`](../schema/0001_init.sql). Exercised by
+[`schema/smoke_0001.sql`](../schema/smoke_0001.sql), which doubles as executable documentation of
+the write order.
+
+Four concepts, deliberately distinct:
+
+| | Meaning | Lifetime |
+|---|---|---|
+| **intent** | what a human recognises — "add rate limiting" | spans many bursts |
+| **burst** | one settled group of filesystem writes | seconds |
+| **snapshot** | a git commit capturing the worktree at an instant | permanent until GC |
+| **file_change** | one path's delta within a burst | with its burst |
+
+The common mistake is collapsing intent and snapshot into one object. They have different
+cardinalities (an intent has many snapshots), different confidence (a snapshot is a fact, an
+intent is often an inference), and different privacy weight (a snapshot holds code the user
+already has; an intent holds prompt text they may not want stored at all).
+
+`file_change` is redundant with the git trees on purpose. "What happened to `src/auth.rs` and
+which intent did it" must be one index scan, not a walk over a thousand tree pairs. Measured at
+sub-millisecond for an exact path against 200k rows.
+
+**Measured baseline** (this machine, 100k cache rows / 5k intents / 20k bursts / 200k file changes):
+
+| Query | Time |
+|---|---|
+| persist a 30-path burst | 3 ms |
+| timeline page, 50 newest, with rollups | 4 ms (1 ms LIMIT-first) |
+| cursor page at depth 4000 | 1 ms, flat |
+| per-file history, exact path | < 1 ms |
+| FTS over 5k prompts | 7 ms |
+| cold scan, persist 100k cache rows | 325 ms |
+| **unbounded timeline view over 5k intents** | **138 ms — forbidden, see below** |
+
+Storage is 3 ms of the 100 ms snapshot budget. The hot path is bound by hashing file bytes, so
+optimisation effort belongs there, not in the database.
+
+**One hard rule from that table:** the RPC layer must never select from `timeline_intent`
+without a `LIMIT`. Its rollups are per-row, so cost is linear in rows returned and unbounded
+selects degrade without bound as history grows. Paginate on `started_at < cursor`, never
+`OFFSET`.
+
+---
+
+## 4. Snapshots
+
+### Ref layout
+
+One ref per snapshot: `refs/engram/snapshot/<ulid>`. ULIDs sort lexicographically in time order,
+so the ref listing is chronological for free.
+
+The snapshot commit's **parent is HEAD at capture time**. That link is load-bearing three ways:
+it keeps the base commit permanently reachable so a restore target cannot be GC'd out from under
+us; it makes `git diff refs/engram/snapshot/<id> HEAD` work with stock git; and it means
+deleting one snapshot ref frees exactly that snapshot's objects and nothing else, which is what
+makes retention (§8) tractable.
+
+Rejected alternative: a single linear oplog chain with `refs/engram/oplog` at the tip. It gives
+one GC anchor and a readable `git log`, but ancestors can't be dropped without rewriting every
+descendant commit, which turns routine retention into a history rewrite that invalidates every
+sha stored in SQLite. Ref-per-snapshot trades a larger `packed-refs` file for trivial deletion.
+That's the right trade, and the ref count is bounded by the retention policy anyway.
+
+Commit metadata carries enough to reconstruct everything without the database:
+
+```
+engram: burst 01JB0X8F2K9QWERTYUIOPASDFG
+
+Intent: add rate limiting to the public API
+Intent-Id: 01JI0X8F2K9QWERTYUIOPASDFG
+Kind: burst
+Fidelity: incremental
+Repo-State: clean
+Agent: claude-code/claude-opus-5
+Empty-Dir: src/generated
+Omitted: .env.local (denied_sensitive builtin:dotenv)
+Filters-Bypassed: true
+```
+
+`Empty-Dir` exists because git trees cannot represent empty directories and agents create them.
+Without this trailer, restore silently loses them.
+
+Committer is always `Engram <engram@localhost>`, never the user's git identity — these must be
+unmistakably not the user's commits. Author is the agent when known, so `git log --author` works.
+Author date is burst open, commit date is burst close.
+
+### Incremental tree construction
+
+This is where the sub-second budget is won or lost. Building a tree by walking 100k files costs
+seconds; we need tens of milliseconds.
+
+```
+snapshot(burst) =
+  base   := tree of the previous snapshot            (already in the ODB, nothing to read)
+  paths  := coalesced path set from the burst        (typically 1..50)
+  for each path:
+      stat it
+      cache hit (size, mtime_ns, ctime_ns, ino, dev unchanged, and not racily-clean)?
+          -> reuse cached blob_sha, zero I/O
+      else -> read, hash, write blob if absent, update cache
+  tree   := edit `base`, upserting only those paths  (gix-object tree editor)
+  commit := { tree, parent: HEAD, trailers }
+  ref    := refs/engram/snapshot/<ulid>              (one ref transaction)
+```
+
+Cost is O(changed paths × tree depth), independent of repository size. Unchanged files are free
+*forever*, across branches and commits, because the cache key is stat identity and the dedup key
+is the blob sha — the same insight the parent doc applies to symbol tables in §4.3.
+
+Racily-clean handling is copied from git's index: an entry whose mtime is not strictly older
+than the last scan timestamp cannot be trusted and must be re-hashed. Skipping this is the
+classic source of "the tool lost my edit" bugs.
+
+`fidelity` records which path produced a snapshot. `full` means a complete scan, `incremental`
+means previous-tree-plus-mutations and is therefore only as correct as the watcher was complete.
+A full rescan is forced — and `needs_full_scan` set — on daemon start, HEAD movement, watcher
+overflow, and policy change. A reconciling `boundary` snapshot follows each rescan, so any
+divergence becomes visible rather than silently inherited.
+
+### Filters are bypassed, deliberately
+
+Engram captures **raw working-tree bytes**. No clean filters, no CRLF conversion, no LFS
+smudge/clean. Restore writes those same bytes back, so snapshot→restore is byte-exact, which is
+the property that actually matters.
+
+Consequence: for repositories using `.gitattributes` filters, a snapshot blob may differ from
+what `git add` would have stored for the same file, so `git diff <snapshot> HEAD` can show
+spurious changes. We detect this at capture time and set `filters_bypassed`, and the
+snapshot↔snapshot diffs the product actually shows are unaffected because both sides use the same
+convention. Byte-exact restore beats interoperability with `git checkout` here, but it's a real
+limitation and `engram doctor` should say so on affected repos.
+
+This also happens to sidestep a gitoxide gap: worktree checkout with clean/smudge conversion is
+not implemented there, and we don't need it.
+
+### Entry kinds
+
+| Kind | Handling |
+|---|---|
+| regular file | blob, mode `0100644` / `0100755` |
+| symlink | blob containing the target, mode `0120000`. Never followed |
+| submodule | gitlink, mode `0160000`, commit sha recorded, never recursed. A dirty submodule is an omission, not a silent truncation |
+| fifo, socket, device | omitted, `not_captured_kind` |
+| empty directory | `Empty-Dir` trailer |
+
+---
+
+## 5. Capture policy and secret safety
+
+The parent doc is blunt about this: "your tool copied my AWS keys into git objects" is
+unrecoverable reputationally. So the policy is default-deny and the mechanism is visible.
+
+**Tiers.** `tracked` | `tracked_plus_untracked` (default) | `plus_ignored_allowlist`.
+
+The default captures files git already tracks plus untracked files that are *not* gitignored.
+That covers the gap `doover` exists for — agent-created files git never saw — without wandering
+into `node_modules` and `.env` territory, which is where both the bulk and the secrets live.
+Ignored files require an explicit allowlist.
+
+**Builtin deny rules**, applied to untracked and ignored candidates:
+
+```toml
+[capture]
+tier = "tracked_plus_untracked"
+max_file_bytes = 2_097_152
+secret_scan = true          # newly-seen untracked files under 256 KiB
+
+deny = [
+  ".env", ".env.*", "!.env.example",
+  "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
+  "id_rsa*", "id_ecdsa*", "id_ed25519*",
+  ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+  "**/credentials", "**/.aws/**", "**/.ssh/**",
+  "*.tfstate", "*.tfstate.backup",       # terraform state holds plaintext secrets
+  "**/.terraform/**",
+  "secrets.*", "*secret*.json", "*.sqlite", "*.db",
+  ".git/**", "node_modules/**", "target/**", ".venv/**", "__pycache__/**",
+  "dist/**", "build/**", ".next/**", ".turbo/**",
+]
+```
+
+**Union-only widening.** A repo-committed `engram.toml` may *add* deny rules. It can never
+remove a builtin one. Otherwise a compromised or careless repository config becomes an
+exfiltration vector for everyone who clones it. Precedence for everything else is
+builtin < global < repo < local < CLI flag; for `deny` it is union at every level.
+
+**Secret scan.** Newly-seen untracked files under 256 KiB get a small pattern set — PEM private
+key headers, `AKIA[0-9A-Z]{16}`, `ghp_`/`github_pat_`, `xoxb-`, `sk-`, JWT shape, high-entropy
+assignments. A hit omits the file with reason `secret_scan_hit`. Only on first sight, so the cost
+is bounded and steady-state capture is unaffected.
+
+**Omission is recorded, never silent.** Every refusal writes a `snapshot_omission` row and an
+`Omitted:` commit trailer. A restore from a snapshot with omissions prints what it cannot give
+back, because the failure mode that destroys trust isn't refusing to capture a file — it's
+letting someone believe a restore was complete when it wasn't.
+
+`engram policy explain <path>` prints which rule decided, at which precedence level. Users need
+to be able to interrogate this without reading source.
+
+---
+
+## 6. Restore
+
+### Contract
+
+- Never touches HEAD, branches, the index, the stash, reflog, or any ref outside `refs/engram/*`.
+- Always preceded by its own snapshot. Enforced by `NOT NULL` on
+  `restore.pre_restore_snapshot_id` — the storage layer refuses an un-undoable restore, so no
+  future code path can regress it.
+- Crash-recoverable, never half-applied without a record.
+- Modifies the working tree only.
+
+A consequence worth documenting loudly: after a restore, `git status` shows the restored content
+as uncommitted modifications relative to HEAD. That is correct and intended. The tool moves
+files, the user decides what to do with git.
+
+### Algorithm
+
+```
+restore(target, path_filter):
+  1  guard: refuse if repo_state != clean (merge/rebase/cherry-pick/bisect/am in progress)
+            unless --force. Mid-operation worktrees are not safely rewritable.
+  2  guard: every target path must normalise inside the worktree root. Reject traversal,
+            reject writing through a symlink whose resolved parent escapes the root.
+  3  suspend the watcher for this repo, recording the expected path set
+  4  pre := snapshot(kind=pre_restore, fidelity=full)      -- fail here, abort everything
+  5  plan := diff(current_worktree_tree, target_tree) ∩ path_filter
+            -> ordered ops: mkdir, write, chmod, symlink, delete, rmdir-if-empty
+  6  persist restore + restore_op rows, state=planned, and COMMIT before touching disk
+  7  state := applying
+  8  for each op:  write to .git/engram/tmp/<rand>, fsync, rename(2) into place
+                   mark restore_op applied
+  9  state := applied;  journal restore_commit
+ 10  resume watcher, discard events matching the expected set, force reconcile
+```
+
+Step 6 before step 8 is the whole crash story. If the daemon dies at op 200 of 500, startup finds
+a restore in `applying`, and the op table plus the pre-restore snapshot are enough to either
+finish forward or reverse cleanly. The user is asked which; neither option loses data.
+
+Step 3 and step 10 exist so a restore isn't re-captured as a mysterious unattributed burst,
+which would be both confusing and a slow infinite-ish loop of snapshots.
+
+Per-file writes are atomic via `rename(2)` on the same filesystem. Whole-operation atomicity
+across files is not achievable on a POSIX filesystem, so the design pursues recoverability
+instead of pretending otherwise.
+
+### Surface
+
+| Command | Behaviour |
+|---|---|
+| `engram restore <snapshot>` | whole worktree to that snapshot |
+| `engram restore --before <intent>` | to `intent.before_snapshot_id` — the headline operation |
+| `engram restore <id> --paths <glob>...` | partial. "undo what it did to auth.rs, keep the rest" |
+| `engram restore <id> --dry-run` | print the plan, touch nothing. Default for anything over 200 ops |
+| `engram undo` | reverse the last restore via its pre-image. Itself snapshotted, so undo/redo composes |
+| `engram extract <id> --into <dir>` | materialise a snapshot elsewhere. Zero risk, because the live tree is untouched — the safety valve for "I just want to look" |
+
+`--paths` is not a nicety. Whole-worktree rollback is a blunt instrument and the common real case
+is "the refactor was 80% right".
+
+---
+
+## 7. Burst detection and intent attribution
+
+### Watcher
+
+`notify` per worktree root, with gitignore matching applied **before** debounce accounting so
+`node_modules` floods are dropped at the edge rather than buffered. Never recurse into ignored
+directories: on Linux that's the difference between working and exhausting
+`fs.inotify.max_user_watches`.
+
+`.git/` is excluded from content watching but four paths are watched as *state* signals: `HEAD`,
+`index`, `MERGE_HEAD`, `refs/heads/**`. A git command running is a strong intent boundary.
+
+Platform reality: macOS FSEvents is directory-granular and coalesced, so every event requires a
+`stat` to learn what actually changed, and `kFSEventStreamEventFlagMustScanSubDirs` means events
+were dropped — that flag sets `needs_full_scan` and forces a reconciling scan. Linux inotify
+needs per-directory watches and can hit user limits. Both are handled by the same fallback:
+degrade to a scan, mark fidelity honestly, never pretend.
+
+### Burst state machine
+
+```
+idle ──first qualifying event──▶ open ──quiet 1200ms────────▶ close(quiet)
+                                  │
+                                  ├─120s elapsed───────────▶ close(max_duration) → open continuation
+                                  ├─HEAD/index changed─────▶ close(head_change|index_change)
+                                  ├─MCP checkpoint─────────▶ close(declared)
+                                  └─shutdown───────────────▶ close(shutdown)
+```
+
+Defaults: 1200 ms quiet period, 120 s hard cap. The cap splits a long agent run into a sequence
+of linked bursts (`continues_burst_id`) rather than one opaque blob, which keeps restore
+granularity usable.
+
+**Every burst close takes a snapshot.** That is what makes "before" cheap: the previous burst's
+closing snapshot *is* the pre-state of the next one. No speculative pre-capture needed, and the
+100 ms budget is why this is affordable at all.
+
+### Attribution
+
+| Signal | `attribution` | Confidence |
+|---|---|---|
+| MCP handle passed by the agent | `declared` | 100 |
+| FS writer traced to a known agent pid | `process` | 80 |
+| Agent hook fired around the burst | `hook` | 75 |
+| Session transcript activity overlapped in time | `adapter_window` | 50 |
+| Nothing but timing | `heuristic` | 25 |
+| No signal | `none` | 0 |
+
+Confidence is stored and surfaced. The UI says "likely Claude Code" at 50, not "Claude Code".
+Overclaiming attribution is how a tool like this loses credibility on day one.
+
+Mixed human/agent bursts — the parent doc's open question — are handled at the file level, not
+the burst level: `file_change.origin` distinguishes `editor_save` (the IDE extension reported a
+save) from `fs_write` (a bare filesystem write with no editor event). That's the best
+human-vs-agent discriminator available without kernel tracing, and it is per-path, so a burst
+where someone hand-edited one file mid-session records exactly that. The smoke test exercises
+this case.
+
+### Adapters
+
+Claude Code (`~/.claude/projects/*.jsonl`), Cursor (`state.vscdb`), aider, Cline, Continue.
+Resumable tailing via `adapter_cursor`, with rotation detected by checksumming the first 4 KiB
+rather than trusting inode numbers.
+
+Adapters are **best-effort and must never affect correctness**. `parse_failures` increments, a
+`degraded` status appears in `engram doctor`, and snapshots keep happening. The formats are
+undocumented and will break; the design's response is that nothing load-bearing depends on them.
+Neither `~/.claude` nor Cursor state exists on this machine, so these adapters are currently
+unvalidated — they need a real agent session before anyone believes them.
+
+---
+
+## 8. Retention and GC
+
+Answering the parent doc's first open question. Unbounded `refs/engram/*` growth is a real
+problem, and the policy has to be legible enough that users trust what's being deleted.
+
+| Age | Class | Kept |
+|---|---|---|
+| < 48 h | `hot` | everything |
+| < 14 d | `thin` | intent boundaries: `pre_intent`, last snapshot per intent, all `pre_restore` |
+| < 90 d | `cold` | snapshots referenced by a journal `restore_*` entry, plus pinned |
+| ever | `pinned` | `engram pin <id>` — never collected |
+
+Triggers: a nightly idle sweep, and a per-repo `max_store_bytes` budget (default 2 GiB) that
+forces early thinning with a warning rather than filling someone's disk silently.
+
+GC deletes the ref and the row and records a `gc` journal entry naming what went. It does **not**
+run `git gc` on the user's repository — that's their call, invoked explicitly via
+`engram gc --repack`. Loose objects become unreachable and git's own auto-gc handles them on its
+normal schedule.
+
+**A security consequence that must be documented, not buried.** Because snapshot commits parent
+onto HEAD-at-capture, they keep otherwise-dropped commits reachable. Someone who rewrites history
+to remove a leaked secret will find it still reachable through `refs/engram/*`. That is
+straightforwardly a footgun, and it needs `engram forget --purge <path|commit>` plus a prominent
+mention in the security docs before any external user touches this.
+
+**Second one, same category.** `git push --mirror` and `git push --all` will publish
+`refs/engram/*`, including prompt text and captured untracked files. We cannot prevent this from
+inside the tool, so `engram doctor` must warn when a remote's push refspec or mirror
+configuration would include the namespace.
+
+---
+
+## 9. MCP server
+
+MCP is the guaranteed intent path; adapters are the best-effort one. `engram mcp` is a stdio
+server that is itself a thin client to the daemon, so agents add one command and nothing else.
+
+The current spec revision (2026-07-28) changes the shape of this materially and the design has to
+match it:
+
+- **No `initialize` handshake; the protocol is stateless.** The server cannot rely on session
+  identity to know which intent is open.
+- **Cross-call state uses server-minted handles passed as ordinary tool arguments.** So
+  `intent_begin` returns an `intent_id` that the agent passes to subsequent calls. Fallback for
+  agents that forget: most recent open intent for this repo whose `actor_pid` is in the caller's
+  process ancestry.
+- **`server/discover` is mandatory**, advertising supported versions, capabilities and identity.
+- **`tools/list` must be deterministically ordered** and carry `ttlMs` + `cacheScope`.
+- **Human approval uses the Multi Round-Trip Request pattern** — return
+  `InputRequiredResult` with `inputRequests`, and the client retries with `inputResponses`.
+
+| Tool | Notes |
+|---|---|
+| `engram_intent_begin(title, body?, tags?)` | returns `intent_id`; takes a `pre_intent` snapshot |
+| `engram_intent_end(intent_id, outcome)` | closes; sets `ended_at` |
+| `engram_checkpoint(intent_id?, label?)` | snapshot now; closes the current burst as `declared` |
+| `engram_list_intents(limit, since?)` | paginated, always |
+| `engram_diff(id, path?)` | stat or unified |
+| `engram_restore(...)` | **gated.** Returns `input_required` and requires human approval via MRTR, unless the target snapshot was created within the calling agent's own session *and* config opts in |
+
+That gate is the important line. An agent quietly reverting a developer's work because it decided
+its own earlier edit was better is a nightmare scenario, and MRTR gives us a spec-native way to
+put a human in the loop instead of inventing one. `extract` and `diff` stay ungated — reading is
+safe, writing to someone's working tree is not.
+
+---
+
+## 10. RPC and CLI
+
+JSON-RPC 2.0, newline-delimited, over the Unix socket. One schema, three consumers: CLI,
+extension, MCP bridge. Types are derived from the Rust definitions via `schemars` and emitted as
+TypeScript, so the extension cannot drift from the daemon.
+
+Methods mirror the CLI one-to-one — `repo.attach`, `repo.status`, `intent.list`, `intent.get`,
+`snapshot.list`, `snapshot.diff`, `restore.plan`, `restore.apply`, `restore.undo`,
+`policy.explain`, `gc.run`, `doctor.run`. Every list method is cursor-paginated with a mandatory
+server-clamped limit; §3's measurement is the reason that's a protocol-level rule rather than a
+client convention.
+
+```
+engram init | watch | status | doctor
+engram list [--repo R] [--since T] [--limit N] [--json]
+engram show <id>
+engram diff <id> [--vs <id>] [--path P] [--stat]
+engram restore <id> [--before] [--paths G...] [--dry-run] [--yes]
+engram undo
+engram extract <id> --into DIR
+engram checkpoint [-m MSG]
+engram pin <id> | unpin <id>
+engram policy show | explain PATH
+engram gc [--dry-run] [--repack]
+engram forget --repo R | --purge PATH
+engram mcp          # stdio MCP server
+engram daemon       # foreground, for debugging
+```
+
+Human-readable by default, `--json` on everything. Phase 1 has no UI, so the CLI *is* the
+product and its output quality is a feature, not polish.
+
+---
+
+## 11. Concurrency and resource bounds
+
+The parent doc's warning applies: a dev tool that spins laptop fans gets uninstalled regardless
+of how good its graphs are.
+
+- Tokio multi-threaded runtime; worker threads capped at `min(4, cores)`.
+- Blocking pool for hashing and blob writes capped at `max(1, cores/2)`, with a semaphore so a
+  cold scan can't monopolise the machine.
+- Background threads run at low priority: `QOS_CLASS_UTILITY` on macOS, `nice(+10)` plus
+  `ionice` idle class on Linux. Foreground RPC work is never deprioritised.
+- One writer connection, one `DbWriter` task, batched transactions. Read connections are
+  read-only and concurrent under WAL.
+- Bounded channels everywhere. Overflow sets `needs_full_scan` and degrades to a scan rather
+  than growing memory — the correct failure direction.
+- Budgets: idle RSS < 150 MB with five repos attached, idle CPU < 0.5%, cold scan bounded to
+  50% of one core.
+
+---
+
+## 12. Crates and dependencies
+
+```
+crates/
+  engram-core     domain types, ULIDs, policy engine, errors
+  engram-store    rusqlite, migrations, queries        (the only module that knows SQL)
+  engram-git      gitoxide wrappers: tree build, commit, refs, diff, worktree apply
+  engram-watch    notify + ignore + BurstMachine
+  engram-intent   MCP server, session adapters, attribution
+  engram-rpc      JSON-RPC types (schemars) + UDS transport
+  engramd         daemon binary, supervisor, config
+  engram-cli      `engram` binary, thin client
+```
+
+Verified against gitoxide's current crate status — what we need is supported, with two gaps that
+shape the design:
+
+| Need | Status |
+|---|---|
+| create commit from tree | supported |
+| edit trees efficiently and write back | supported — this is the incremental snapshot primitive |
+| tree↔tree and tree↔worktree diff, rename tracking | supported |
+| loose object streaming write | supported |
+| **reftable ref backend** | **not implemented.** Detect `extensions.refStorage=reftable` at attach and fall back to `git update-ref` via subprocess, or refuse with a clear message. Do not discover this at runtime in a user's repo |
+| **checkout with clean/smudge conversion** | not implemented — and not needed, since §4 bypasses filters by design |
+
+`rmcp`, the official Rust MCP SDK, targets the 2026-07-28 revision. Pin the version at
+implementation time; the protocol moved twice in the last year and this is the fastest-moving
+dependency in the tree.
+
+---
+
+## 13. Performance plan
+
+Budgets from the parent doc, plus the ones phase 1 adds:
+
+| Operation | Target | Where we are |
+|---|---|---|
+| Incremental update after edit burst | < 1 s | storage 3 ms, measured |
+| Snapshot of a typical burst | < 100 ms | storage 3 ms; hashing is the rest, unmeasured |
+| Timeline page | p99 < 200 ms | 4 ms, measured |
+| Cold index, 100k files | minutes, once | 325 ms of DB writes; hashing dominates, unmeasured |
+| Restore, 500 files | < 1 s | unmeasured |
+| Idle RSS, 5 repos | < 150 MB | unmeasured |
+
+Honest status: the storage layer is measured and comfortable. Everything involving actual file
+I/O is projected, not measured, and the projections are the ones that could be wrong. Harness
+before optimisation: `criterion` for tree construction and hashing, plus an end-to-end rig that
+drives synthetic bursts against a cloned linux kernel tree (~80k files) and records
+burst-close→ref-written latency at p50/p99. Wire it into CI on a fixed runner from the first
+week, because a sub-second budget that isn't continuously measured is a sub-second budget you
+have already lost.
+
+---
+
+### Corrections found while implementing the scaffold
+
+Two claims in the draft above were wrong, and are corrected here rather than quietly
+edited, because both were load-bearing.
+
+**ULIDs are not monotonic by default.** The design leans on ULIDs sorting in creation
+order — it is why `refs/engram/snapshot/<ulid>` lists chronologically and why `ORDER BY
+id` is a valid tiebreak. A plain `Ulid::new()` re-rolls 80 random bits per id, so ids
+minted inside the same millisecond sort *randomly*. Closing a burst mints several ids
+that fast, so this was a real defect, not a theoretical one. All ids now come from a
+single process-wide monotonic generator that increments rather than re-rolls within a
+millisecond; the daemon is the only minter, so one generator suffices. There is a
+regression test that mints 512 ids in a tight loop and asserts both numeric and textual
+ordering, and it fails against the naive implementation.
+
+**`PRAGMA journal_mode = WAL` cannot run inside a transaction.** It was originally in
+the migration file, on the reasoning that it is a persistent property and therefore
+belongs beside the DDL. But migrations are transactional, and SQLite refuses the change
+inside one, so the first open failed. WAL now belongs to the connection-open path and
+runs before migrating — otherwise the very first migration writes in rollback-journal
+mode. The schema file carries a comment saying where it went and why, plus a reminder
+that `foreign_keys` is off by default in the `sqlite3` CLI, which makes cascades look
+broken when inspecting by hand.
+
+---
+
+## 14. Recorded decisions
+
+| # | Decision | Rationale |
+|---|---|---|
+| 1 | SQLite, not a server database | Measured: 3 ms of a 100 ms budget. Per-laptop writes are already perfectly sharded across N developers; centralising them converts an embarrassingly parallel workload into a contended one and puts a network hop in the path that must never fail. See #2 for the company-scale need |
+| 2 | `MetadataSink` seam in phase 1, implementations later | Company-scale aggregation is a real requirement but it's a read/analytics workload on ~1% of the row volume (≈15 writes/sec across 500 engineers). It belongs behind a batched, redacted, idempotent push from a durable local buffer — which is what SQLite is. Prompt bodies redacted by default. MySQL or Postgres can implement the sink; nothing local changes |
+| 3 | Ref per snapshot, not an oplog chain | Retention requires dropping old snapshots. In a chain that's a history rewrite invalidating every stored sha |
+| 4 | Snapshot commit parents onto HEAD | Base commit stays reachable; stock git can diff snapshots. Cost: dropped commits stay reachable, needing `forget --purge` (§8) |
+| 5 | Raw worktree bytes, filters bypassed | Byte-exact restore beats `git checkout` interoperability. Also avoids a gitoxide gap |
+| 6 | Snapshot every burst close | Makes "before" free: the previous close is the next burst's pre-state |
+| 7 | Deny rules union-only across config levels | A repo config that could *remove* a builtin deny is an exfiltration vector for everyone who clones it |
+| 8 | Omissions recorded and surfaced, never silent | Believing a restore was complete when it wasn't is worse than being told a file couldn't be captured |
+| 9 | `pre_restore_snapshot_id NOT NULL` | Makes "restores are always undoable" a storage invariant no future code path can regress |
+| 10 | Agent-initiated restore gated behind MRTR approval | An agent silently reverting a developer's work is the worst failure this tool can have |
+| 11 | Per-machine index, not per-repo | Cross-repo queries; survives `git clean -xfd`; repo identity re-attaches after a move |
+| 12 | macOS + Linux only in phase 1 | Windows needs named pipes, different mode/symlink semantics, and path casing work. Real effort, no phase 1 learning |
+
+---
+
+## 15. Open questions from the parent doc
+
+**Retention and GC for `refs/intent/*`** — answered in §8. Tiered decay with pinning, a byte
+budget, and no unprompted `git gc`.
+
+**Should intent be pushed to the remote?** Local-only in phase 1, designed so it needn't stay
+that way: ULID identity, a narrow publishable subset, bodies redacted by default. Publishing is
+decision #2's sink, opt-in per repo. Prompt text is the most privacy-sensitive data this tool
+holds and the default has to reflect that.
+
+**Multi-repo / monorepo boundaries** — phase 1 scopes to the git worktree, with linked worktrees
+as sibling rows sharing an object database. Monorepo project boundaries matter for blast radius,
+which is phase 3; it'll need a `project` table and an `engram.toml` `projects` declaration, and
+that's a migration, not a redesign.
+
+**Attributing a human edit mid-agent-burst** — answered in §7 via per-path
+`file_change.origin`. Editor saves and bare FS writes are distinguishable, confidence is stored
+rather than asserted, and post-hoc burst splitting stays available later.
+
+**Cheap per-test coverage** — unresolved, and phase 1 shouldn't pretend otherwise. It stays a
+labelled heuristic in phase 3. Promoting it to a headline feature requires evidence from at
+least two ecosystems that per-test coverage is obtainable without meaningfully slowing anyone's
+test suite.
+
+---
+
+## 16. Risks
+
+| Risk | Mitigation | Residual |
+|---|---|---|
+| Snapshotting untracked files captures secrets | Default-deny, union-only widening, secret scan on first sight, recorded omissions, `policy explain` | Novel secret shapes get through. Needs review before the first external user |
+| History rewrites don't remove secrets, because `refs/engram/*` keeps them reachable | `engram forget --purge`, documented prominently | Users who don't know to run it |
+| `git push --mirror` publishes prompts and untracked files | `doctor` warns on mirror/push-refspec configs | Cannot be prevented from inside the tool |
+| Agent log formats break | MCP is the guaranteed path; adapters degrade loudly and never affect correctness | Coverage gaps for agents without MCP |
+| Watcher misses events → `incremental` snapshot is wrong | Overflow detection, `needs_full_scan`, boundary snapshots, honest `fidelity` | A window between the miss and the next reconcile |
+| Restore destroys uncommitted work | Mandatory pre-image enforced by schema, planned ops committed before applying, resumable, `--dry-run` default over 200 ops | Non-atomic across files; recoverable, not preventable |
+| Reftable repos | Detect at attach, subprocess fallback or refuse clearly | Falls back to shelling out |
+| Background indexing spins fans | Capped pools, low-priority threads, explicit budgets | Needs continuous measurement to stay true |
+| Nobody wants it | Phase 1 is deliberately UI-free so the painkiller is tested naked, at terminal-speed, before anything is built on top | The parent doc's CodeSee warning stands |
+
+---
+
+## 17. Build order
+
+- [x] **1. Workspace + `engram-store`.** Eight crates, migration 0001 applying to a real
+  file, and a conformance test that drives every `engram-core` enum through the live
+  `CHECK` constraints in both directions — so a variant added without a migration fails
+  the build rather than failing on a user's laptop. `engram-watch`'s burst machine and
+  `engram-intent`'s attribution rule are also done, being pure logic that needs no I/O to
+  test. 44 tests, clippy clean at `-D warnings`.
+- [ ] **2. `engram-git`.** Tree edit + commit + ref transaction, then the incremental
+  snapshot path. **Benchmark against a kernel clone before building anything on top**: the
+  O(changed paths × tree depth) claim is the load-bearing performance assertion in this
+  document and it is currently unmeasured.
+- [ ] **3. `engram-watch` filesystem adapter.** `notify` plus gitignore filtering feeding
+  the existing burst machine. Write the reconcile paths — overflow, `MustScanSubDirs`,
+  inotify limits — at the same time as the happy path, not after.
+- [ ] **4. Restore**, including crash recovery, with a fault-injection test that kills the
+  process mid-apply and asserts both forward-finish and reverse leave no data lost.
+- [ ] **5. MCP server** against the 2026-07-28 revision, with agent-initiated restore
+  gated behind MRTR approval.
+- [ ] **6. CLI.** Then stop and use it for a week before writing a single line of UI.

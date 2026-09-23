@@ -1,0 +1,17 @@
+[package]
+name = "engram-git"
+description = "Snapshot and restore against a git object database, via gitoxide."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+engram-core.workspace = true
+thiserror = "2.0.17"
+tracing = "0.1.41"
+# Dependencies are added in step 2 of docs/DESIGN-PHASE1.md §17, together with the
+# benchmark that validates the incremental tree-build claim. Adding `gix` before
+# there is code to measure would just be an unmeasured guess about the API surface.

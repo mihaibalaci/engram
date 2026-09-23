@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Local scratch. Engram's own state must never be committed.
+/.engram/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json

@@ -1,0 +1,21 @@
+[package]
+name = "engram-store"
+description = "Engram's SQLite index: migrations, connection policy, and the canonical queries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+engram-core = { workspace = true, features = ["sql"] }
+# `bundled` compiles SQLite into the binary. Non-negotiable: the daemon ships as a
+# single static binary with nothing to install, and we depend on features (STRICT
+# tables, FTS5) that a system libsqlite3 may predate.
+rusqlite = { version = "0.40.2", features = ["bundled", "functions", "limits"] }
+thiserror = "2.0.17"
+tracing = "0.1.41"
+
+[dev-dependencies]
+tempfile = "3.24.0"

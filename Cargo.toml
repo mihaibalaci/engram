@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/engram-core",
+    "crates/engram-store",
+    "crates/engram-git",
+    "crates/engram-watch",
+    "crates/engram-intent",
+    "crates/engram-rpc",
+    "crates/engramd",
+    "crates/engram-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+repository = "https://github.com/mihaibalaci/engram"
+authors = ["Mihai Balaci"]
+
+[workspace.dependencies]
+engram-core = { path = "crates/engram-core", version = "0.1.0" }
+engram-store = { path = "crates/engram-store", version = "0.1.0" }
+engram-git = { path = "crates/engram-git", version = "0.1.0" }
+engram-watch = { path = "crates/engram-watch", version = "0.1.0" }
+engram-intent = { path = "crates/engram-intent", version = "0.1.0" }
+engram-rpc = { path = "crates/engram-rpc", version = "0.1.0" }
+
+[profile.release]
+# The daemon runs continuously on a laptop, so size and locality matter more than
+# the last few percent of throughput. LTO plus one codegen unit also cuts the
+# startup cost that every CLI invocation pays.
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+panic = "unwind"
+
+[profile.bench]
+inherits = "release"
+debug = true

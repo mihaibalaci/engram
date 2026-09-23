@@ -1,0 +1,25 @@
+[package]
+name = "engram-core"
+description = "Engram domain types: identifiers, timestamps, and the enums that mirror the SQL schema."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# Enables rusqlite ToSql/FromSql for the domain types. These impls must live here
+# rather than in engram-store: the orphan rule requires either the trait or the
+# type to be local, and in engram-store neither would be.
+sql = ["dep:rusqlite"]
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0.17"
+ulid = { version = "1.2.1", features = ["serde"] }
+rusqlite = { version = "0.40.2", optional = true }
+
+[dev-dependencies]
+serde_json = "1.0.145"
