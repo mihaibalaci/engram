@@ -36,14 +36,33 @@
 //!
 //! # Known gitoxide gaps (verified against its crate status, §12)
 //!
-//! - The **reftable** ref backend is not implemented. Detect
-//!   `extensions.refStorage=reftable` at attach time and fall back to a
-//!   `git update-ref` subprocess, or refuse with a clear message. Do not discover
-//!   this at runtime inside a user's repository.
+//! - The **reftable** ref backend is not implemented. Detected at attach time by
+//!   [`repo::Worktree::check_supported`], so the failure is a clear message rather
+//!   than something discovered mid-snapshot inside a user's repository.
 //! - **Checkout with clean/smudge conversion** is not implemented — and not needed,
 //!   because constraint 2 bypasses filters by design.
 
 #![forbid(unsafe_code)]
+
+pub mod cache;
+pub mod entry;
+pub mod error;
+pub mod policy;
+pub mod refs;
+pub mod repo;
+pub mod snapshot;
+pub mod trailers;
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+
+pub use cache::{BlobCache, CachedBlob, MemoryCache, StatKey};
+pub use entry::{EntryKind, RelPath};
+pub use error::{Error, Result};
+pub use policy::{CaptureAll, CapturePolicy, Decision, DenyList};
+pub use repo::Worktree;
+pub use snapshot::{CaptureContext, Omission, Snapshot, Snapshotter, changed_set};
+pub use trailers::Trailers;
 
 /// Ref namespace this crate is permitted to write. Anything else is a bug.
 pub const REF_NAMESPACE: &str = "refs/engram/";

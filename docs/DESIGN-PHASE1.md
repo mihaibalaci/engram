@@ -588,22 +588,48 @@ dependency in the tree.
 
 Budgets from the parent doc, plus the ones phase 1 adds:
 
-| Operation | Target | Where we are |
+| Operation | Target | Measured |
 |---|---|---|
-| Incremental update after edit burst | < 1 s | storage 3 ms, measured |
-| Snapshot of a typical burst | < 100 ms | storage 3 ms; hashing is the rest, unmeasured |
-| Timeline page | p99 < 200 ms | 4 ms, measured |
-| Cold index, 100k files | minutes, once | 325 ms of DB writes; hashing dominates, unmeasured |
+| Storage: persist a 30-path burst | — | 3 ms |
+| Timeline page, 50 newest | p99 < 200 ms | 4 ms |
+| **Snapshot of a 30-file burst, 1k-file repo** | < 100 ms | **52 ms** |
+| **Snapshot of a 30-file burst, 10k-file repo** | < 100 ms | **70 ms** |
+| **Snapshot of a 30-file burst, 100k-file repo** | < 100 ms | **93 ms** |
+| Cold scan, 100k files | minutes, once | 102 s (≈1 file/ms) |
 | Restore, 500 files | < 1 s | unmeasured |
 | Idle RSS, 5 repos | < 150 MB | unmeasured |
 
-Honest status: the storage layer is measured and comfortable. Everything involving actual file
-I/O is projected, not measured, and the projections are the ones that could be wrong. Harness
-before optimisation: `criterion` for tree construction and hashing, plus an end-to-end rig that
-drives synthetic bursts against a cloned linux kernel tree (~80k files) and records
-burst-close→ref-written latency at p50/p99. Wire it into CI on a fixed runner from the first
-week, because a sub-second budget that isn't continuously measured is a sub-second budget you
-have already lost.
+### The incremental claim is not confirmed
+
+§4 asserts that incremental capture costs O(changed paths × tree depth), *independent of
+repository size*. The benchmark (`crates/engram-git/benches/snapshot.rs`, burst held at 30
+files while the repository grows) does not support that as written:
+
+- It **grows with repository size** — 52 → 70 → 93 ms across 1k → 10k → 100k files. Growth is
+  strongly sub-linear (100× the files for 1.8× the time), so the design's instinct is
+  directionally right, but "independent of repository size" is false and should not be
+  repeated until it is earned.
+- It sits **at the edge of the 100 ms budget** at 100k files, on a fast laptop, with no
+  headroom for a slower machine or a busier one.
+- The **52 ms at 1k files is the more informative number.** A 30-file burst in a small
+  repository should cost single-digit milliseconds. Expensive when tiny, growing slowly, is the
+  signature of fixed per-snapshot overhead rather than tree-size-dependent cost.
+
+Suspects, in the order worth investigating: 30 individual loose-object writes per burst;
+`has_object` lookups against an object database that the benchmark grows as it runs; the commit
+and ref write; and the fact that the current API opens its ODB view per call rather than
+holding one across captures. Likely fixes are batching object writes, reusing a single
+`Repository` handle and ODB view, and deferring the commit write — none of which change the
+data model, so nothing downstream has to be unpicked.
+
+**Status: open.** Step 3 proceeds because the burst machine and watcher do not depend on
+snapshot latency, but this must be resolved before step 4 builds restore on top of it, and
+before any claim about sub-second updates is made in public. The component-level measurement
+(all-cache-hit captures, and cost versus burst size) was started and not finished.
+
+Harness discipline stands: wire these benchmarks into CI on a fixed runner now, because a
+sub-second budget that isn't continuously measured is a sub-second budget you have already
+lost.
 
 ---
 
@@ -702,10 +728,13 @@ test suite.
   the build rather than failing on a user's laptop. `engram-watch`'s burst machine and
   `engram-intent`'s attribution rule are also done, being pure logic that needs no I/O to
   test. 44 tests, clippy clean at `-D warnings`.
-- [ ] **2. `engram-git`.** Tree edit + commit + ref transaction, then the incremental
-  snapshot path. **Benchmark against a kernel clone before building anything on top**: the
-  O(changed paths × tree depth) claim is the load-bearing performance assertion in this
-  document and it is currently unmeasured.
+- [x] **2. `engram-git`.** Full and incremental capture, content-addressed blob dedup,
+  commit and ref writing, capture policy trait, commit trailers. 63 tests. The safety
+  contract is verified against real repositories: snapshotting leaves HEAD, the branch,
+  `git status --porcelain=v2`, the reflog and the index byte-identical, `git fsck --strict`
+  accepts every tree, and no reflog is created under `refs/engram/*` (which would pin
+  objects past retention and defeat GC). **Benchmarked — and the headline claim did not
+  hold; see §13.**
 - [ ] **3. `engram-watch` filesystem adapter.** `notify` plus gitignore filtering feeding
   the existing burst machine. Write the reconcile paths — overflow, `MustScanSubDirs`,
   inotify limits — at the same time as the happy path, not after.

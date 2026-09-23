@@ -8,10 +8,35 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+# Exposes the `testing` module — real temporary git repositories — to integration
+# tests and benchmarks. Not compiled into the daemon.
+testing = ["dep:tempfile"]
+
 [dependencies]
 engram-core.workspace = true
+# Lean feature set on purpose: no network transports, no credentials, no blame/merge.
+# This process runs continuously on a laptop, and every feature is compile time and
+# binary size for a daemon that only ever reads and writes local objects.
+gix = { version = "0.87.1", default-features = false, features = [
+    "max-performance-safe",
+    "sha1",
+    "basic",
+    "excludes",
+    "dirwalk",
+    "attributes",
+    "status",
+] }
 thiserror = "2.0.17"
 tracing = "0.1.41"
-# Dependencies are added in step 2 of docs/DESIGN-PHASE1.md §17, together with the
-# benchmark that validates the incremental tree-build claim. Adding `gix` before
-# there is code to measure would just be an unmeasured guess about the API surface.
+tempfile = { version = "3.27.0", optional = true }
+
+[dev-dependencies]
+engram-git = { path = ".", features = ["testing"] }
+criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support"] }
+tempfile = "3.27.0"
+
+[[bench]]
+name = "snapshot"
+harness = false
