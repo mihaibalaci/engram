@@ -1,6 +1,6 @@
 [package]
 name = "engram-watch"
-description = "Filesystem watching and edit-burst detection."
+description = "Filesystem watching, edit-burst detection, and the capture policy."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,21 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["notify-backend"]
+# The live filesystem watcher. Separable so the burst machine, event translation and
+# policy — which are pure and carry the real logic — can be built and tested without
+# pulling in a platform watcher.
+notify-backend = ["dep:notify"]
+
 [dependencies]
 engram-core.workspace = true
+engram-git.workspace = true
+ignore = "0.4.33"
+notify = { version = "8.2.0", optional = true }
 thiserror = "2.0.17"
 tracing = "0.1.41"
+
+[dev-dependencies]
+engram-git = { path = "../engram-git", features = ["testing"] }
+tempfile = "3.27.0"

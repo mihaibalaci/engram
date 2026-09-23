@@ -633,6 +633,36 @@ lost.
 
 ---
 
+### Two security bugs found by the step 3 pipeline tests
+
+Both were in the seam between components, both would have shipped credentials into the
+object database, and neither was reachable by a unit test of any single module. Recorded
+because the pattern is more instructive than the fixes.
+
+**A reduced `&self` code path that skipped the expensive checks.** `CapturePolicy::decide`
+takes `&self`, but gitignore evaluation and the secret scan need mutable access for their
+caches. The first implementation therefore had `decide` fall back to builtin-deny plus the
+size gate, with a comment reasoning that this was "correct, just slower". It was not
+slower, it was *less safe*: `decide` is the method the snapshotter actually calls, so a full
+scan through it captured gitignored files and credential-bearing source. Fixed by moving the
+caches behind `RefCell` — memoisation of a logically pure function, which is what they are —
+so there is exactly one implementation and `decide` is a projection of it. **The general
+lesson: a "degraded but correct" variant of a security check is a security hole with a
+reassuring comment on it.**
+
+**A memo that cached the wrong thing.** The secret scanner is documented as running on
+first sight only, for cost reasons. It cached *that* a path had been scanned rather than the
+*result*. The pipeline evaluates every path exactly twice — once in the watcher to decide
+capturability, once in the snapshotter to stage it — so the second evaluation found the memo,
+skipped the scan, and wrote the blob. Fixed by caching the verdict: a refusal is sticky
+regardless of later content, and a clean result is keyed on stat identity so a file that
+becomes a secret after first sight is still caught. Both directions fail closed.
+
+`descend` had the same shape of gap — it consulted only the builtin directory list, so a
+full scan would walk into a `node_modules` that was merely gitignored and reject its files
+one at a time, which is exactly the cost §5 says pruning exists to avoid. Now consults
+gitignore too.
+
 ### Corrections found while implementing the scaffold
 
 Two claims in the draft above were wrong, and are corrected here rather than quietly
@@ -735,9 +765,13 @@ test suite.
   accepts every tree, and no reflog is created under `refs/engram/*` (which would pin
   objects past retention and defeat GC). **Benchmarked — and the headline claim did not
   hold; see §13.**
-- [ ] **3. `engram-watch` filesystem adapter.** `notify` plus gitignore filtering feeding
-  the existing burst machine. Write the reconcile paths — overflow, `MustScanSubDirs`,
-  inotify limits — at the same time as the happy path, not after.
+- [x] **3. `engram-watch` filesystem adapter.** `notify` wiring, event translation,
+  gitignore evaluation, the real capture policy, and the content secret scanner, feeding
+  the burst machine from step 1. The reconcile path is in from the start: `notify`'s rescan
+  flag and watch-limit errors both land on a single `Rescan` event, which the daemon turns
+  into `needs_full_scan`. 64 tests including 8 end-to-end pipeline tests that drive real
+  filesystem writes through a real watcher into a real git snapshot. **Two security bugs
+  found by those pipeline tests — see below.**
 - [ ] **4. Restore**, including crash recovery, with a fault-injection test that kills the
   process mid-apply and asserts both forward-finish and reverse leave no data lost.
 - [ ] **5. MCP server** against the 2026-07-28 revision, with agent-initiated restore

@@ -43,6 +43,20 @@ pub trait CapturePolicy {
     fn descend(&self, rel: &RelPath) -> bool;
 }
 
+/// Lets a policy be shared rather than moved into a [`crate::Snapshotter`].
+///
+/// The daemon holds one policy per worktree — it owns the gitignore matchers and the
+/// secret-scan memory, which must survive across captures — so every capture borrowing it
+/// is the normal case, not the exception.
+impl<P: CapturePolicy + ?Sized> CapturePolicy for &P {
+    fn decide(&self, rel: &RelPath, md: &Metadata) -> Decision {
+        (**self).decide(rel, md)
+    }
+    fn descend(&self, rel: &RelPath) -> bool {
+        (**self).descend(rel)
+    }
+}
+
 /// Captures everything. Benchmarks and tests that are not about policy.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CaptureAll;

@@ -20,12 +20,12 @@ engram undo                      # and that was reversible too
 
 ## Status
 
-**Pre-implementation.** Phase 1 is scaffolded: the data model is designed, measured and
-tested, and the pure-logic pieces (burst detection, attribution) are implemented. The
-snapshot and restore engines are not written yet. See the
-[build order](docs/DESIGN-PHASE1.md#17-build-order).
+**Under construction.** Steps 1-3 of the [build order](docs/DESIGN-PHASE1.md#17-build-order)
+are done: the data model, snapshot capture against real git objects, and the watcher with its
+capture policy. 161 tests. Restore, the MCP server and the CLI are not written yet.
 
-Nothing here is usable as a tool yet. `engram` exits 70 on every command.
+Nothing here is usable as a tool yet — `engram` exits 70 on every command. The daemon can
+create and migrate its index, and the library can capture snapshots.
 
 ## Design
 
@@ -66,7 +66,7 @@ as well; and `git push --mirror` would publish `refs/engram/*`.
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 44 tests
+cargo test --workspace        # 161 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin engramd       # creates and migrates the index, then exits
 ```
@@ -79,8 +79,8 @@ semantics, and path-casing work; it buys no phase 1 learning.
 ```
 crates/engram-core     domain types; enums mirroring the SQL CHECK constraints
 crates/engram-store    the only module that knows SQL
-crates/engram-git      snapshot/restore against the git object database   (scaffold)
-crates/engram-watch    burst detection                                    (state machine done)
+crates/engram-git      snapshot against the git object database; restore TODO
+crates/engram-watch    watching, burst detection, capture policy, secret scan
 crates/engram-intent   MCP server, session adapters, attribution          (attribution done)
 crates/engram-rpc      wire types shared by daemon, CLI, extension, MCP   (scaffold)
 crates/engramd         the daemon
