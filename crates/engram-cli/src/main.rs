@@ -137,8 +137,27 @@ enum PolicyCommand {
     Explain { path: String },
 }
 
+mod mcp_backend;
+
 fn main() {
     let cli = Cli::parse();
+
+    // `engram mcp` is real, ahead of the rest of the CLI, because the MCP server is the
+    // guaranteed intent path and agents need something to connect to. Its backend is a client
+    // of the daemon (step 6): the MCP process must never open the index itself, or it becomes
+    // a second writer and breaks the invariant the storage design rests on.
+    if matches!(cli.command, Command::Mcp) {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut server = engram_intent::mcp::Server::new(mcp_backend::DaemonBackend::new());
+        if let Err(e) = engram_intent::mcp::serve(&mut server, stdin.lock(), stdout.lock()) {
+            // stderr, never stdout: a client parses stdout as JSON-RPC, so a diagnostic there
+            // would corrupt the stream and present as a protocol bug.
+            eprintln!("engram mcp: {e}");
+            std::process::exit(74); // EX_IOERR
+        }
+        return;
+    }
 
     let name = match &cli.command {
         Command::Init => "init",

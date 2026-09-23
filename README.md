@@ -20,13 +20,13 @@ engram undo                      # and that was reversible too
 
 ## Status
 
-**Under construction.** Steps 1-4 of the [build order](docs/DESIGN-PHASE1.md#17-build-order)
+**Under construction.** Steps 1-5 of the [build order](docs/DESIGN-PHASE1.md#17-build-order)
 are done: the data model, snapshot capture against real git objects, the watcher with its
-capture policy, and restore with crash recovery. 191 tests. The MCP server and the CLI are not
-written yet.
+capture policy, restore with crash recovery, and the MCP server. 245 tests. The daemon's RPC
+server and the rest of the CLI are not written yet.
 
-Nothing here is usable as a tool yet — `engram` exits 70 on every command. The daemon can
-create and migrate its index, and the library can capture snapshots.
+`engram mcp` speaks MCP 2026-07-28 over stdio today, though its backend has nothing to talk to
+until the daemon serves RPC. Every other `engram` command exits 70.
 
 ## Design
 
@@ -52,6 +52,10 @@ This tool writes to your working tree, so the contract is the product:
 - **Every restore is preceded by its own snapshot**, so every restore is undoable. This is
   enforced by a `NOT NULL` in the schema, not by application code that could be refactored
   away.
+- **An agent cannot restore without a human saying yes.** `engram_restore` over MCP returns a
+  confirmation request first, and the approval is single-use, expires in two minutes, and is
+  bound to a digest of the exact plan — so an approval for one file cannot be redeemed against
+  a plan that rewrites four hundred.
 - **A crash cannot leave a torn file.** Every write goes to a temporary file inside `.git`,
   is fsynced, then `rename(2)`d into place, so a reader sees the old content or the new one
   and never half of either. The fault-injection tests kill a real process mid-restore and
@@ -71,7 +75,7 @@ as well; and `git push --mirror` would publish `refs/engram/*`.
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 191 tests
+cargo test --workspace        # 245 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin engramd       # creates and migrates the index, then exits
 ```
@@ -86,7 +90,7 @@ crates/engram-core     domain types; enums mirroring the SQL CHECK constraints
 crates/engram-store    the only module that knows SQL
 crates/engram-git      snapshot and restore against the git object database
 crates/engram-watch    watching, burst detection, capture policy, secret scan
-crates/engram-intent   MCP server, session adapters, attribution          (attribution done)
+crates/engram-intent   MCP server and attribution; session adapters TODO
 crates/engram-rpc      wire types shared by daemon, CLI, extension, MCP   (scaffold)
 crates/engramd         the daemon
 crates/engram-cli      the `engram` binary

@@ -490,7 +490,8 @@ match it:
 | `engram_checkpoint(intent_id?, label?)` | snapshot now; closes the current burst as `declared` |
 | `engram_list_intents(limit, since?)` | paginated, always |
 | `engram_diff(id, path?)` | stat or unified |
-| `engram_restore(...)` | **gated.** Returns `input_required` and requires human approval via MRTR, unless the target snapshot was created within the calling agent's own session *and* config opts in |
+| `engram_restore_plan(id, ...)` | read-only preview. Never gated — looking is safe |
+| `engram_restore(...)` | **gated.** Returns `input_required` and requires human approval via MRTR |
 
 That gate is the important line. An agent quietly reverting a developer's work because it decided
 its own earlier edit was better is a nightmare scenario, and MRTR gives us a spec-native way to
@@ -811,6 +812,10 @@ test suite.
   is either wholly the old content or wholly the new one, never torn. Simulating a crash
   with an error return would have tested the recovery logic while quietly guaranteeing the
   filesystem was left tidy, which is the part a crash does not guarantee.
-- [ ] **5. MCP server** against the 2026-07-28 revision, with agent-initiated restore
-  gated behind MRTR approval.
+- [x] **5. MCP server** against the 2026-07-28 revision, with agent-initiated restore gated
+  behind MRTR approval. 59 tests, most of them adversarial: trying to skip the prompt, forge a
+  token, replay an approval, and redeem a one-file approval against a 400-file plan. Verified
+  live as a subprocess over stdio. `engram mcp` is wired, with a backend that fails honestly
+  until the daemon's RPC server exists (step 6) — the MCP process must never open the index
+  itself, or it becomes a second writer.
 - [ ] **6. CLI.** Then stop and use it for a week before writing a single line of UI.

@@ -471,7 +471,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "engram-core",
+ "engram-intent",
  "engram-rpc",
+ "serde_json",
 ]
 
 [[package]]
@@ -503,7 +505,9 @@ name = "engram-intent"
 version = "0.1.0"
 dependencies = [
  "engram-core",
+ "getrandom 0.4.3",
  "serde",
+ "serde_json",
  "thiserror",
  "tracing",
 ]

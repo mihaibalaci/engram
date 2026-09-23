@@ -1,8 +1,7 @@
 //! Intent capture and attribution.
 //!
-//! **Status: scaffold**, except [`attribute`], which is the decision rule and is
-//! implemented and tested here because getting it wrong is a credibility problem
-//! rather than a bug. Step 5 of `docs/DESIGN-PHASE1.md` §17 builds the MCP server.
+//! The MCP server is implemented in [`mcp`]. [`attribute`] below is the attribution decision
+//! rule. The session-transcript adapters remain scaffolded.
 //!
 //! # Two paths, deliberately unequal
 //!
@@ -27,8 +26,12 @@
 //!   `InputRequiredResult` with `inputRequests`; the client retries with
 //!   `inputResponses`. This is how agent-initiated restore gets gated without
 //!   inventing an approval mechanism.
+//!
+//! The server lives in [`mcp`]. Only the session adapters remain scaffolded.
 
 #![forbid(unsafe_code)]
+
+pub mod mcp;
 
 use engram_core::Attribution;
 
