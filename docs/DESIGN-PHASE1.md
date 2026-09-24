@@ -605,7 +605,62 @@ Budgets from the parent doc, plus the ones phase 1 adds:
 | Restore, 500 files | < 1 s | unmeasured |
 | Idle RSS, 5 repos | < 150 MB | unmeasured |
 
-### The incremental claim is not confirmed
+### Resolved: the real defect was in the daemon, not the library
+
+The library benchmark had been pointing at the wrong thing. Isolating cost against burst size gave
+a clean answer — **linear at ~3.3 ms per changed file**, with a ~3.5 ms floor:
+
+| burst | 1 file | 30 files | 100 files | 500 files |
+|---|---|---|---|---|
+| time | 6.9 ms | 96 ms | 370 ms | 1.7 s |
+
+That is not tree-size cost, it is loose-object writes: a changed file at depth 4 means writing its
+blob plus the trees on its path, so ~3 objects per file at roughly 1 ms each. There is no fsync in
+gitoxide's loose-object path, so ~1 ms is simply this filesystem's floor for create-plus-rename. The
+growth with repository size in the original table was the benchmark deliberately spreading 30 edits
+across 30 separate directories; a realistic burst touches a handful.
+
+**The defect was elsewhere, and far worse.** `Engine::capture` called `capture_full`
+unconditionally — beneath a comment claiming it chose incrementally — so every burst on a large
+repository triggered a whole-worktree scan and all the incremental machinery built in step 2 went
+unused. On a 100k-file corpus that is 101 seconds per burst. `engram checkpoint` and the pre-image
+before every restore paid the same cost.
+
+Capture now takes one of three paths, and which one is recorded in `fidelity`:
+
+| Condition | Path | Cost |
+|---|---|---|
+| `needs_rescan`, or no base tree | full scan | seconds to minutes, rare |
+| caller names the changed paths | incremental over those paths | ~3.3 ms per file |
+| neither | re-commit the tree already held | microseconds |
+
+The third case is what makes checkpoint and restore usable at scale: between rescans the daemon's
+tree *is* its belief about the worktree, maintained by every burst since attach, so no walk is
+needed. Its correctness is exactly the correctness of the incremental chain, which is why the rescan
+triggers exist and why fidelity is recorded rather than assumed.
+
+One gap that needed closing on the way: a capture can be requested at any moment, including while a
+burst is still open, so re-committing the held tree would have missed edits the watcher had seen but
+not yet settled. For a pre-restore image that means undo restores the wrong thing. `Watched` now
+accumulates a dirty path set as the watcher sees writes, which every capture consumes and which is
+restored on failure so nothing is lost.
+
+**Measured end-to-end through the running daemon**, 20k-file repository
+(`crates/engram-cli/tests/perf.rs`):
+
+| Operation | Budget | Measured |
+|---|---|---|
+| edit burst → snapshot recorded | sub-second capture | 1.38 s wall, of which 1.2 s is the deliberate debounce |
+| `engram checkpoint` | — | 55 ms |
+| restore of 30 files | < 1 s | 304 ms |
+| attach, cold full scan | minutes, once | 10.5 s (≈52 s extrapolated to 100k) |
+
+Budgets met. The remaining honest caveat is that a *large* burst — 500 files — costs about 1.7 s
+of capture, over the sub-second target. Reducing that means writing fewer objects than one blob
+plus its tree path per file, which means packing rather than loose objects, and gitoxide cannot yet
+write a pack index. Recorded as a known limit rather than a plan.
+
+### Superseded: why the original measurement was misleading
 
 §4 asserts that incremental capture costs O(changed paths × tree depth), *independent of
 repository size*. The benchmark (`crates/engram-git/benches/snapshot.rs`, burst held at 30

@@ -26,6 +26,14 @@ pub struct Watched {
     policy: Policy,
     /// Tree of the most recent snapshot, and the base for the next incremental capture.
     last_tree: Mutex<Option<gix::ObjectId>>,
+    /// Paths the watcher has seen written since the last capture.
+    ///
+    /// Kept alongside the burst machine rather than inside it, because a capture can be asked for
+    /// at any moment — `engram checkpoint`, or the pre-image before a restore — including while a
+    /// burst is still open. Without this, such a capture re-commits the previous tree and silently
+    /// misses every edit the watcher has seen but not yet settled, which for a pre-restore image
+    /// means undo restores the wrong thing.
+    dirty: Mutex<std::collections::BTreeSet<String>>,
     /// The declared intent bursts are attributed to, if any.
     open_intent: Mutex<Option<IntentId>>,
     running: AtomicBool,
@@ -49,6 +57,7 @@ impl Watched {
             cache: Mutex::new(MemoryCache::new()),
             policy,
             last_tree: Mutex::new(None),
+            dirty: Mutex::new(std::collections::BTreeSet::new()),
             open_intent: Mutex::new(None),
             running: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
@@ -64,6 +73,31 @@ impl Watched {
     #[must_use]
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    /// Note that a path has changed and has not been captured yet.
+    pub fn mark_dirty(&self, path: &str) {
+        if let Ok(mut g) = self.dirty.lock() {
+            g.insert(path.to_owned());
+        }
+    }
+
+    /// Take the accumulated dirty set, leaving it empty.
+    ///
+    /// Taken rather than read so a capture cannot miss a path: anything arriving after this point
+    /// lands in the next set, and anything in this one is about to be examined.
+    pub fn take_dirty(&self) -> std::collections::BTreeSet<String> {
+        self.dirty
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    /// Put paths back after a failed capture, so they are not lost.
+    pub fn restore_dirty(&self, paths: std::collections::BTreeSet<String>) {
+        if let Ok(mut g) = self.dirty.lock() {
+            g.extend(paths);
+        }
     }
 
     pub fn set_last_tree(&self, tree: gix::ObjectId) {
@@ -113,6 +147,15 @@ impl Watched {
 
     pub fn mark_needs_rescan(&self) {
         self.needs_rescan.store(true, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn needs_rescan(&self) -> bool {
+        self.needs_rescan.load(Ordering::SeqCst)
+    }
+
+    pub fn clear_needs_rescan(&self) {
+        self.needs_rescan.store(false, Ordering::SeqCst);
     }
 
     pub fn stop(&self) {
@@ -191,6 +234,10 @@ fn run(engine: Arc<Engine>, w: Arc<Watched>) {
                 // A restore is rewriting files. Its own effects must not become a burst.
                 WatchEvent::Action(_) | WatchEvent::Rescan if suspended => {}
                 WatchEvent::Action(Action::Write { rel_path, origin }) => {
+                    // Recorded twice on purpose: the burst machine groups it for attribution, and
+                    // the dirty set makes it visible to any capture that happens before the burst
+                    // settles.
+                    w.mark_dirty(&rel_path);
                     machine.handle(
                         Signal::Write {
                             path: rel_path,
@@ -249,11 +296,16 @@ fn settle(engine: &Arc<Engine>, w: &Arc<Watched>, machine: &mut BurstMachine, si
 }
 
 /// Snapshot a settled burst and record it.
+///
+/// The burst's coalesced path set is what makes this incremental: the snapshotter re-hashes only
+/// these paths and carries everything else over from the previous tree. Passing `None` here would
+/// silently turn every burst into a full scan — 101 seconds on a 100k-file repository.
 fn capture_burst(engine: &Arc<Engine>, w: &Arc<Watched>, burst: &engram_watch::ClosedBurst) {
     let before: Option<SnapshotId> = None;
     let intent = w.open_intent();
+    let changed = engram_git::changed_set(burst.paths.keys().map(String::as_str));
 
-    match engine.capture(w, SnapshotKind::Burst, intent, None) {
+    match engine.capture(w, SnapshotKind::Burst, intent, None, Some(&changed)) {
         Ok(snapshot) => {
             tracing::info!(
                 files = burst.paths.len(),

@@ -282,8 +282,14 @@ pub fn daemon_binary() -> PathBuf {
 pub fn ensure_daemon_built() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
+        let mut args = vec!["build", "--quiet", "-p", "engramd"];
+        // Must match the profile this test is running under, or a release test looks in
+        // target/release for a binary that was built into target/debug.
+        if is_release_profile() {
+            args.push("--release");
+        }
         let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-            .args(["build", "--quiet", "-p", "engramd"])
+            .args(&args)
             .current_dir(workspace_root().expect("workspace root"))
             .output()
             .expect("run cargo build -p engramd");
@@ -293,6 +299,13 @@ pub fn ensure_daemon_built() {
             String::from_utf8_lossy(&out.stderr)
         );
     });
+}
+
+/// Whether this test binary was built into a release profile directory.
+fn is_release_profile() -> bool {
+    target_dir()
+        .file_name()
+        .is_some_and(|n| n == "release" || n.to_string_lossy().starts_with("release"))
 }
 
 /// Fail loudly if the daemon binary is missing or predates the code it should be running.
