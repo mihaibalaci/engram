@@ -24,10 +24,10 @@
 //! 4. size gate
 //! 5. secret scan — reads file contents, so it goes last, and only on first sight
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use engram_core::OmissionReason;
 use engram_git::entry::RelPath;
@@ -186,12 +186,17 @@ impl Why {
 
 /// The real capture policy.
 ///
-/// # Why the caches are behind `RefCell`
+/// # Why the caches are behind `Mutex`
 ///
-/// A capture decision is logically a pure function of (path, metadata, config, ignore
-/// state, contents). The gitignore matchers and the set of already-scanned paths are
-/// memoisation of that function, not part of the answer — the textbook case for interior
-/// mutability.
+/// A capture decision is logically a pure function of (path, metadata, config, ignore state,
+/// contents). The gitignore matchers and the remembered scan results are memoisation of that
+/// function, not part of the answer — the textbook case for interior mutability.
+///
+/// `Mutex` rather than `RefCell` because the daemon shares one policy per worktree across
+/// threads: the watch thread evaluates bursts while connection threads serve `policy explain`
+/// and checkpoints. `RefCell` made `Policy` `!Sync` and the daemon would not compile with it,
+/// which is the borrow checker pointing out a real sharing requirement rather than an
+/// inconvenience. Contention is nil — these are microsecond critical sections.
 ///
 /// It is also the safe choice here, and that was learned the hard way. An earlier version
 /// implemented `CapturePolicy::decide` as a reduced `&self` variant that skipped the
@@ -203,7 +208,7 @@ impl Why {
 pub struct Policy {
     config: PolicyConfig,
     root: PathBuf,
-    excludes: RefCell<Excludes>,
+    excludes: Mutex<Excludes>,
     /// Repo-relative paths in the git index. Empty in a repository with no commits, which
     /// is why the default tier still captures untracked files.
     tracked: HashSet<String>,
@@ -214,7 +219,7 @@ pub struct Policy {
     /// watcher to decide capturability, once in the snapshotter to stage it — so the
     /// second evaluation skipped the scan and captured the file. Caught by
     /// `tests/pipeline.rs`.
-    scanned: RefCell<std::collections::HashMap<String, ScanMemo>>,
+    scanned: Mutex<std::collections::HashMap<String, ScanMemo>>,
 }
 
 /// A remembered scan outcome.
@@ -229,6 +234,15 @@ enum ScanMemo {
         pattern: String,
         description: String,
     },
+}
+
+/// Take a lock, recovering from poisoning.
+///
+/// A poisoned policy lock means some other thread panicked mid-evaluation. The cached data is
+/// still structurally sound — it is a memo table — and refusing to capture because of an
+/// unrelated panic would lose a restore point, so the lock is recovered rather than propagated.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Stat identity used to decide whether a `Clean` memo is still valid.
@@ -246,7 +260,10 @@ impl std::fmt::Debug for Policy {
         f.debug_struct("Policy")
             .field("tier", &self.config.tier)
             .field("tracked", &self.tracked.len())
-            .field("scanned", &self.scanned.borrow().len())
+            .field(
+                "scanned",
+                &self.scanned.lock().map(|s| s.len()).unwrap_or(0),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -264,9 +281,9 @@ impl Policy {
         Self {
             config,
             root,
-            excludes: RefCell::new(excludes),
+            excludes: Mutex::new(excludes),
             tracked,
-            scanned: RefCell::new(std::collections::HashMap::new()),
+            scanned: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -277,12 +294,12 @@ impl Policy {
 
     /// Drop cached gitignore matchers, after a `.gitignore` was written.
     pub fn invalidate_excludes(&self) {
-        self.excludes.borrow_mut().invalidate();
+        lock(&self.excludes).invalidate();
     }
 
     /// Forget which paths have been secret-scanned, so a rescan checks them again.
     pub fn reset_scan_memory(&self) {
-        self.scanned.borrow_mut().clear();
+        lock(&self.scanned).clear();
     }
 
     /// Replace the tracked set, after HEAD or the index moved.
@@ -312,7 +329,7 @@ impl Policy {
             match self.config.tier {
                 Tier::Tracked => return Why::DeniedUntrackedByTier,
                 Tier::TrackedPlusUntracked | Tier::PlusIgnoredAllowlist => {
-                    let verdict = self.excludes.borrow_mut().verdict(path, md.is_dir());
+                    let verdict = lock(&self.excludes).verdict(path, md.is_dir());
                     if verdict.is_ignored() {
                         let allowlisted = self.config.tier == Tier::PlusIgnoredAllowlist
                             && self.config.ignored_allowlist.iter().any(|a| a == path);
@@ -341,7 +358,7 @@ impl Policy {
         // user's ability to restore their own repository.
         if self.config.secret_scan && !is_tracked && md.is_file() {
             let identity = scan_identity(md);
-            match self.scanned.borrow().get(path) {
+            match lock(&self.scanned).get(path) {
                 Some(ScanMemo::Refused {
                     pattern,
                     description,
@@ -370,7 +387,7 @@ impl Policy {
                             pattern,
                             description,
                         } => {
-                            self.scanned.borrow_mut().insert(
+                            lock(&self.scanned).insert(
                                 path.to_owned(),
                                 ScanMemo::Refused {
                                     pattern: pattern.to_owned(),
@@ -383,7 +400,7 @@ impl Policy {
                             };
                         }
                         ScanResult::Clean | ScanResult::SkippedBinary => {
-                            self.scanned.borrow_mut().insert(
+                            lock(&self.scanned).insert(
                                 path.to_owned(),
                                 ScanMemo::Clean {
                                     size: identity.0,
@@ -426,7 +443,7 @@ impl CapturePolicy for Policy {
             // Still descend: tracked files can live under any directory, ignored or not.
             return true;
         }
-        !self.excludes.borrow_mut().is_ignored(rel.as_str(), true)
+        !lock(&self.excludes).is_ignored(rel.as_str(), true)
     }
 }
 

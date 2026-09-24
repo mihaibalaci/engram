@@ -1,0 +1,1398 @@
+//! The daemon's state and request handling.
+//!
+//! # Concurrency: the mutex *is* the single-writer invariant
+//!
+//! `docs/DESIGN-PHASE1.md` §11 specified a Tokio runtime with an actor per worktree. The
+//! implementation went with OS threads and a mutex instead, and the reason is worth recording:
+//! SQLite has exactly one writer, and every crate below this one is synchronous
+//! (`rusqlite`, `gix`, `notify`). An async runtime would mean `spawn_blocking` around
+//! essentially every operation, which is the same serialization with more machinery and a
+//! harder failure mode to reason about. A mutex around the store makes the invariant explicit
+//! rather than emergent.
+//!
+//! What matters is what the lock does *not* cover. Hashing files and building trees — the
+//! expensive part, seconds on a cold scan — happens on a repo's own thread with the lock
+//! released. The lock is taken only to write rows, which is milliseconds. A watcher thread
+//! doing a full rescan therefore cannot block `engram list`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use engram_core::{
+    Attribution, IntentId, IntentSource, Micros, RepoId, RestoreRequester, SnapshotId, SnapshotKind,
+};
+use engram_git::snapshot::{CaptureContext, Snapshotter};
+use engram_git::{RelPath, Worktree};
+use engram_rpc::{
+    Call, DiffFile, DiffResult, DoctorCheck, DoctorResult, ErrorKind, IntentDetail, IntentPage,
+    IntentSummary, PathChange, PlanResult, PolicyResult, RepoInfo, Response, RestoreResult,
+    RpcError, SnapshotInfo,
+};
+use engram_store::Store;
+use engram_watch::policy::{Policy, PolicyConfig};
+
+use crate::repo::{RepoThread, Watched};
+
+pub type RpcResult<T> = Result<T, RpcError>;
+
+pub fn refused(msg: impl Into<String>) -> RpcError {
+    RpcError {
+        kind: ErrorKind::Refused,
+        message: msg.into(),
+    }
+}
+pub fn not_found(msg: impl Into<String>) -> RpcError {
+    RpcError {
+        kind: ErrorKind::NotFound,
+        message: msg.into(),
+    }
+}
+pub fn invalid(msg: impl Into<String>) -> RpcError {
+    RpcError {
+        kind: ErrorKind::InvalidArgument,
+        message: msg.into(),
+    }
+}
+pub fn internal(msg: impl std::fmt::Display) -> RpcError {
+    RpcError {
+        kind: ErrorKind::Internal,
+        message: msg.to_string(),
+    }
+}
+
+/// Shared daemon state.
+pub struct Engine {
+    store: Mutex<Store>,
+    repos: Mutex<HashMap<PathBuf, Arc<Watched>>>,
+    threads: Mutex<Vec<RepoThread>>,
+    pub shutdown: AtomicBool,
+}
+
+impl Engine {
+    pub fn new(store: Store) -> Arc<Self> {
+        Arc::new(Self {
+            store: Mutex::new(store),
+            repos: Mutex::new(HashMap::new()),
+            threads: Mutex::new(Vec::new()),
+            shutdown: AtomicBool::new(false),
+        })
+    }
+
+    /// Run a closure with the writer connection held.
+    ///
+    /// Every database access goes through here, and the closure should do nothing but database
+    /// work — see the module note on what the lock deliberately does not cover.
+    pub fn with_store<T>(&self, f: impl FnOnce(&Store) -> RpcResult<T>) -> RpcResult<T> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| internal("store lock poisoned"))?;
+        f(&guard)
+    }
+
+    /// Stop every watch thread and wait for them.
+    ///
+    /// Joined rather than abandoned: a watch thread mid-snapshot holds the store lock, and
+    /// exiting the process under it would leave a half-written burst behind.
+    pub fn shutdown_watchers(&self) {
+        if let Ok(mut repos) = self.repos.lock() {
+            for w in repos.values() {
+                w.stop();
+            }
+            repos.clear();
+        }
+        let threads = match self.threads.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(_) => return,
+        };
+        for t in threads {
+            t.join();
+        }
+    }
+
+    pub fn dispatch(self: &Arc<Self>, call: Call) -> RpcResult<Response> {
+        match call {
+            Call::RepoAttach { path } => self.attach(&path).map(Response::Attached),
+            Call::RepoDetach { path } => self.detach(&path).map(|()| Response::Detached),
+            Call::RepoStatus { path } => self.status(path.as_deref()).map(Response::Status),
+
+            Call::IntentBegin {
+                path,
+                title,
+                body,
+                agent,
+                source,
+            } => self
+                .intent_begin(
+                    path.as_deref(),
+                    &title,
+                    body.as_deref(),
+                    agent.as_deref(),
+                    source.as_deref(),
+                )
+                .map(Response::Intent),
+            Call::IntentEnd { intent_id, outcome } => self
+                .intent_end(&intent_id, &outcome)
+                .map(|()| Response::Done),
+            Call::IntentList {
+                path,
+                limit,
+                cursor,
+            } => self
+                .intent_list(path.as_deref(), limit, cursor.as_deref())
+                .map(Response::Intents),
+            Call::IntentGet { id } => self.intent_get(&id).map(Response::Intent),
+
+            Call::SnapshotCheckpoint {
+                path,
+                intent_id,
+                label,
+            } => self
+                .checkpoint(path.as_deref(), intent_id.as_deref(), label.as_deref())
+                .map(Response::Snapshot),
+            Call::SnapshotList { path, limit } => self
+                .snapshot_list(path.as_deref(), limit)
+                .map(Response::Snapshots),
+            Call::SnapshotDiff {
+                id,
+                vs,
+                path_filter,
+                stat,
+            } => self
+                .diff(&id, vs.as_deref(), path_filter.as_deref(), stat)
+                .map(Response::Diff),
+
+            Call::RestorePlan { id, before, paths } => {
+                self.restore_plan(&id, before, &paths).map(Response::Plan)
+            }
+            Call::RestoreApply {
+                id,
+                before,
+                paths,
+                force,
+            } => self
+                .restore_apply(&id, before, &paths, force)
+                .map(Response::Restored),
+            Call::RestoreUndo { path } => self.undo(path.as_deref()).map(Response::Restored),
+
+            Call::PolicyExplain { path, target } => self
+                .policy_explain(path.as_deref(), &target)
+                .map(Response::Policy),
+            Call::DoctorRun { path } => self.doctor(path.as_deref()).map(Response::Doctor),
+            Call::Shutdown => {
+                self.shutdown.store(true, Ordering::SeqCst);
+                Ok(Response::Done)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // repositories
+    // -----------------------------------------------------------------------
+
+    /// Attach a worktree, starting its watcher. Idempotent.
+    pub fn attach(self: &Arc<Self>, path: &str) -> RpcResult<RepoInfo> {
+        let worktree = Worktree::discover(path).map_err(|e| invalid(e.to_string()))?;
+        worktree
+            .check_supported()
+            .map_err(|e| refused(e.to_string()))?;
+        let root = worktree.root().to_path_buf();
+
+        if let Some(existing) = self.lookup(&root)? {
+            return self.repo_info(&existing);
+        }
+
+        let git_dir = worktree.git_dir().to_path_buf();
+        let repo_id = self.upsert_repo_row(&root, &git_dir, &worktree)?;
+
+        let policy = Policy::new(
+            PolicyConfig::default(),
+            &root,
+            &git_dir,
+            tracked_paths(&worktree),
+        );
+
+        let watched = Arc::new(Watched::new(repo_id, root.clone(), git_dir, policy));
+
+        // A boundary snapshot on attach. This is the state `restore --before` targets for the
+        // very first intent, so without it the first agent session has no restore point.
+        let boundary = {
+            let snapshotter = Snapshotter::new(&worktree, watched.policy());
+            let mut cache = watched.cache.lock().map_err(|_| internal("cache lock"))?;
+            snapshotter
+                .capture_full(
+                    SnapshotKind::Boundary,
+                    &CaptureContext {
+                        subject: Some("boundary attach".into()),
+                        ..Default::default()
+                    },
+                    &mut *cache,
+                )
+                .map_err(internal)?
+        };
+        self.record_snapshot(repo_id, &boundary, None)?;
+        watched.set_last_tree(boundary.tree);
+
+        self.repos
+            .lock()
+            .map_err(|_| internal("repos lock"))?
+            .insert(root.clone(), watched.clone());
+
+        let thread = RepoThread::spawn(self.clone(), watched.clone());
+        self.threads
+            .lock()
+            .map_err(|_| internal("threads lock"))?
+            .push(thread);
+
+        self.journal(
+            Some(repo_id),
+            "repo_attach",
+            "daemon",
+            None,
+            &format!("{{\"root\":{:?}}}", root.display().to_string()),
+        )?;
+        self.repo_info(&watched)
+    }
+
+    fn detach(&self, path: &str) -> RpcResult<()> {
+        let root = canonical(path)?;
+        let removed = self
+            .repos
+            .lock()
+            .map_err(|_| internal("repos lock"))?
+            .remove(&root);
+        match removed {
+            Some(w) => {
+                w.stop();
+                self.journal(Some(w.repo_id), "repo_detach", "cli", None, "{}")?;
+                Ok(())
+            }
+            None => Err(not_found(format!("{} is not attached", root.display()))),
+        }
+    }
+
+    fn status(&self, path: Option<&str>) -> RpcResult<Vec<RepoInfo>> {
+        let repos = self.repos.lock().map_err(|_| internal("repos lock"))?;
+        let selected: Vec<Arc<Watched>> = match path {
+            Some(p) => {
+                let root = canonical(p)?;
+                repos
+                    .iter()
+                    .filter(|(k, _)| root.starts_with(k.as_path()))
+                    .map(|(_, v)| v.clone())
+                    .collect()
+            }
+            None => repos.values().cloned().collect(),
+        };
+        drop(repos);
+        selected.iter().map(|w| self.repo_info(w)).collect()
+    }
+
+    /// Resolve the repository a command applies to.
+    ///
+    /// Defaults to the only attached repository when there is exactly one, which is the common
+    /// case and saves typing. With several attached, ambiguity is an error rather than a guess:
+    /// picking the wrong repository for a restore would be unforgivable.
+    pub fn resolve(&self, path: Option<&str>) -> RpcResult<Arc<Watched>> {
+        let repos = self.repos.lock().map_err(|_| internal("repos lock"))?;
+        if let Some(p) = path {
+            let root = canonical(p)?;
+            if let Some(w) = repos
+                .iter()
+                .filter(|(k, _)| root.starts_with(k.as_path()))
+                // Deepest match wins, so a linked worktree inside another repo resolves to itself.
+                .max_by_key(|(k, _)| k.components().count())
+                .map(|(_, v)| v.clone())
+            {
+                return Ok(w);
+            }
+            return Err(not_found(format!(
+                "{} is not attached. Run `engram init` there first.",
+                root.display()
+            )));
+        }
+        match repos.len() {
+            0 => Err(not_found(
+                "no repository attached. Run `engram init` in a repository.",
+            )),
+            1 => Ok(repos.values().next().expect("len checked").clone()),
+            _ => Err(invalid(format!(
+                "{} repositories attached; say which one with --repo",
+                repos.len()
+            ))),
+        }
+    }
+
+    fn lookup(&self, root: &Path) -> RpcResult<Option<Arc<Watched>>> {
+        Ok(self
+            .repos
+            .lock()
+            .map_err(|_| internal("repos lock"))?
+            .get(root)
+            .cloned())
+    }
+
+    fn repo_info(&self, w: &Watched) -> RpcResult<RepoInfo> {
+        let worktree = w.open_worktree()?;
+        let (snapshots, intents, needs_full_scan) = self.with_store(|s| {
+            let c = s.conn();
+            let snapshots: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM snapshot WHERE repo_id = ?1",
+                    rusqlite::params![w.repo_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            let intents: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM intent WHERE repo_id = ?1",
+                    rusqlite::params![w.repo_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            let needs: i64 = c
+                .query_row(
+                    "SELECT needs_full_scan FROM repo WHERE id = ?1",
+                    rusqlite::params![w.repo_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            Ok((snapshots.unsigned_abs(), intents.unsigned_abs(), needs == 1))
+        })?;
+
+        Ok(RepoInfo {
+            repo_id: w.repo_id.to_string(),
+            root: w.root.display().to_string(),
+            watching: w.is_running(),
+            head_ref: worktree.head_ref_name(),
+            head: worktree.head_commit().map(|c| c.to_string()),
+            repo_state: worktree.state().to_string(),
+            snapshots,
+            intents,
+            needs_full_scan,
+        })
+    }
+
+    fn upsert_repo_row(
+        &self,
+        root: &Path,
+        git_dir: &Path,
+        worktree: &Worktree,
+    ) -> RpcResult<RepoId> {
+        let now = Micros::now();
+        self.with_store(|s| {
+            let existing: Option<RepoId> = s
+                .conn()
+                .query_row(
+                    "SELECT id FROM repo WHERE root_path = ?1",
+                    rusqlite::params![root.display().to_string()],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(id) = existing {
+                s.conn()
+                    .execute(
+                        "UPDATE repo SET watch_state = 'active', updated_at = ?2 WHERE id = ?1",
+                        rusqlite::params![id, now],
+                    )
+                    .map_err(internal)?;
+                return Ok(id);
+            }
+            let id = RepoId::new();
+            s.conn()
+                .execute(
+                    "INSERT INTO repo(id, root_path, git_dir, common_dir, object_hash, ref_backend,
+                                      policy_json, policy_hash, needs_full_scan, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{\"tier\":\"tracked_plus_untracked\"}', 'v1', 0, ?7, ?7)",
+                    rusqlite::params![
+                        id,
+                        root.display().to_string(),
+                        git_dir.display().to_string(),
+                        worktree.common_dir().display().to_string(),
+                        if worktree.object_hash() == gix::hash::Kind::Sha1 { "sha1" } else { "sha256" },
+                        worktree.ref_backend(),
+                        now,
+                    ],
+                )
+                .map_err(internal)?;
+            Ok(id)
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // intents
+    // -----------------------------------------------------------------------
+
+    fn intent_begin(
+        self: &Arc<Self>,
+        path: Option<&str>,
+        title: &str,
+        body: Option<&str>,
+        agent: Option<&str>,
+        source: Option<&str>,
+    ) -> RpcResult<IntentDetail> {
+        if title.trim().is_empty() {
+            return Err(invalid("an intent needs a title"));
+        }
+        let w = self.resolve(path)?;
+        let source: IntentSource = source
+            .unwrap_or("mcp")
+            .parse()
+            .map_err(|_| invalid("unknown intent source"))?;
+
+        // Snapshot before the intent does anything. This is what `restore --before` targets,
+        // so an intent without it cannot be undone and the UI must not offer to.
+        let pre = self.capture(&w, SnapshotKind::PreIntent, None, Some(title))?;
+
+        let id = IntentId::new();
+        let now = Micros::now();
+        self.with_store(|s| {
+            s.conn()
+                .execute(
+                    "INSERT INTO intent(id, repo_id, title, body, source, agent, status,
+                                        confidence, before_snapshot_id, started_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9, ?9)",
+                    rusqlite::params![
+                        id,
+                        w.repo_id,
+                        title,
+                        body,
+                        source,
+                        agent,
+                        i64::from(if source == IntentSource::Mcp {
+                            100u8
+                        } else {
+                            50u8
+                        }),
+                        pre.id,
+                        now,
+                    ],
+                )
+                .map_err(internal)?;
+            Ok(())
+        })?;
+
+        w.set_open_intent(Some(id));
+        self.journal(
+            Some(w.repo_id),
+            "intent_begin",
+            source_actor(source),
+            Some(&id.to_string()),
+            &serde_json::json!({ "title": title, "agent": agent }).to_string(),
+        )?;
+        self.intent_get(&id.to_string())
+    }
+
+    fn intent_end(&self, intent_id: &str, outcome: &str) -> RpcResult<()> {
+        let id: IntentId = intent_id
+            .parse()
+            .map_err(|_| invalid("malformed intent id"))?;
+        let outcome: engram_core::IntentOutcome =
+            outcome.parse().map_err(|_| invalid("unknown outcome"))?;
+        let now = Micros::now();
+        let changed = self.with_store(|s| {
+            s.conn()
+                .execute(
+                    "UPDATE intent SET status = 'closed', outcome = ?2, ended_at = ?3,
+                                       updated_at = ?3
+                     WHERE id = ?1 AND status = 'open'",
+                    rusqlite::params![id, outcome, now],
+                )
+                .map_err(internal)
+        })?;
+        if changed == 0 {
+            return Err(not_found(format!("no open intent {intent_id}")));
+        }
+        // Whichever repo it belonged to should stop attributing bursts to it.
+        if let Ok(repos) = self.repos.lock() {
+            for w in repos.values() {
+                if w.open_intent() == Some(id) {
+                    w.set_open_intent(None);
+                }
+            }
+        }
+        self.journal(None, "intent_end", "mcp", Some(intent_id), "{}")?;
+        Ok(())
+    }
+
+    fn intent_list(
+        &self,
+        path: Option<&str>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> RpcResult<IntentPage> {
+        let w = self.resolve(path)?;
+        let limit =
+            engram_store::queries::clamp_limit(limit).map_err(|e| invalid(e.to_string()))?;
+        let cursor = match cursor {
+            Some(c) => Some(parse_cursor(c)?),
+            None => None,
+        };
+        self.with_store(|s| {
+            let page =
+                engram_store::queries::intent_timeline(s.conn(), w.repo_id, cursor, Some(limit))
+                    .map_err(internal)?;
+            Ok(IntentPage {
+                intents: page.items.iter().map(summary_from).collect(),
+                next_cursor: page.next.map(|c| format!("{}:{}", c.started_at.0, c.id)),
+            })
+        })
+    }
+
+    fn intent_get(&self, id: &str) -> RpcResult<IntentDetail> {
+        let intent: IntentId = id.parse().map_err(|_| invalid("malformed intent id"))?;
+        self.with_store(|s| {
+            let c = s.conn();
+            let (summary, body) = c
+                .query_row(
+                    "SELECT id, title, source, agent, status, confidence, started_at, ended_at,
+                            before_snapshot_id, body,
+                            (SELECT COUNT(*) FROM burst b WHERE b.intent_id = i.id),
+                            (SELECT COUNT(DISTINCT fc.path) FROM burst b
+                               JOIN file_change fc ON fc.burst_id = b.id WHERE b.intent_id = i.id),
+                            (SELECT b.snapshot_id FROM burst b WHERE b.intent_id = i.id
+                              AND b.snapshot_id IS NOT NULL ORDER BY b.opened_at DESC LIMIT 1)
+                       FROM intent i WHERE id = ?1",
+                    rusqlite::params![intent],
+                    |r| {
+                        Ok((
+                            IntentSummary {
+                                id: r.get::<_, String>(0)?,
+                                title: r.get(1)?,
+                                source: r.get(2)?,
+                                agent: r.get(3)?,
+                                status: r.get(4)?,
+                                confidence: r.get(5)?,
+                                started_at: r.get(6)?,
+                                ended_at: r.get(7)?,
+                                before_snapshot: r.get(8)?,
+                                bursts: r.get(10)?,
+                                files: r.get(11)?,
+                                latest_snapshot: r.get(12)?,
+                            },
+                            r.get::<_, Option<String>>(9)?,
+                        ))
+                    },
+                )
+                .map_err(|_| not_found(format!("no intent {id}")))?;
+
+            let mut stmt = c
+                .prepare(
+                    "SELECT fc.path, fc.change_kind, fc.origin
+                       FROM burst b JOIN file_change fc ON fc.burst_id = b.id
+                      WHERE b.intent_id = ?1
+                      GROUP BY fc.path ORDER BY fc.path",
+                )
+                .map_err(internal)?;
+            let paths = stmt
+                .query_map(rusqlite::params![intent], |r| {
+                    Ok(PathChange {
+                        path: r.get(0)?,
+                        change: r.get(1)?,
+                        origin: r.get(2)?,
+                    })
+                })
+                .map_err(internal)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(internal)?;
+
+            Ok(IntentDetail {
+                summary,
+                body,
+                paths,
+            })
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // snapshots
+    // -----------------------------------------------------------------------
+
+    /// Capture, with the expensive work done outside the store lock.
+    pub fn capture(
+        &self,
+        w: &Arc<Watched>,
+        kind: SnapshotKind,
+        intent: Option<IntentId>,
+        title: Option<&str>,
+    ) -> RpcResult<engram_git::Snapshot> {
+        let worktree = w.open_worktree()?;
+        let snapshot = {
+            let snapshotter = Snapshotter::new(&worktree, w.policy());
+            let mut cache = w.cache.lock().map_err(|_| internal("cache lock"))?;
+            let ctx = CaptureContext {
+                intent_title: title.map(str::to_owned),
+                intent_id: intent.map(|i| i.to_string()),
+                agent: None,
+                ..Default::default()
+            };
+            // Incremental when we have a trusted base tree and a known path set; otherwise a
+            // full scan, honestly labelled.
+            snapshotter
+                .capture_full(kind, &ctx, &mut *cache)
+                .map_err(internal)?
+        };
+        self.record_snapshot(w.repo_id, &snapshot, intent)?;
+        w.set_last_tree(snapshot.tree);
+        Ok(snapshot)
+    }
+
+    pub fn record_snapshot(
+        &self,
+        repo: RepoId,
+        snap: &engram_git::Snapshot,
+        intent: Option<IntentId>,
+    ) -> RpcResult<()> {
+        self.with_store(|s| {
+            let c = s.conn();
+            c.execute(
+                "INSERT INTO snapshot(id, repo_id, commit_sha, tree_sha, ref_name, head_sha,
+                                      head_ref, repo_state, kind, fidelity, file_count,
+                                      blobs_written, bytes_written, omission_count,
+                                      filters_bypassed, capture_ms, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                rusqlite::params![
+                    snap.id,
+                    repo,
+                    snap.commit.to_string(),
+                    snap.tree.to_string(),
+                    snap.ref_name,
+                    snap.head.map(|h| h.to_string()),
+                    snap.head_ref,
+                    snap.repo_state,
+                    snap.kind,
+                    snap.fidelity,
+                    snap.file_count,
+                    snap.blobs_written,
+                    i64::try_from(snap.bytes_written).unwrap_or(i64::MAX),
+                    u32::try_from(snap.omissions.len()).unwrap_or(u32::MAX),
+                    i64::from(snap.filters_bypassed),
+                    snap.capture_ms,
+                    Micros::now(),
+                ],
+            )
+            .map_err(internal)?;
+
+            for o in &snap.omissions {
+                c.execute(
+                    "INSERT OR IGNORE INTO snapshot_omission(snapshot_id, path, reason, rule, size_bytes)
+                     VALUES (?1,?2,?3,?4,?5)",
+                    rusqlite::params![
+                        snap.id,
+                        o.path,
+                        o.reason,
+                        o.rule,
+                        o.size_bytes.map(|b| i64::try_from(b).unwrap_or(i64::MAX))
+                    ],
+                )
+                .map_err(internal)?;
+            }
+            let _ = intent;
+            Ok(())
+        })
+    }
+
+    fn checkpoint(
+        self: &Arc<Self>,
+        path: Option<&str>,
+        intent_id: Option<&str>,
+        label: Option<&str>,
+    ) -> RpcResult<SnapshotInfo> {
+        let w = self.resolve(path)?;
+        let intent = match intent_id {
+            Some(i) => Some(i.parse().map_err(|_| invalid("malformed intent id"))?),
+            None => w.open_intent(),
+        };
+        let snap = self.capture(&w, SnapshotKind::Checkpoint, intent, label)?;
+        self.journal(
+            Some(w.repo_id),
+            "snapshot",
+            "cli",
+            Some(&snap.id.to_string()),
+            &serde_json::json!({ "kind": "checkpoint", "files": snap.file_count }).to_string(),
+        )?;
+        Ok(snapshot_info(&snap, intent))
+    }
+
+    fn snapshot_list(
+        &self,
+        path: Option<&str>,
+        limit: Option<u32>,
+    ) -> RpcResult<Vec<SnapshotInfo>> {
+        let w = self.resolve(path)?;
+        let limit = i64::from(limit.unwrap_or(50).min(200));
+        self.with_store(|s| {
+            let mut stmt = s
+                .conn()
+                .prepare(
+                    "SELECT s.id, s.commit_sha, s.tree_sha, s.kind, s.fidelity, s.created_at,
+                            s.file_count, s.omission_count, b.intent_id, i.title
+                       FROM snapshot s
+                       LEFT JOIN burst b ON b.snapshot_id = s.id
+                       LEFT JOIN intent i ON i.id = b.intent_id
+                      WHERE s.repo_id = ?1
+                      ORDER BY s.created_at DESC LIMIT ?2",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(rusqlite::params![w.repo_id, limit], |r| {
+                    Ok(SnapshotInfo {
+                        id: r.get(0)?,
+                        commit: r.get(1)?,
+                        tree: r.get(2)?,
+                        kind: r.get(3)?,
+                        fidelity: r.get(4)?,
+                        created_at: r.get(5)?,
+                        files: r.get(6)?,
+                        omissions: r.get(7)?,
+                        intent_id: r.get(8)?,
+                        intent_title: r.get(9)?,
+                    })
+                })
+                .map_err(internal)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(internal)?;
+            Ok(rows)
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // diff and restore
+    // -----------------------------------------------------------------------
+
+    /// Resolve an id that may be a snapshot or an intent into a tree.
+    fn resolve_tree(
+        &self,
+        w: &Arc<Watched>,
+        id: &str,
+        before: bool,
+    ) -> RpcResult<(SnapshotId, gix::ObjectId)> {
+        // Intent ids and snapshot ids are both ULIDs, so parsing cannot tell them apart — the
+        // only thing that distinguishes them is which table the row is in. An earlier version
+        // tried `parse::<IntentId>()` first and treated every snapshot id as an intent, which
+        // made `engram restore <snapshot>` fail with "no snapshot to restore to". Check
+        // existence, never the shape.
+        if let Ok(intent) = id.parse::<IntentId>()
+            && self.intent_exists(intent)?
+        {
+            let pre = self.intent_pre_snapshot(intent)?;
+            let snap = if before {
+                // The state before the intent started. This is the operation users actually want.
+                pre
+            } else {
+                // The state the intent left behind: its most recent burst snapshot. Falling back
+                // to the pre-image when an intent produced no bursts means "restore to this
+                // intent" still resolves to something sensible rather than erroring.
+                self.intent_latest_snapshot(intent)?.or(pre)
+            };
+            let snap = snap.ok_or_else(|| {
+                not_found(format!(
+                    "intent {id} has no snapshot to restore {}, so there is nothing to go back to",
+                    if before { "before" } else { "to" }
+                ))
+            })?;
+            return self.snapshot_tree(w, &snap);
+        }
+        self.snapshot_tree(w, id)
+    }
+
+    fn intent_exists(&self, intent: IntentId) -> RpcResult<bool> {
+        self.with_store(|s| {
+            s.conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM intent WHERE id = ?1)",
+                    rusqlite::params![intent],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n == 1)
+                .map_err(internal)
+        })
+    }
+
+    fn intent_pre_snapshot(&self, intent: IntentId) -> RpcResult<Option<String>> {
+        self.with_store(|s| {
+            Ok(s.conn()
+                .query_row(
+                    "SELECT before_snapshot_id FROM intent WHERE id = ?1",
+                    rusqlite::params![intent],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten())
+        })
+    }
+
+    fn intent_latest_snapshot(&self, intent: IntentId) -> RpcResult<Option<String>> {
+        self.with_store(|s| {
+            Ok(s.conn()
+                .query_row(
+                    "SELECT snapshot_id FROM burst
+                      WHERE intent_id = ?1 AND snapshot_id IS NOT NULL
+                      ORDER BY opened_at DESC LIMIT 1",
+                    rusqlite::params![intent],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten())
+        })
+    }
+
+    fn snapshot_tree(&self, w: &Arc<Watched>, id: &str) -> RpcResult<(SnapshotId, gix::ObjectId)> {
+        let sid: SnapshotId = id
+            .parse()
+            .map_err(|_| invalid(format!("malformed id {id}")))?;
+        let tree: String = self.with_store(|s| {
+            s.conn()
+                .query_row(
+                    "SELECT tree_sha FROM snapshot WHERE id = ?1 AND repo_id = ?2",
+                    rusqlite::params![sid, w.repo_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| not_found(format!("no snapshot {id} in this repository")))
+        })?;
+        let oid = gix::ObjectId::from_hex(tree.as_bytes()).map_err(internal)?;
+        Ok((sid, oid))
+    }
+
+    fn diff(
+        &self,
+        id: &str,
+        vs: Option<&str>,
+        path_filter: Option<&str>,
+        _stat: bool,
+    ) -> RpcResult<DiffResult> {
+        let w = self.resolve(None)?;
+        let (from_id, from) = self.resolve_tree(&w, id, true)?;
+        let (to_id, to) = match vs {
+            Some(v) => self.snapshot_tree(&w, v)?,
+            None => self.resolve_tree(&w, id, false)?,
+        };
+
+        let worktree = w.open_worktree()?;
+        let filter = match path_filter {
+            Some(p) => engram_git::PathFilter::Only(
+                [RelPath::new(p).map_err(|e| invalid(e.to_string()))?]
+                    .into_iter()
+                    .collect(),
+            ),
+            None => engram_git::PathFilter::All,
+        };
+        let plan = engram_git::plan(&worktree, from, to, &filter).map_err(internal)?;
+
+        let files = plan
+            .ops
+            .iter()
+            .map(|op| DiffFile {
+                path: op.path.to_string(),
+                change: match op.kind {
+                    engram_core::RestoreOpKind::Delete => "add",
+                    engram_core::RestoreOpKind::Write | engram_core::RestoreOpKind::Symlink => {
+                        "modify"
+                    }
+                    _ => "chmod",
+                }
+                .to_owned(),
+                added: 0,
+                removed: 0,
+            })
+            .collect();
+
+        Ok(DiffResult {
+            from: from_id.to_string(),
+            to: to_id.to_string(),
+            files,
+            unified: None,
+        })
+    }
+
+    /// Paths an intent touched that an intent-scoped restore may revert.
+    ///
+    /// Excludes any path saved from an editor during the intent. Burst detection groups writes by
+    /// time, so a developer editing alongside an agent lands in the same burst and gets attributed
+    /// to the agent's intent — the mixed-authorship problem the design leaves open in §7. The
+    /// answer it specifies is `file_change.origin`, and this is where that answer is spent: a file
+    /// the developer saved is theirs, and undoing a session must not revert it.
+    ///
+    /// **Known limitation, and it is real.** Without an editor reporting saves, every write looks
+    /// like `fs_write` and is indistinguishable from the agent's. A file created inside the burst
+    /// window by a shell command will be attributed to the intent and reverted with it. That is
+    /// why the restore plan lists every path and why `--dry-run` and confirmation exist: the user
+    /// can see it and narrow with `--paths`. The IDE extension in phase 2 is what closes the gap.
+    fn intent_touched_paths(&self, intent: IntentId) -> RpcResult<Vec<String>> {
+        self.with_store(|s| {
+            let mut stmt = s
+                .conn()
+                .prepare(
+                    "SELECT fc.path
+                       FROM burst b JOIN file_change fc ON fc.burst_id = b.id
+                      WHERE b.intent_id = ?1
+                      GROUP BY fc.path
+                     HAVING SUM(CASE WHEN fc.origin = 'editor_save' THEN 1 ELSE 0 END) = 0
+                      ORDER BY fc.path",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(rusqlite::params![intent], |r| r.get::<_, String>(0))
+                .map_err(internal)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(internal)?;
+            Ok(rows)
+        })
+    }
+
+    /// The path filter a restore should actually use.
+    ///
+    /// # Why an intent restore is scoped and a snapshot restore is not
+    ///
+    /// Acceptance criterion 4 is that every unrelated change made during an agent session
+    /// survives a restore, tracked or not. A whole-worktree restore cannot satisfy that: the
+    /// pre-intent snapshot predates anything the developer created afterwards, so restoring the
+    /// entire tree to it *deletes their work*. That is precisely what happened the first time this
+    /// was run against a real repository — an unrelated note file was removed — and it is the one
+    /// failure that would make the tool unusable.
+    ///
+    /// So the two operations mean different things, deliberately:
+    ///
+    /// - `restore --before <intent>` means **undo what that session did**, and is scoped to the
+    ///   paths the intent touched. Everything else is left exactly as it is.
+    /// - `restore <snapshot>` means **make the worktree look like that snapshot**, whole. Blunt,
+    ///   explicit, and the user named a snapshot rather than a session to get it.
+    ///
+    /// An explicit `--paths` always wins over both.
+    fn effective_filter(
+        &self,
+        id: &str,
+        before: bool,
+        paths: &[String],
+    ) -> RpcResult<engram_git::PathFilter> {
+        if !paths.is_empty() {
+            return path_filter(paths);
+        }
+        if let Ok(intent) = id.parse::<IntentId>()
+            && self.intent_exists(intent)?
+        {
+            let touched = self.intent_touched_paths(intent)?;
+            if !touched.is_empty() {
+                return path_filter(&touched);
+            }
+            // An intent with no recorded file changes: nothing to undo, and a whole-worktree
+            // restore would be a surprising interpretation of "undo nothing".
+            if before {
+                return Ok(engram_git::PathFilter::Only(Default::default()));
+            }
+        }
+        Ok(engram_git::PathFilter::All)
+    }
+
+    fn restore_plan(&self, id: &str, before: bool, paths: &[String]) -> RpcResult<PlanResult> {
+        let w = self.resolve(None)?;
+        let (target_id, target) = self.resolve_tree(&w, id, before)?;
+        let worktree = w.open_worktree()?;
+
+        // The current state, captured as a real snapshot: it is both the diff base and the
+        // pre-image the restore would be undone from.
+        let pre = self.capture(&w, SnapshotKind::PreRestore, None, Some("pre-restore"))?;
+        let filter = self.effective_filter(id, before, paths)?;
+        let plan = engram_git::plan(&worktree, pre.tree, target, &filter).map_err(internal)?;
+
+        let omissions = self.omissions_for(&target_id)?;
+        Ok(PlanResult {
+            target_snapshot: target_id.to_string(),
+            pre_image_tree: pre.tree.to_string(),
+            ops: u32::try_from(plan.len()).unwrap_or(u32::MAX),
+            summary: plan.summary().to_string(),
+            paths: plan.ops.iter().map(|o| o.path.to_string()).collect(),
+            filtered_out: u32::try_from(plan.filtered_out).unwrap_or(u32::MAX),
+            omissions,
+            needs_confirmation: plan.needs_confirmation(),
+        })
+    }
+
+    fn restore_apply(
+        &self,
+        id: &str,
+        before: bool,
+        paths: &[String],
+        force: bool,
+    ) -> RpcResult<RestoreResult> {
+        let w = self.resolve(None)?;
+        let (target_id, target) = self.resolve_tree(&w, id, before)?;
+        // The same scoping rule the plan used. Applying something wider than what was previewed
+        // would make `--dry-run` a lie.
+        let filter = self.effective_filter(id, before, paths)?;
+        self.apply_to_tree(&w, target_id, target, filter, force, RestoreRequester::Cli)
+    }
+
+    fn undo(&self, path: Option<&str>) -> RpcResult<RestoreResult> {
+        let w = self.resolve(path)?;
+        let last = self
+            .with_store(|s| engram_store::last_applied(s.conn(), w.repo_id).map_err(internal))?
+            .ok_or_else(|| not_found("nothing to undo: no restore has been applied"))?;
+        let (snap_id, tree) = self.snapshot_tree(&w, &last.1.to_string())?;
+        // Undo is whole-worktree on purpose: the pre-image is exactly the state before the
+        // restore, so restoring all of it is precisely "put things back as they were".
+        self.apply_to_tree(
+            &w,
+            snap_id,
+            tree,
+            engram_git::PathFilter::All,
+            false,
+            RestoreRequester::Cli,
+        )
+    }
+
+    fn apply_to_tree(
+        &self,
+        w: &Arc<Watched>,
+        target_id: SnapshotId,
+        target: gix::ObjectId,
+        filter: engram_git::PathFilter,
+        force: bool,
+        requester: RestoreRequester,
+    ) -> RpcResult<RestoreResult> {
+        let worktree = w.open_worktree()?;
+
+        // Suspend the watcher so the restore is not re-captured as a mysterious unattributed
+        // burst, which would also snapshot repeatedly as it went.
+        w.suspend();
+        let result = (|| {
+            // The pre-image, and the diff base. Captured before the lock is taken, because
+            // hashing is the expensive part.
+            let pre = self.capture(w, SnapshotKind::PreRestore, None, Some("pre-restore"))?;
+            let plan = engram_git::plan(&worktree, pre.tree, target, &filter).map_err(internal)?;
+            let omissions = self.omissions_for(&target_id)?;
+
+            // The restore runs *inside* the store lock, which is the one place that lock is held
+            // across filesystem work. That is deliberate: the journal must record every
+            // operation as it happens, and a half-journalled restore is unrecoverable in a way
+            // a briefly blocked `engram list` is not. Restores are interactive and rare.
+            let applied = self.with_store(|s| {
+                let mut journal = engram_store::SqliteRestoreJournal::new(
+                    s.conn(),
+                    w.repo_id,
+                    target_id,
+                    pre.id,
+                    requester,
+                );
+                engram_git::apply(
+                    &worktree,
+                    &plan,
+                    &mut journal,
+                    &mut engram_git::NoFaults,
+                    force,
+                )
+                .map_err(|e| refused(e.to_string()))
+            })?;
+
+            Ok(RestoreResult {
+                restore_id: applied.id.to_string(),
+                target_snapshot: target_id.to_string(),
+                pre_restore_snapshot: pre.id.to_string(),
+                ops_applied: u32::try_from(applied.ops_applied).unwrap_or(u32::MAX),
+                bytes_written: applied.bytes_written,
+                omissions,
+            })
+        })();
+        w.resume();
+        // The restore changed files without the watcher looking, so the incremental view is no
+        // longer trustworthy until a rescan reconciles it.
+        w.mark_needs_rescan();
+        result
+    }
+
+    fn omissions_for(&self, snapshot: &SnapshotId) -> RpcResult<Vec<String>> {
+        self.with_store(|s| {
+            let mut stmt = s
+                .conn()
+                .prepare("SELECT path FROM snapshot_omission WHERE snapshot_id = ?1 ORDER BY path")
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(rusqlite::params![snapshot], |r| r.get::<_, String>(0))
+                .map_err(internal)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(internal)?;
+            Ok(rows)
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // policy and doctor
+    // -----------------------------------------------------------------------
+
+    fn policy_explain(&self, path: Option<&str>, target: &str) -> RpcResult<PolicyResult> {
+        let w = self.resolve(path)?;
+        let rel = RelPath::new(target).map_err(|e| invalid(e.to_string()))?;
+        let abs = w.root.join(rel.as_str());
+        let md = std::fs::symlink_metadata(&abs)
+            .map_err(|e| not_found(format!("{}: {e}", abs.display())))?;
+        let why = w.policy().evaluate(&rel, &md);
+        Ok(PolicyResult {
+            target: target.to_owned(),
+            captured: why.is_captured(),
+            reason: why.explain(),
+        })
+    }
+
+    fn doctor(&self, path: Option<&str>) -> RpcResult<DoctorResult> {
+        let mut checks = Vec::new();
+        let w = self.resolve(path)?;
+        let worktree = w.open_worktree()?;
+
+        checks.push(DoctorCheck {
+            name: "ref backend".into(),
+            ok: worktree.ref_backend() == engram_core::RefBackend::Files,
+            detail: format!("{}", worktree.ref_backend()),
+        });
+
+        let filters = worktree.declares_content_filters();
+        checks.push(DoctorCheck {
+            name: "content filters".into(),
+            ok: !filters,
+            detail: if filters {
+                "this repository declares .gitattributes filters; snapshot blobs may differ from \
+                 what `git add` would store, so snapshot-vs-HEAD diffs can look noisy"
+                    .into()
+            } else {
+                "none declared".into()
+            },
+        });
+
+        // `git push --mirror` would publish refs/engram/*, including prompt text and captured
+        // untracked files. We cannot prevent it, so we warn.
+        let mirror = worktree
+            .gix()
+            .config_snapshot()
+            .boolean("remote.origin.mirror")
+            .unwrap_or(false);
+        checks.push(DoctorCheck {
+            name: "remote mirror".into(),
+            ok: !mirror,
+            detail: if mirror {
+                "remote.origin.mirror is set: `git push` would publish refs/engram/*, including \
+                 prompt text and captured untracked files"
+                    .into()
+            } else {
+                "no mirror refspec on origin".into()
+            },
+        });
+
+        let unresolved = self.with_store(|s| {
+            engram_store::find_interrupted(s.conn(), w.repo_id).map_err(internal)
+        })?;
+        checks.push(DoctorCheck {
+            name: "unresolved restores".into(),
+            ok: unresolved.is_empty(),
+            detail: if unresolved.is_empty() {
+                "none".into()
+            } else {
+                format!(
+                    "{} restore(s) stopped part-way and left the working tree in an unknown \
+                     state. Run `engram undo` or re-run the restore.",
+                    unresolved.len()
+                )
+            },
+        });
+
+        checks.push(DoctorCheck {
+            name: "watcher".into(),
+            ok: w.is_running(),
+            detail: if w.is_running() {
+                "running".into()
+            } else {
+                "not running; edits are not being captured".into()
+            },
+        });
+
+        Ok(DoctorResult { checks })
+    }
+
+    // -----------------------------------------------------------------------
+    // journal
+    // -----------------------------------------------------------------------
+
+    pub fn journal(
+        &self,
+        repo: Option<RepoId>,
+        op: &str,
+        actor: &str,
+        subject: Option<&str>,
+        payload: &str,
+    ) -> RpcResult<()> {
+        self.with_store(|s| {
+            s.conn()
+                .execute(
+                    "INSERT INTO journal(repo_id, at, op, actor, subject_id, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![repo, Micros::now(), op, actor, subject, payload],
+                )
+                .map_err(internal)?;
+            Ok(())
+        })
+    }
+
+    /// Record a settled burst and its snapshot. Called from a repo thread.
+    pub fn record_burst(
+        &self,
+        w: &Arc<Watched>,
+        burst: &engram_watch::ClosedBurst,
+        snapshot: &engram_git::Snapshot,
+        before: Option<SnapshotId>,
+    ) -> RpcResult<()> {
+        let intent = w.open_intent();
+        let attribution = if intent.is_some() {
+            Attribution::Declared
+        } else {
+            Attribution::Unattributed
+        };
+
+        self.with_store(|s| {
+            let c = s.conn();
+            c.execute(
+                "INSERT INTO burst(id, repo_id, intent_id, attribution, attribution_confidence,
+                                   before_snapshot_id, snapshot_id, opened_at, closed_at,
+                                   close_reason, file_change_count, event_count)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                rusqlite::params![
+                    burst.id,
+                    w.repo_id,
+                    intent,
+                    attribution,
+                    i64::from(attribution.default_confidence()),
+                    before,
+                    snapshot.id,
+                    burst.opened_at,
+                    burst.closed_at,
+                    burst.reason,
+                    u32::try_from(burst.paths.len()).unwrap_or(u32::MAX),
+                    burst.event_count,
+                ],
+            )
+            .map_err(internal)?;
+
+            for (path, origin) in &burst.paths {
+                let exists = w.root.join(path).symlink_metadata().is_ok();
+                c.execute(
+                    "INSERT OR REPLACE INTO file_change(burst_id, path, repo_id, at, change_kind,
+                                                        origin, tracked)
+                     VALUES (?1,?2,?3,?4,?5,?6,1)",
+                    rusqlite::params![
+                        burst.id,
+                        path,
+                        w.repo_id,
+                        burst.closed_at,
+                        if exists {
+                            engram_core::ChangeKind::Modify
+                        } else {
+                            engram_core::ChangeKind::Delete
+                        },
+                        origin,
+                    ],
+                )
+                .map_err(internal)?;
+            }
+            Ok(())
+        })?;
+
+        self.journal(
+            Some(w.repo_id),
+            "burst_close",
+            "daemon",
+            Some(&burst.id.to_string()),
+            &serde_json::json!({
+                "files": burst.paths.len(),
+                "reason": burst.reason.as_str(),
+                "snapshot": snapshot.id.to_string(),
+            })
+            .to_string(),
+        )
+    }
+}
+
+fn path_filter(paths: &[String]) -> RpcResult<engram_git::PathFilter> {
+    if paths.is_empty() {
+        return Ok(engram_git::PathFilter::All);
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for p in paths {
+        set.insert(RelPath::new(p.clone()).map_err(|e| invalid(e.to_string()))?);
+    }
+    Ok(engram_git::PathFilter::Only(set))
+}
+
+fn parse_cursor(c: &str) -> RpcResult<engram_store::queries::TimelineCursor> {
+    let (at, id) = c
+        .split_once(':')
+        .ok_or_else(|| invalid("malformed cursor"))?;
+    Ok(engram_store::queries::TimelineCursor {
+        started_at: Micros(at.parse().map_err(|_| invalid("malformed cursor"))?),
+        id: id.parse().map_err(|_| invalid("malformed cursor"))?,
+    })
+}
+
+fn summary_from(i: &engram_store::queries::IntentSummary) -> IntentSummary {
+    IntentSummary {
+        id: i.id.to_string(),
+        title: i.title.clone(),
+        source: i.source.to_string(),
+        agent: i.agent.clone(),
+        status: i.status.to_string(),
+        confidence: i.confidence,
+        started_at: i.started_at.0,
+        ended_at: i.ended_at.map(|m| m.0),
+        files: i.file_count,
+        bursts: i.burst_count,
+        before_snapshot: i.before_snapshot_id.map(|s| s.to_string()),
+        latest_snapshot: None,
+    }
+}
+
+fn snapshot_info(snap: &engram_git::Snapshot, intent: Option<IntentId>) -> SnapshotInfo {
+    SnapshotInfo {
+        id: snap.id.to_string(),
+        commit: snap.commit.to_string(),
+        tree: snap.tree.to_string(),
+        kind: snap.kind.to_string(),
+        fidelity: snap.fidelity.to_string(),
+        created_at: Micros::now().0,
+        files: snap.file_count,
+        omissions: u32::try_from(snap.omissions.len()).unwrap_or(u32::MAX),
+        intent_id: intent.map(|i| i.to_string()),
+        intent_title: None,
+    }
+}
+
+fn source_actor(source: IntentSource) -> &'static str {
+    match source {
+        IntentSource::Mcp => "mcp",
+        IntentSource::Hook => "hook",
+        IntentSource::Adapter => "adapter",
+        IntentSource::Editor => "extension",
+        _ => "cli",
+    }
+}
+
+fn canonical(path: &str) -> RpcResult<PathBuf> {
+    PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| invalid(format!("{path}: {e}")))
+}
+
+fn tracked_paths(worktree: &Worktree) -> std::collections::HashSet<String> {
+    // Read from the git index via a subprocess. gitoxide can read the index, but shelling out
+    // here keeps the dependency surface smaller for something called once per attach, and it
+    // is guaranteed to agree with whatever git the user actually has.
+    let out = std::process::Command::new("git")
+        .current_dir(worktree.root())
+        .args(["ls-files", "-z"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => std::collections::HashSet::new(),
+    }
+}

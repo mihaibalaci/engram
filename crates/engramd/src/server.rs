@@ -1,0 +1,204 @@
+//! Socket server: single-instance guard, accept loop, request handling.
+
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use engram_rpc::{Connection, Envelope, Outcome, Reply, TransportError};
+use engram_store::Store;
+
+use crate::engine::Engine;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("another engram daemon is already running")]
+    AlreadyRunning,
+
+    #[error("bind {path}: {source}")]
+    Bind {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub fn run(store: Store, socket: &Path, lock: &Path) -> Result<(), ServeError> {
+    let _guard = SingleInstance::acquire(lock)?;
+
+    // The lock is ours, so any socket file here is a leftover from a dead process and safe to
+    // remove. Doing this without the lock would be how two daemons end up fighting.
+    if socket.exists() {
+        std::fs::remove_file(socket)?;
+    }
+    let listener = UnixListener::bind(socket).map_err(|source| ServeError::Bind {
+        path: socket.display().to_string(),
+        source,
+    })?;
+
+    let engine = Engine::new(store);
+    report_unresolved_restores(&engine);
+
+    tracing::info!(socket = %socket.display(), "listening");
+
+    // Non-blocking accept with a poll, so the shutdown flag is noticed promptly. A blocking
+    // accept ignores the flag until the *next* connection arrives, which meant `engram stop`
+    // returned successfully while the daemon stayed alive indefinitely — four orphaned daemons
+    // in one test run.
+    listener.set_nonblocking(true)?;
+    let mut connections: Vec<std::thread::JoinHandle<()>> = Vec::new();
+
+    while !engine.shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Blocking again for the connection itself: a request handler should wait on its
+                // peer, and only the accept loop needs to stay responsive to shutdown.
+                stream.set_nonblocking(false)?;
+                let engine = engine.clone();
+                // One thread per connection. Connections are short-lived and few — a CLI
+                // invocation, an editor, an MCP bridge — so a pool would be machinery without a
+                // problem to solve.
+                connections.push(
+                    std::thread::Builder::new()
+                        .name("engram-conn".into())
+                        .spawn(move || serve_connection(engine, stream))
+                        .map_err(ServeError::Io)?,
+                );
+                connections.retain(|h| !h.is_finished());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => tracing::warn!(%e, "accept failed"),
+        }
+    }
+
+    tracing::info!("shutting down");
+    engine.shutdown_watchers();
+    let _ = std::fs::remove_file(socket);
+    Ok(())
+}
+
+fn serve_connection(engine: Arc<Engine>, stream: UnixStream) {
+    let mut conn = match Connection::from_stream(stream) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(%e, "connection setup failed");
+            return;
+        }
+    };
+
+    loop {
+        let envelope: Envelope = match conn.recv() {
+            Ok(e) => e,
+            Err(TransportError::Closed) => return,
+            Err(e) => {
+                tracing::debug!(%e, "connection ended");
+                return;
+            }
+        };
+
+        let method = envelope.call.method();
+        let mutating = envelope.call.is_mutating();
+        let started = std::time::Instant::now();
+
+        let outcome = match engine.dispatch(envelope.call) {
+            Ok(response) => Outcome::ok(response),
+            Err(e) => {
+                tracing::warn!(method, error = %e.message, "request failed");
+                Outcome::Err(e)
+            }
+        };
+
+        if mutating {
+            // Mutations are logged at info regardless of outcome: "what did this tool do to my
+            // working tree" has to be answerable from the log as well as the journal.
+            tracing::info!(method, ms = started.elapsed().as_millis(), "mutating call");
+        } else {
+            tracing::debug!(method, ms = started.elapsed().as_millis(), "call");
+        }
+
+        let reply = Reply {
+            id: envelope.id,
+            outcome,
+        };
+        if let Err(e) = conn.send(&reply) {
+            tracing::debug!(%e, "could not send reply");
+            return;
+        }
+    }
+}
+
+/// Surface restores that stopped part-way, on every start.
+///
+/// A restore left in `planned`, `applying` or `failed` means some working tree is half-rewritten.
+/// The daemon deliberately does not resolve it: choosing forward or back is a data-affecting
+/// decision that belongs to the user, and guessing would be exactly the kind of surprise the
+/// safety contract rules out.
+fn report_unresolved_restores(engine: &Arc<Engine>) {
+    let result = engine.with_store(|s| {
+        let mut stmt = s
+            .conn()
+            .prepare("SELECT DISTINCT repo_id FROM restore WHERE state IN ('planned','applying','failed')")
+            .map_err(crate::engine::internal)?;
+        let repos = stmt
+            .query_map([], |r| r.get::<_, engram_core::RepoId>(0))
+            .map_err(crate::engine::internal)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(crate::engine::internal)?;
+        Ok(repos)
+    });
+
+    match result {
+        Ok(repos) if !repos.is_empty() => {
+            for repo in repos {
+                tracing::warn!(
+                    %repo,
+                    "a restore stopped part-way; that working tree may be half-rewritten. \
+                     Run `engram doctor` and then `engram undo` or re-run the restore."
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e.message, "could not check for interrupted restores"),
+    }
+}
+
+/// `flock`-based single-instance guard.
+struct SingleInstance {
+    file: std::fs::File,
+}
+
+impl SingleInstance {
+    fn acquire(path: &Path) -> Result<Self, ServeError> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+
+        // try_lock is non-blocking: losing the race means another daemon is live, which is a
+        // normal outcome when several CLI invocations start at once, not an error.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(_) => return Err(ServeError::AlreadyRunning),
+        }
+
+        let mut f = &file;
+        let _ = f.set_len(0);
+        let _ = writeln!(f, "{} {}", std::process::id(), env!("CARGO_PKG_VERSION"));
+        let _ = f.flush();
+        Ok(Self { file })
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}

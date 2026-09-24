@@ -1,21 +1,26 @@
 //! The `engram` CLI.
 //!
-//! **Status: scaffold** — the command surface is declared, the implementations are
-//! not. Phase 1 ships no UI, so this *is* the product, and its output quality is a
-//! feature rather than polish. `docs/DESIGN-PHASE1.md` §10.
-//!
-//! The acceptance test for phase 1 is that steps 1-3 below take under ten seconds
-//! from a cold start, with nothing else in the working tree disturbed:
+//! Phase 1 ships no UI, so this is the product. The acceptance test from
+//! `docs/DESIGN-PHASE1.md` §1 is that this sequence takes under ten seconds from a cold start,
+//! with nothing else in the working tree disturbed:
 //!
 //! ```text
 //! engram list                      # find the session by its prompt
 //! engram diff <id>                 # see what it did
 //! engram restore --before <id>     # put it back
+//! engram undo                      # and that was reversible
 //! ```
 
 #![forbid(unsafe_code)]
 
+mod client;
+mod mcp_backend;
+mod render;
+
 use clap::{Parser, Subcommand};
+use engram_rpc::{Call, Response};
+
+use client::{Client, ClientError};
 
 #[derive(Parser)]
 #[command(
@@ -24,10 +29,13 @@ use clap::{Parser, Subcommand};
     version
 )]
 struct Cli {
-    /// Machine-readable output. Every command supports it; the IDE extension uses
-    /// nothing else.
+    /// Machine-readable output. Every command supports it; the IDE extension uses nothing else.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Repository to act on. Defaults to the only attached one.
+    #[arg(long, global = true)]
+    repo: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -35,24 +43,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Start watching a repository.
+    /// Start watching this repository.
     Init,
+    /// Stop watching a repository.
+    Detach,
     /// Show what the daemon is doing.
     Status,
-    /// Diagnose setup problems: reftable backend, filter-using repos, push refspecs
-    /// that would publish refs/engram/*, degraded adapters.
+    /// Diagnose setup problems.
     Doctor,
 
     /// Intents, newest first. The homepage.
     List {
         #[arg(long)]
-        since: Option<String>,
-        #[arg(long)]
         limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// One intent in detail.
-    Show {
-        id: String,
+    Show { id: String },
+    /// Snapshots, newest first.
+    Snapshots {
+        #[arg(long)]
+        limit: Option<u32>,
     },
     /// What an intent or snapshot changed.
     Diff {
@@ -74,116 +86,306 @@ enum Command {
         /// Restore only these paths. The common real case: the refactor was 80% right.
         #[arg(long = "paths")]
         paths: Vec<String>,
-        /// Print the plan and touch nothing. Implied above 200 operations.
+        /// Print the plan and touch nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Skip confirmation.
         #[arg(long, short)]
         yes: bool,
+        /// Proceed even mid-merge or mid-rebase.
+        #[arg(long)]
+        force: bool,
     },
     /// Reverse the last restore. Itself snapshotted first, so undo composes.
     Undo,
-    /// Materialise a snapshot elsewhere, leaving the working tree untouched.
-    Extract {
-        id: String,
-        #[arg(long)]
-        into: String,
-    },
     /// Snapshot now.
     Checkpoint {
         #[arg(long, short)]
         message: Option<String>,
     },
 
-    /// Keep a snapshot forever, exempt from retention.
-    Pin {
-        id: String,
-    },
-    Unpin {
-        id: String,
-    },
-
-    /// Capture policy.
+    /// Why a path is or is not captured.
     Policy {
         #[command(subcommand)]
         command: PolicyCommand,
     },
-    /// Apply the retention policy.
-    Gc {
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        repack: bool,
-    },
-    /// Delete stored state. `--purge` also removes snapshots referencing a path or
-    /// commit, which is how a secret removed from history is removed from Engram too.
-    Forget {
-        #[arg(long)]
-        repo: Option<String>,
-        #[arg(long)]
-        purge: Option<String>,
-    },
 
     /// Run as an MCP server on stdio. The guaranteed intent path.
     Mcp,
-    /// Run the daemon in the foreground.
-    Daemon,
+    /// Stop the daemon.
+    Stop,
 }
 
 #[derive(Subcommand)]
 enum PolicyCommand {
-    /// Effective policy and where each rule came from.
-    Show,
     /// Why a given path is or is not captured.
     Explain { path: String },
 }
 
-mod mcp_backend;
-
-fn main() {
+fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
 
-    // `engram mcp` is real, ahead of the rest of the CLI, because the MCP server is the
-    // guaranteed intent path and agents need something to connect to. Its backend is a client
-    // of the daemon (step 6): the MCP process must never open the index itself, or it becomes
-    // a second writer and breaks the invariant the storage design rests on.
+    // `engram mcp` speaks a different protocol on stdio and must not print anything else, so it
+    // is handled before the ordinary client path.
     if matches!(cli.command, Command::Mcp) {
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        let mut server = engram_intent::mcp::Server::new(mcp_backend::DaemonBackend::new());
-        if let Err(e) = engram_intent::mcp::serve(&mut server, stdin.lock(), stdout.lock()) {
-            // stderr, never stdout: a client parses stdout as JSON-RPC, so a diagnostic there
-            // would corrupt the stream and present as a protocol bug.
-            eprintln!("engram mcp: {e}");
-            std::process::exit(74); // EX_IOERR
+        return run_mcp();
+    }
+
+    match run(&cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            if cli.json {
+                println!("{}", serde_json::json!({ "error": e.to_string() }));
+            } else {
+                eprintln!("engram: {e}");
+            }
+            std::process::ExitCode::FAILURE
         }
-        return;
     }
+}
 
-    let name = match &cli.command {
-        Command::Init => "init",
-        Command::Status => "status",
-        Command::Doctor => "doctor",
-        Command::List { .. } => "list",
-        Command::Show { .. } => "show",
-        Command::Diff { .. } => "diff",
-        Command::Restore { .. } => "restore",
-        Command::Undo => "undo",
-        Command::Extract { .. } => "extract",
-        Command::Checkpoint { .. } => "checkpoint",
-        Command::Pin { .. } => "pin",
-        Command::Unpin { .. } => "unpin",
-        Command::Policy { .. } => "policy",
-        Command::Gc { .. } => "gc",
-        Command::Forget { .. } => "forget",
-        Command::Mcp => "mcp",
-        Command::Daemon => "daemon",
-    };
+fn run_mcp() -> std::process::ExitCode {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut server = engram_intent::mcp::Server::new(mcp_backend::DaemonBackend::new());
+    if let Err(e) = engram_intent::mcp::serve(&mut server, stdin.lock(), stdout.lock()) {
+        // stderr, never stdout: the client parses stdout as JSON-RPC.
+        eprintln!("engram mcp: {e}");
+        return std::process::ExitCode::from(74); // EX_IOERR
+    }
+    std::process::ExitCode::SUCCESS
+}
 
+fn run(cli: &Cli) -> Result<(), ClientError> {
+    let mut c = Client::connect()?;
+    let repo = cli.repo.clone();
+
+    match &cli.command {
+        Command::Init => {
+            let cwd = std::env::current_dir()
+                .map_err(|e| ClientError::Config(e.to_string()))?
+                .display()
+                .to_string();
+            let r = c.call(Call::RepoAttach {
+                path: repo.unwrap_or(cwd),
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Attached(info) = r {
+                    println!("Watching {}", info.root);
+                    println!();
+                    println!("Edits are grouped into bursts and snapshotted as they settle.");
+                    println!("Nothing touches your branch, HEAD or the index.");
+                    println!();
+                    println!("  engram list       see what has been recorded");
+                    println!("  engram status     check the daemon");
+                }
+            });
+        }
+        Command::Detach => {
+            let cwd = std::env::current_dir()
+                .map_err(|e| ClientError::Config(e.to_string()))?
+                .display()
+                .to_string();
+            let r = c.call(Call::RepoDetach {
+                path: repo.unwrap_or(cwd),
+            })?;
+            emit(cli, &r, |_| println!("Stopped watching."));
+        }
+        Command::Status => {
+            let r = c.call(Call::RepoStatus { path: repo })?;
+            emit(cli, &r, |r| {
+                if let Response::Status(repos) = r {
+                    render::status(repos);
+                }
+            });
+        }
+        Command::Doctor => {
+            let r = c.call(Call::DoctorRun { path: repo })?;
+            emit(cli, &r, |r| {
+                if let Response::Doctor(d) = r {
+                    render::doctor(d);
+                }
+            });
+        }
+        Command::List { limit, cursor } => {
+            let r = c.call(Call::IntentList {
+                path: repo,
+                limit: *limit,
+                cursor: cursor.clone(),
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Intents(page) = r {
+                    render::intents(page);
+                }
+            });
+        }
+        Command::Show { id } => {
+            let r = c.call(Call::IntentGet { id: id.clone() })?;
+            emit(cli, &r, |r| {
+                if let Response::Intent(d) = r {
+                    render::intent_detail(d);
+                }
+            });
+        }
+        Command::Snapshots { limit } => {
+            let r = c.call(Call::SnapshotList {
+                path: repo,
+                limit: *limit,
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Snapshots(list) = r {
+                    render::snapshots(list);
+                }
+            });
+        }
+        Command::Diff { id, vs, path, stat } => {
+            let r = c.call(Call::SnapshotDiff {
+                id: id.clone(),
+                vs: vs.clone(),
+                path_filter: path.clone(),
+                stat: *stat,
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Diff(d) = r {
+                    render::diff(d);
+                }
+            });
+        }
+        Command::Restore {
+            id,
+            before,
+            paths,
+            dry_run,
+            yes,
+            force,
+        } => {
+            let plan = c.call(Call::RestorePlan {
+                id: id.clone(),
+                before: *before,
+                paths: paths.clone(),
+            })?;
+            let Response::Plan(p) = &plan else {
+                return Err(ClientError::Config("unexpected reply".into()));
+            };
+
+            if *dry_run {
+                emit(cli, &plan, |r| {
+                    if let Response::Plan(p) = r {
+                        render::plan(p);
+                    }
+                });
+                return Ok(());
+            }
+            if p.ops == 0 {
+                emit(cli, &plan, |r| {
+                    if let Response::Plan(p) = r {
+                        render::plan(p);
+                    }
+                });
+                return Ok(());
+            }
+
+            // Confirmation is required for large plans even though a restore is reversible: a
+            // 4000-file change the user did not expect is indistinguishable from data loss in
+            // the moment.
+            if !yes && p.needs_confirmation && !cli.json {
+                render::plan(p);
+                println!();
+                if !confirm(&format!("Restore {} file(s)?", p.ops))? {
+                    println!("Nothing changed.");
+                    return Ok(());
+                }
+            }
+
+            let r = c.call(Call::RestoreApply {
+                id: id.clone(),
+                before: *before,
+                paths: paths.clone(),
+                force: *force,
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Restored(res) = r {
+                    render::restored(res);
+                }
+            });
+        }
+        Command::Undo => {
+            let r = c.call(Call::RestoreUndo { path: repo })?;
+            emit(cli, &r, |r| {
+                if let Response::Restored(res) = r {
+                    render::restored(res);
+                }
+            });
+        }
+        Command::Checkpoint { message } => {
+            let r = c.call(Call::SnapshotCheckpoint {
+                path: repo,
+                intent_id: None,
+                label: message.clone(),
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Snapshot(s) = r {
+                    println!("Snapshot {} — {} file(s).", render::short(&s.id), s.files);
+                    if s.omissions > 0 {
+                        println!(
+                            "{} path(s) were not captured; run `engram policy explain <path>`.",
+                            s.omissions
+                        );
+                    }
+                }
+            });
+        }
+        Command::Policy { command } => match command {
+            PolicyCommand::Explain { path } => {
+                let r = c.call(Call::PolicyExplain {
+                    path: repo,
+                    target: path.clone(),
+                })?;
+                emit(cli, &r, |r| {
+                    if let Response::Policy(p) = r {
+                        render::policy(p);
+                    }
+                });
+            }
+        },
+        Command::Stop => {
+            let r = c.call(Call::Shutdown)?;
+            emit(cli, &r, |_| println!("Daemon stopped."));
+        }
+        Command::Mcp => unreachable!("handled before connecting"),
+    }
+    Ok(())
+}
+
+/// Print either JSON or the human rendering.
+fn emit(cli: &Cli, response: &Response, human: impl FnOnce(&Response)) {
     if cli.json {
-        println!(r#"{{"error":"unimplemented","command":"{name}","phase":1}}"#);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(response)
+                .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+        );
     } else {
-        eprintln!("engram {name}: not implemented yet (scaffold).");
-        eprintln!("Build order: docs/DESIGN-PHASE1.md §17.");
+        human(response);
     }
-    std::process::exit(70); // EX_SOFTWARE
+}
+
+/// Ask for a yes.
+///
+/// Defaults to no on anything ambiguous, and on a non-interactive stdin: a restore that proceeds
+/// because a prompt was piped into it would be the worst possible interpretation of silence.
+fn confirm(question: &str) -> Result<bool, ClientError> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Err(ClientError::Config(format!(
+            "{question} — not a terminal, so nothing was changed. Re-run with --yes to confirm."
+        )));
+    }
+    print!("{question} [y/N] ");
+    std::io::stdout().flush().ok();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| ClientError::Config(e.to_string()))?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }

@@ -539,9 +539,14 @@ product and its output quality is a feature, not polish.
 The parent doc's warning applies: a dev tool that spins laptop fans gets uninstalled regardless
 of how good its graphs are.
 
-- Tokio multi-threaded runtime; worker threads capped at `min(4, cores)`.
-- Blocking pool for hashing and blob writes capped at `max(1, cores/2)`, with a semaphore so a
-  cold scan can't monopolise the machine.
+- **Implemented with OS threads and a mutex, not Tokio.** Every layer below the daemon is
+  synchronous (`rusqlite`, `gix`, `notify`), so an async runtime would mean `spawn_blocking`
+  around essentially every operation — the same serialization with more machinery and a harder
+  failure mode to reason about. SQLite has exactly one writer, so a mutex around the store makes
+  that invariant explicit rather than emergent. The lock deliberately does *not* cover hashing or
+  tree building, which happen on a repo's own thread, so a cold rescan cannot block `engram list`.
+- One thread per attached worktree, one per connection. Connections are few and short-lived —
+  a CLI invocation, an editor, an MCP bridge — so a pool would be machinery without a problem.
 - Background threads run at low priority: `QOS_CLASS_UTILITY` on macOS, `nice(+10)` plus
   `ionice` idle class on Linux. Foreground RPC work is never deprioritised.
 - One writer connection, one `DbWriter` task, batched transactions. Read connections are
@@ -665,6 +670,38 @@ The symlinked-parent guard deserves a note because a string check cannot catch i
 passes every textual test. Every intermediate component is therefore verified to be a real
 directory, and there is a test that plants such a link over a real directory and asserts the
 file outside the worktree is untouched.
+
+### What step 6 changed about restore semantics
+
+Running against a real repository immediately broke acceptance criterion 4 — "every unrelated
+change made in that window survives, tracked or not". An unrelated note file was **deleted**,
+because `restore --before <intent>` was a whole-worktree restore to the pre-intent snapshot, and
+that snapshot predates anything created afterwards. The acceptance test had created such a file
+and then never asserted it survived, so the suite was green while the product was wrong. That is
+the argument for demoing on real code early, stated as cheaply as it can be.
+
+The two operations now mean different things, deliberately:
+
+| Command | Meaning | Scope |
+|---|---|---|
+| `engram restore --before <intent>` | undo what that session did | only the paths the intent touched |
+| `engram restore <snapshot>` | make the worktree match that snapshot | whole worktree |
+| either, with `--paths` | narrow further | exactly those paths |
+
+**Mixed authorship: the limitation is real and is surfaced, not hidden.** Burst detection groups
+writes by time, so a developer editing alongside an agent lands in the same burst and is
+attributed to the agent's intent. §7's answer is `file_change.origin`, and it is now spent:
+a path saved from an editor is excluded from an intent-scoped restore. Without an editor
+reporting saves every write looks like `fs_write`, so a file written inside the burst window by a
+shell command *will* be reverted with the session. The restore plan lists every path it would
+touch, `--dry-run` exists, and large plans require confirmation — so the user can see it and
+narrow. The IDE extension in phase 2 is what actually closes the gap. There is a test asserting
+this behaviour so it cannot change silently.
+
+A second finding worth recording: the intent stays open until `intent_end`, so *everything*
+written before then is attributed to it. Correct while an agent is working, wrong the moment it
+stops — which makes a well-behaved agent calling `engram_intent_end` load-bearing rather than
+merely tidy.
 
 ### Two security bugs found by the step 3 pipeline tests
 
@@ -818,4 +855,12 @@ test suite.
   live as a subprocess over stdio. `engram mcp` is wired, with a backend that fails honestly
   until the daemon's RPC server exists (step 6) — the MCP process must never open the index
   itself, or it becomes a second writer.
-- [ ] **6. CLI.** Then stop and use it for a week before writing a single line of UI.
+- [x] **6. Daemon RPC server and CLI.** 260 tests, including 8 acceptance tests that drive the
+  real `engram` and `engramd` binaries over a real socket against real git repositories and
+  assert all six criteria from §1. Verified by hand against a clone of this repository: an agent
+  declares an intent over MCP, edits three files, the developer then makes two unrelated changes,
+  and `engram restore --before <intent>` reverts exactly the agent's three while reporting the
+  other two as left alone — with HEAD, the branch, history and the index unmoved, and `engram
+  undo` bringing the session back.
+- [ ] **7. Use it for a week** before writing a single line of UI. This is the step the whole
+  phase exists to reach.

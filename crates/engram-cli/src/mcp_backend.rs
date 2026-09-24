@@ -1,32 +1,60 @@
 //! The MCP server's backend: a client of the daemon.
 //!
-//! **Status: not yet connected.** The daemon's RPC server is step 6, so every method here
-//! returns a clear refusal rather than a fabricated success.
-//!
-//! The important thing about this file is what it does *not* do. It would be easy to have the
-//! MCP process open `engram.db` and the worktree directly — every piece needed is a library
-//! call away. That would give a second writer to a database whose entire concurrency design
-//! is "exactly one writer, owned by the daemon". The protocol layer is therefore wired to a
-//! stub that fails honestly, and stays that way until there is a socket to talk to.
+//! The reason this is a client rather than direct library calls is worth stating, because the
+//! shortcut is tempting. Every operation here is one function call away in `engram-git` and
+//! `engram-store`, and calling them directly would be less code. It would also give a second
+//! writer to a database whose entire concurrency design is "exactly one writer, owned by the
+//! daemon". Several agents run several MCP processes; two of them writing the index would
+//! corrupt the only record of where the restore points are.
 
 use engram_intent::mcp::server::{Backend, BackendError, RestorePreview, RestoreRequest};
-use serde_json::Value;
+use engram_rpc::{Call, ErrorKind, Response};
+use serde_json::{Value, json};
+
+use crate::client::{Client, ClientError};
 
 pub struct DaemonBackend {
-    _private: (),
+    client: Option<Client>,
 }
 
 impl DaemonBackend {
     #[must_use]
     pub const fn new() -> Self {
-        Self { _private: () }
+        Self { client: None }
     }
 
-    fn unavailable(operation: &str) -> BackendError {
-        BackendError::Internal(format!(
-            "engram daemon is not reachable, so `{operation}` cannot run. \
-             The daemon RPC server is not implemented yet (docs/DESIGN-PHASE1.md §17, step 6)."
-        ))
+    /// Connect lazily, so starting the MCP server does not start the daemon.
+    ///
+    /// An agent host launches MCP servers eagerly at startup, often several, and most sessions
+    /// never call a tool. Spawning a daemon per launch would make Engram a background process
+    /// that appears for no reason.
+    fn client(&mut self) -> Result<&mut Client, BackendError> {
+        if self.client.is_none() {
+            self.client = Some(Client::connect().map_err(to_backend_error)?);
+        }
+        Ok(self.client.as_mut().expect("just connected"))
+    }
+
+    fn call(&mut self, call: Call) -> Result<Response, BackendError> {
+        // A dropped connection means the daemon restarted. One reconnect, then give up: retrying
+        // forever would turn a dead daemon into a hung agent.
+        match self.client()?.call(call.clone()) {
+            Ok(r) => Ok(r),
+            Err(ClientError::Transport(_)) => {
+                self.client = None;
+                self.client()?.call(call).map_err(to_backend_error)
+            }
+            Err(e) => Err(to_backend_error(e)),
+        }
+    }
+
+    /// Repository path from the agent, or the process working directory.
+    fn repo(explicit: Option<&str>) -> Option<String> {
+        explicit.map(str::to_owned).or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.display().to_string())
+        })
     }
 }
 
@@ -36,50 +64,163 @@ impl Default for DaemonBackend {
     }
 }
 
+fn to_backend_error(e: ClientError) -> BackendError {
+    match &e {
+        ClientError::Rpc(r) => match r.kind {
+            ErrorKind::NotFound => BackendError::NotFound(r.message.clone()),
+            ErrorKind::Refused => BackendError::Refused(r.message.clone()),
+            ErrorKind::InvalidArgument => BackendError::NotFound(r.message.clone()),
+            ErrorKind::Internal => BackendError::Internal(r.message.clone()),
+        },
+        _ => BackendError::Internal(e.to_string()),
+    }
+}
+
 impl Backend for DaemonBackend {
     fn intent_begin(
         &mut self,
-        _title: &str,
-        _body: Option<&str>,
-        _repo: Option<&str>,
+        title: &str,
+        body: Option<&str>,
+        repo: Option<&str>,
     ) -> Result<Value, BackendError> {
-        Err(Self::unavailable("engram_intent_begin"))
+        // Attach on demand. An agent declaring an intent in a repository Engram has never seen
+        // should get a restore point, not an error telling it to run `engram init` first.
+        if let Some(path) = Self::repo(repo) {
+            let _ = self.call(Call::RepoAttach { path });
+        }
+        let r = self.call(Call::IntentBegin {
+            path: Self::repo(repo),
+            title: title.to_owned(),
+            body: body.map(str::to_owned),
+            agent: std::env::var("ENGRAM_AGENT").ok(),
+            source: Some("mcp".into()),
+        })?;
+        match r {
+            Response::Intent(d) => Ok(json!({
+                "intent_id": d.summary.id,
+                "title": d.summary.title,
+                "before_snapshot_id": d.summary.before_snapshot,
+                "note": "A snapshot was taken before this intent. `engram restore --before` targets it."
+            })),
+            other => Err(unexpected(&other)),
+        }
     }
 
-    fn intent_end(&mut self, _intent_id: &str, _outcome: &str) -> Result<Value, BackendError> {
-        Err(Self::unavailable("engram_intent_end"))
+    fn intent_end(&mut self, intent_id: &str, outcome: &str) -> Result<Value, BackendError> {
+        self.call(Call::IntentEnd {
+            intent_id: intent_id.to_owned(),
+            outcome: outcome.to_owned(),
+        })?;
+        Ok(json!({ "intent_id": intent_id, "closed": true }))
     }
 
     fn checkpoint(
         &mut self,
-        _intent_id: Option<&str>,
-        _label: Option<&str>,
-        _repo: Option<&str>,
+        intent_id: Option<&str>,
+        label: Option<&str>,
+        repo: Option<&str>,
     ) -> Result<Value, BackendError> {
-        Err(Self::unavailable("engram_checkpoint"))
+        let r = self.call(Call::SnapshotCheckpoint {
+            path: Self::repo(repo),
+            intent_id: intent_id.map(str::to_owned),
+            label: label.map(str::to_owned),
+        })?;
+        match r {
+            Response::Snapshot(s) => Ok(json!({
+                "snapshot_id": s.id,
+                "files": s.files,
+                "omissions": s.omissions,
+            })),
+            other => Err(unexpected(&other)),
+        }
     }
 
     fn list_intents(
         &mut self,
-        _limit: Option<u32>,
-        _cursor: Option<&str>,
-        _repo: Option<&str>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+        repo: Option<&str>,
     ) -> Result<Value, BackendError> {
-        Err(Self::unavailable("engram_list_intents"))
+        let r = self.call(Call::IntentList {
+            path: Self::repo(repo),
+            limit,
+            cursor: cursor.map(str::to_owned),
+        })?;
+        match r {
+            Response::Intents(page) => Ok(json!({
+                "intents": page.intents.iter().map(|i| json!({
+                    "intent_id": i.id,
+                    "title": i.title,
+                    "status": i.status,
+                    "files": i.files,
+                    "agent": i.agent,
+                    // Surfaced so an agent reporting to a user does not present a guess as fact.
+                    "confidence": i.confidence,
+                    "before_snapshot_id": i.before_snapshot,
+                })).collect::<Vec<_>>(),
+                "next_cursor": page.next_cursor,
+            })),
+            other => Err(unexpected(&other)),
+        }
     }
 
-    fn diff(&mut self, _id: &str, _path: Option<&str>, _stat: bool) -> Result<Value, BackendError> {
-        Err(Self::unavailable("engram_diff"))
+    fn diff(&mut self, id: &str, path: Option<&str>, stat: bool) -> Result<Value, BackendError> {
+        let r = self.call(Call::SnapshotDiff {
+            id: id.to_owned(),
+            vs: None,
+            path_filter: path.map(str::to_owned),
+            stat,
+        })?;
+        match r {
+            Response::Diff(d) => Ok(json!({
+                "from": d.from,
+                "to": d.to,
+                "files": d.files.iter().map(|f| json!({ "path": f.path, "change": f.change }))
+                    .collect::<Vec<_>>(),
+            })),
+            other => Err(unexpected(&other)),
+        }
     }
 
-    fn plan_restore(&mut self, _req: &RestoreRequest) -> Result<RestorePreview, BackendError> {
-        Err(Self::unavailable("engram_restore_plan"))
+    fn plan_restore(&mut self, req: &RestoreRequest) -> Result<RestorePreview, BackendError> {
+        let r = self.call(Call::RestorePlan {
+            id: req.id.clone(),
+            before: req.before,
+            paths: req.paths.clone(),
+        })?;
+        match r {
+            Response::Plan(p) => Ok(RestorePreview {
+                target_snapshot: p.target_snapshot,
+                op_count: p.ops as usize,
+                paths: p.paths,
+                summary: p.summary,
+                filtered_out: p.filtered_out as usize,
+                omissions: p.omissions,
+            }),
+            other => Err(unexpected(&other)),
+        }
     }
 
-    fn apply_restore(&mut self, _req: &RestoreRequest) -> Result<Value, BackendError> {
-        // Unreachable while `plan_restore` fails, since the gate plans before it applies. Kept
-        // failing rather than `unimplemented!()`: a panic here would kill the server process
-        // mid-session, and this is the method where that matters most.
-        Err(Self::unavailable("engram_restore"))
+    fn apply_restore(&mut self, req: &RestoreRequest) -> Result<Value, BackendError> {
+        let r = self.call(Call::RestoreApply {
+            id: req.id.clone(),
+            before: req.before,
+            paths: req.paths.clone(),
+            force: false,
+        })?;
+        match r {
+            Response::Restored(res) => Ok(json!({
+                "restore_id": res.restore_id,
+                "ops_applied": res.ops_applied,
+                "omissions": res.omissions,
+                "undo_with": "engram undo",
+                "note": "HEAD, the current branch and the index were not touched."
+            })),
+            other => Err(unexpected(&other)),
+        }
     }
+}
+
+fn unexpected(r: &Response) -> BackendError {
+    BackendError::Internal(format!("daemon returned an unexpected reply: {r:?}"))
 }

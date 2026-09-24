@@ -470,10 +470,14 @@ name = "engram-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "directories",
  "engram-core",
+ "engram-git",
  "engram-intent",
  "engram-rpc",
  "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -519,6 +523,7 @@ dependencies = [
  "engram-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
@@ -559,6 +564,10 @@ dependencies = [
  "engram-rpc",
  "engram-store",
  "engram-watch",
+ "gix",
+ "rusqlite",
+ "serde_json",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
 ]

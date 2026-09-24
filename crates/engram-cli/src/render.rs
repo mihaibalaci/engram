@@ -1,0 +1,333 @@
+//! Terminal output.
+//!
+//! Phase 1 ships no UI, so this *is* the product and its output quality is a feature rather than
+//! polish. Two principles:
+//!
+//! - **Lead with what the user came for.** `engram list` is scanned for a prompt, not read, so
+//!   the title goes where the eye lands and ids are short enough to retype.
+//! - **Never imply completeness that does not exist.** A snapshot with omissions, an intent with
+//!   no restore point, a partial restore: each says so, because letting someone believe a
+//!   restore was complete when it was not is the failure mode the design calls worse than
+//!   refusing to capture in the first place.
+
+use engram_rpc::{
+    DiffResult, DoctorResult, IntentDetail, IntentPage, PlanResult, PolicyResult, RepoInfo,
+    RestoreResult, SnapshotInfo,
+};
+
+/// Short form of a ULID: enough to identify, short enough to retype.
+///
+/// ULIDs sort in creation order, so the *last* characters are the ones that differ between
+/// recent ids. Truncating from the front would give every id in a session the same prefix.
+#[must_use]
+pub fn short(id: &str) -> String {
+    if id.len() <= 8 {
+        return id.to_owned();
+    }
+    id[id.len() - 8..].to_owned()
+}
+
+/// Relative time, in the form a person would say it.
+#[must_use]
+pub fn ago(micros: i64) -> String {
+    let now = engram_core::Micros::now().0;
+    let secs = (now - micros).max(0) / 1_000_000;
+    match secs {
+        s if s < 10 => "just now".into(),
+        s if s < 60 => format!("{s}s ago"),
+        s if s < 3_600 => format!("{}m ago", s / 60),
+        s if s < 86_400 => format!("{}h ago", s / 3_600),
+        s => format!("{}d ago", s / 86_400),
+    }
+}
+
+pub fn intents(page: &IntentPage) {
+    if page.intents.is_empty() {
+        println!("No intents recorded yet.");
+        println!();
+        println!("Engram records an intent when an agent declares one over MCP, and groups your");
+        println!("edits into bursts either way. Start an agent session, or run");
+        println!("`engram checkpoint -m \"...\"` to record one by hand.");
+        return;
+    }
+
+    for i in &page.intents {
+        let status = match i.status.as_str() {
+            "open" => " [open]",
+            "abandoned" => " [abandoned]",
+            _ => "",
+        };
+        println!("{}  {}{}", short(&i.id), i.title, status);
+
+        let mut facts = vec![format!("{} file(s)", i.files), ago(i.started_at)];
+        if let Some(agent) = &i.agent {
+            // Confidence below 80 is a guess, and is rendered as one. Overclaiming attribution
+            // is how a tool like this loses credibility on day one.
+            facts.push(if i.confidence >= 80 {
+                agent.clone()
+            } else {
+                format!("likely {agent}")
+            });
+        }
+        if i.before_snapshot.is_none() {
+            facts.push("no restore point".into());
+        }
+        println!("          {}", facts.join("  ·  "));
+    }
+
+    if page.next_cursor.is_some() {
+        println!();
+        println!("More available: engram list --limit 100");
+    }
+    println!();
+    println!("Restore before one of these:  engram restore --before <id>");
+}
+
+pub fn intent_detail(d: &IntentDetail) {
+    let i = &d.summary;
+    println!("{}", i.title);
+    println!();
+    println!("  id          {}", i.id);
+    println!(
+        "  source      {}{}",
+        i.source,
+        match i.agent.as_deref() {
+            Some(a) if i.confidence >= 80 => format!(" ({a})"),
+            Some(a) => format!(" (likely {a})"),
+            None => String::new(),
+        }
+    );
+    println!("  status      {}", i.status);
+    println!("  started     {}", ago(i.started_at));
+    match &i.before_snapshot {
+        Some(s) => println!(
+            "  restore to  {}   (engram restore --before {})",
+            short(s),
+            short(&i.id)
+        ),
+        None => println!("  restore to  unavailable — no snapshot was taken before this intent"),
+    }
+    if let Some(body) = &d.body {
+        println!();
+        for line in body.lines().take(20) {
+            println!("  | {line}");
+        }
+    }
+    if !d.paths.is_empty() {
+        println!();
+        println!("  {} file(s):", d.paths.len());
+        for p in d.paths.iter().take(50) {
+            // The one signal distinguishing a human edit from an agent's, shown because a
+            // developer looking at a mixed session wants to know which files were theirs.
+            let by = if p.origin == "editor_save" {
+                " (your edit)"
+            } else {
+                ""
+            };
+            println!("    {:<8} {}{}", p.change, p.path, by);
+        }
+        if d.paths.len() > 50 {
+            println!("    ... and {} more", d.paths.len() - 50);
+        }
+    }
+}
+
+pub fn snapshots(list: &[SnapshotInfo]) {
+    if list.is_empty() {
+        println!("No snapshots yet.");
+        return;
+    }
+    for s in list {
+        let mut notes = Vec::new();
+        if s.fidelity != "full" {
+            notes.push(s.fidelity.clone());
+        }
+        if s.omissions > 0 {
+            // Never silent. A restore from this snapshot cannot give those paths back.
+            notes.push(format!("{} omitted", s.omissions));
+        }
+        let note = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", notes.join(", "))
+        };
+        println!(
+            "{}  {:<11} {:>5} file(s)  {}{}",
+            short(&s.id),
+            s.kind,
+            s.files,
+            ago(s.created_at),
+            note
+        );
+        if let Some(t) = &s.intent_title {
+            println!("          {t}");
+        }
+    }
+}
+
+pub fn status(repos: &[RepoInfo]) {
+    if repos.is_empty() {
+        println!("No repositories attached.");
+        println!();
+        println!("Run `engram init` inside a git repository to start watching it.");
+        return;
+    }
+    for r in repos {
+        println!("{}", r.root);
+        println!(
+            "  watching    {}",
+            if r.watching {
+                "yes"
+            } else {
+                "NO — edits are not being captured"
+            }
+        );
+        println!(
+            "  head        {}{}",
+            r.head_ref.as_deref().unwrap_or("(detached)"),
+            r.head
+                .as_deref()
+                .map(|h| format!(" @ {}", &h[..7.min(h.len())]))
+                .unwrap_or_default()
+        );
+        if r.repo_state != "clean" {
+            println!(
+                "  state       {} in progress — restore will refuse without --force",
+                r.repo_state
+            );
+        }
+        println!(
+            "  recorded    {} intent(s), {} snapshot(s)",
+            r.intents, r.snapshots
+        );
+        if r.needs_full_scan {
+            println!("  note        a rescan is pending; recent snapshots may be incomplete");
+        }
+    }
+}
+
+pub fn diff(d: &DiffResult) {
+    if d.files.is_empty() {
+        println!("No differences.");
+        return;
+    }
+    println!("{} → {}", short(&d.from), short(&d.to));
+    println!();
+    for f in &d.files {
+        println!("  {:<8} {}", f.change, f.path);
+    }
+    println!();
+    println!("{} file(s) changed", d.files.len());
+}
+
+pub fn plan(p: &PlanResult) {
+    if p.ops == 0 {
+        println!("Nothing to restore: the working tree already matches that snapshot.");
+        return;
+    }
+    println!(
+        "Restoring to snapshot {} would change {} file(s):",
+        short(&p.target_snapshot),
+        p.ops
+    );
+    println!("  {}", p.summary);
+    println!();
+    for path in p.paths.iter().take(40) {
+        println!("  {path}");
+    }
+    if p.paths.len() > 40 {
+        println!("  ... and {} more", p.paths.len() - 40);
+    }
+    if p.filtered_out > 0 {
+        println!();
+        println!(
+            "{} other change(s) are outside your path filter and will be left alone.",
+            p.filtered_out
+        );
+    }
+    warn_omissions(&p.omissions);
+    println!();
+    println!("Your branch, HEAD and staged changes are not touched. This is undoable.");
+}
+
+pub fn restored(r: &RestoreResult) {
+    println!(
+        "Restored {} file(s) to snapshot {}.",
+        r.ops_applied,
+        short(&r.target_snapshot)
+    );
+    warn_omissions(&r.omissions);
+    println!();
+    println!("Your working tree now differs from HEAD — `git status` will show the restored");
+    println!("content as uncommitted changes. Engram moves files; git is yours to drive.");
+    println!();
+    println!("Undo this:  engram undo");
+}
+
+fn warn_omissions(omissions: &[String]) {
+    if omissions.is_empty() {
+        return;
+    }
+    println!();
+    println!(
+        "WARNING: {} path(s) were never captured and cannot be restored:",
+        omissions.len()
+    );
+    for p in omissions.iter().take(10) {
+        println!("  {p}");
+    }
+    if omissions.len() > 10 {
+        println!("  ... and {} more", omissions.len() - 10);
+    }
+    println!("Run `engram policy explain <path>` to see which rule refused each one.");
+}
+
+pub fn policy(p: &PolicyResult) {
+    println!("{}", p.target);
+    println!("  {}", p.reason);
+}
+
+pub fn doctor(d: &DoctorResult) {
+    for c in &d.checks {
+        println!(
+            "{} {:<22} {}",
+            if c.ok { "ok  " } else { "warn" },
+            c.name,
+            c.detail
+        );
+    }
+    println!();
+    if d.all_ok() {
+        println!("No problems found.");
+    } else {
+        println!("Some checks need attention. Nothing above stops Engram working.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_ids_keep_the_characters_that_differ() {
+        // ULIDs sort in creation order, so consecutive ids share a long prefix and differ at the
+        // end. Truncating from the front would render them all identical.
+        let a = "01M37H357AT4XQET7J0V9HTF96";
+        let b = "01M37H357AT4XQET7J0V9HTF97";
+        assert_ne!(short(a), short(b));
+        assert_eq!(short(a).len(), 8);
+        assert_eq!(short("tiny"), "tiny");
+    }
+
+    #[test]
+    fn relative_time_reads_naturally() {
+        let now = engram_core::Micros::now().0;
+        assert_eq!(ago(now), "just now");
+        assert_eq!(ago(now - 30_000_000), "30s ago");
+        assert_eq!(ago(now - 600_000_000), "10m ago");
+        assert_eq!(ago(now - 7_200_000_000), "2h ago");
+        assert_eq!(ago(now - 172_800_000_000), "2d ago");
+        // A clock that moved backwards must not print a negative age.
+        assert_eq!(ago(now + 60_000_000), "just now");
+    }
+}

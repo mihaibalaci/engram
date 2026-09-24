@@ -1,20 +1,27 @@
-//! Wire types for the daemon socket.
+//! Wire types and transport for the daemon socket.
 //!
-//! **Status: scaffold.** One schema, three consumers: CLI, IDE extension, MCP bridge.
-//! Types are defined once here and exported to TypeScript at build time, so the
-//! extension cannot drift from the daemon. `docs/DESIGN-PHASE1.md` §10.
+//! JSON-RPC-shaped, newline-delimited, over a Unix domain socket. One schema, three
+//! consumers: the CLI, the MCP bridge, and eventually the IDE extension. Defining the calls
+//! as a single tagged enum means adding a method without handling it is a compile error in
+//! the daemon rather than a runtime `method not found`.
 //!
-//! JSON-RPC 2.0, newline-delimited, over a Unix domain socket.
+//! See `docs/DESIGN-PHASE1.md` §10.
 
 #![forbid(unsafe_code)]
+
+pub mod transport;
+
+use serde::{Deserialize, Serialize};
+
+pub use transport::{Connection, TransportError};
 
 /// Socket filename, under the platform state directory.
 ///
 /// The full path **must stay under 104 bytes**: that is the size of `sun_path` in
-/// `sockaddr_un` on macOS, and exceeding it fails at `bind(2)` with a truncation that
-/// is tedious to diagnose. Any future relocation of the state directory has to be
-/// checked against it.
+/// `sockaddr_un` on macOS, and exceeding it fails at `bind(2)` with a truncation that is
+/// tedious to diagnose.
 pub const SOCKET_NAME: &str = "daemon.sock";
+pub const LOCK_NAME: &str = "daemon.lock";
 
 /// Hard ceiling for `sockaddr_un.sun_path` on macOS, including the NUL.
 pub const MAX_SOCKET_PATH_LEN: usize = 104;
@@ -27,33 +34,330 @@ pub fn socket_path_fits(path: &str) -> bool {
     path.len() < MAX_SOCKET_PATH_LEN
 }
 
-/// Every method the daemon exposes. Mirrors the CLI one-to-one.
-///
-/// Listed as data rather than prose so the CLI, the extension and the MCP bridge can
-/// be checked against one source.
-pub const METHODS: &[&str] = &[
-    "repo.attach",
-    "repo.detach",
-    "repo.status",
-    "intent.list",
-    "intent.get",
-    "snapshot.list",
-    "snapshot.diff",
-    "restore.plan",
-    "restore.apply",
-    "restore.undo",
-    "policy.explain",
-    "gc.run",
-    "doctor.run",
-];
+/// Every call the daemon serves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum Call {
+    /// Start watching a repository. Idempotent.
+    RepoAttach {
+        path: String,
+    },
+    RepoDetach {
+        path: String,
+    },
+    RepoStatus {
+        path: Option<String>,
+    },
 
-/// Methods that mutate the user's working tree. These require confirmation from a
-/// human when the caller is an agent, and must never be auto-retried.
-pub const MUTATING_METHODS: &[&str] = &["restore.apply", "restore.undo"];
+    IntentBegin {
+        path: Option<String>,
+        title: String,
+        body: Option<String>,
+        agent: Option<String>,
+        source: Option<String>,
+    },
+    IntentEnd {
+        intent_id: String,
+        outcome: String,
+    },
+    IntentList {
+        path: Option<String>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    },
+    IntentGet {
+        id: String,
+    },
 
-#[must_use]
-pub fn is_mutating(method: &str) -> bool {
-    MUTATING_METHODS.contains(&method)
+    SnapshotCheckpoint {
+        path: Option<String>,
+        intent_id: Option<String>,
+        label: Option<String>,
+    },
+    SnapshotList {
+        path: Option<String>,
+        limit: Option<u32>,
+    },
+    SnapshotDiff {
+        id: String,
+        vs: Option<String>,
+        path_filter: Option<String>,
+        stat: bool,
+    },
+
+    /// Compute a restore plan. Changes nothing.
+    RestorePlan {
+        id: String,
+        before: bool,
+        paths: Vec<String>,
+    },
+    /// Apply a restore. The only call that rewrites the working tree.
+    RestoreApply {
+        id: String,
+        before: bool,
+        paths: Vec<String>,
+        force: bool,
+    },
+    /// Reverse the last applied restore.
+    RestoreUndo {
+        path: Option<String>,
+    },
+
+    PolicyExplain {
+        path: Option<String>,
+        target: String,
+    },
+    DoctorRun {
+        path: Option<String>,
+    },
+    /// Shut the daemon down. Used by tests and `engram daemon --stop`.
+    Shutdown,
+}
+
+impl Call {
+    /// Method name, for logs and the journal.
+    #[must_use]
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::RepoAttach { .. } => "repo.attach",
+            Self::RepoDetach { .. } => "repo.detach",
+            Self::RepoStatus { .. } => "repo.status",
+            Self::IntentBegin { .. } => "intent.begin",
+            Self::IntentEnd { .. } => "intent.end",
+            Self::IntentList { .. } => "intent.list",
+            Self::IntentGet { .. } => "intent.get",
+            Self::SnapshotCheckpoint { .. } => "snapshot.checkpoint",
+            Self::SnapshotList { .. } => "snapshot.list",
+            Self::SnapshotDiff { .. } => "snapshot.diff",
+            Self::RestorePlan { .. } => "restore.plan",
+            Self::RestoreApply { .. } => "restore.apply",
+            Self::RestoreUndo { .. } => "restore.undo",
+            Self::PolicyExplain { .. } => "policy.explain",
+            Self::DoctorRun { .. } => "doctor.run",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    /// Whether this call can modify the user's working tree.
+    ///
+    /// Used to decide what needs confirmation and what gets journalled as a mutation. Kept as
+    /// an exhaustive match rather than a list, so a new mutating call cannot be forgotten.
+    #[must_use]
+    pub fn is_mutating(&self) -> bool {
+        match self {
+            Self::RestoreApply { .. } | Self::RestoreUndo { .. } => true,
+            Self::RepoAttach { .. }
+            | Self::RepoDetach { .. }
+            | Self::RepoStatus { .. }
+            | Self::IntentBegin { .. }
+            | Self::IntentEnd { .. }
+            | Self::IntentList { .. }
+            | Self::IntentGet { .. }
+            | Self::SnapshotCheckpoint { .. }
+            | Self::SnapshotList { .. }
+            | Self::SnapshotDiff { .. }
+            | Self::RestorePlan { .. }
+            | Self::PolicyExplain { .. }
+            | Self::DoctorRun { .. }
+            | Self::Shutdown => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    pub id: u64,
+    #[serde(flatten)]
+    pub call: Call,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reply {
+    pub id: u64,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+/// `Response` is much larger than `RpcError`, so it is boxed. Every reply would otherwise be
+/// sized for the biggest variant, and replies cross a socket one at a time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Ok(Box<Response>),
+    Err(RpcError),
+}
+
+impl Outcome {
+    #[must_use]
+    pub fn ok(response: Response) -> Self {
+        Self::Ok(Box::new(response))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    NotFound,
+    /// The operation was refused for a reason the user can act on: a rebase in progress, a
+    /// reftable repository, a plan needing confirmation.
+    Refused,
+    InvalidArgument,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Response {
+    Attached(RepoInfo),
+    Detached,
+    Status(Vec<RepoInfo>),
+    Intent(IntentDetail),
+    Intents(IntentPage),
+    Snapshot(SnapshotInfo),
+    Snapshots(Vec<SnapshotInfo>),
+    Diff(DiffResult),
+    Plan(PlanResult),
+    Restored(RestoreResult),
+    Policy(PolicyResult),
+    Doctor(DoctorResult),
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoInfo {
+    pub repo_id: String,
+    pub root: String,
+    pub watching: bool,
+    pub head_ref: Option<String>,
+    pub head: Option<String>,
+    pub repo_state: String,
+    pub snapshots: u64,
+    pub intents: u64,
+    /// Set when the incremental view is not trusted and a rescan is pending.
+    pub needs_full_scan: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentPage {
+    pub intents: Vec<IntentSummary>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentSummary {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    pub agent: Option<String>,
+    pub status: String,
+    pub confidence: u8,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub files: u32,
+    pub bursts: u32,
+    /// What `restore --before` targets. `None` means the operation cannot be offered.
+    pub before_snapshot: Option<String>,
+    pub latest_snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentDetail {
+    pub summary: IntentSummary,
+    pub body: Option<String>,
+    pub paths: Vec<PathChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathChange {
+    pub path: String,
+    pub change: String,
+    /// `editor_save` vs `fs_write`: the available human-versus-agent discriminator.
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub id: String,
+    pub commit: String,
+    pub tree: String,
+    pub kind: String,
+    pub fidelity: String,
+    pub created_at: i64,
+    pub files: u32,
+    pub omissions: u32,
+    pub intent_id: Option<String>,
+    pub intent_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffResult {
+    pub from: String,
+    pub to: String,
+    pub files: Vec<DiffFile>,
+    pub unified: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffFile {
+    pub path: String,
+    pub change: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanResult {
+    pub target_snapshot: String,
+    pub pre_image_tree: String,
+    pub ops: u32,
+    pub summary: String,
+    pub paths: Vec<String>,
+    pub filtered_out: u32,
+    pub omissions: Vec<String>,
+    pub needs_confirmation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreResult {
+    pub restore_id: String,
+    pub target_snapshot: String,
+    /// Snapshot taken before the rewrite. This is what `engram undo` restores.
+    pub pre_restore_snapshot: String,
+    pub ops_applied: u32,
+    pub bytes_written: u64,
+    pub omissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyResult {
+    pub target: String,
+    pub captured: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorResult {
+    pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+impl DoctorResult {
+    #[must_use]
+    pub fn all_ok(&self) -> bool {
+        self.checks.iter().all(|c| c.ok)
+    }
 }
 
 #[cfg(test)]
@@ -73,19 +377,167 @@ mod tests {
     }
 
     #[test]
-    fn mutating_methods_are_a_subset_of_methods() {
-        for m in MUTATING_METHODS {
-            assert!(METHODS.contains(m), "{m} is not a declared method");
+    fn only_restore_calls_are_mutating() {
+        let mutating = [
+            Call::RestoreApply {
+                id: "x".into(),
+                before: false,
+                paths: vec![],
+                force: false,
+            },
+            Call::RestoreUndo { path: None },
+        ];
+        for c in &mutating {
+            assert!(c.is_mutating(), "{} should be mutating", c.method());
+        }
+
+        // Planning is a read. Conflating it with applying would either gate the safe
+        // operation or, worse, imply the unsafe one was gated.
+        let reads = [
+            Call::RestorePlan {
+                id: "x".into(),
+                before: false,
+                paths: vec![],
+            },
+            Call::IntentList {
+                path: None,
+                limit: None,
+                cursor: None,
+            },
+            Call::DoctorRun { path: None },
+        ];
+        for c in &reads {
+            assert!(!c.is_mutating(), "{} should be a read", c.method());
         }
     }
 
     #[test]
-    fn reads_are_not_classified_as_mutating() {
-        for m in ["intent.list", "snapshot.diff", "restore.plan", "doctor.run"] {
-            assert!(!is_mutating(m), "{m} must not require approval");
+    fn calls_round_trip_through_json() {
+        let calls = [
+            Call::RepoAttach {
+                path: "/w/api".into(),
+            },
+            Call::IntentBegin {
+                path: None,
+                title: "add rate limiting".into(),
+                body: Some("token bucket".into()),
+                agent: Some("claude-code".into()),
+                source: Some("mcp".into()),
+            },
+            Call::RestoreApply {
+                id: "01JI".into(),
+                before: true,
+                paths: vec!["src/a.rs".into()],
+                force: false,
+            },
+            Call::Shutdown,
+        ];
+        for call in calls {
+            let env = Envelope {
+                id: 42,
+                call: call.clone(),
+            };
+            let json = serde_json::to_string(&env).unwrap();
+            let back: Envelope = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.id, 42);
+            assert_eq!(back.call.method(), call.method());
         }
-        // restore.plan is a read; restore.apply is not. Conflating them would gate the
-        // safe operation and, worse, suggest the unsafe one is also gated.
-        assert!(is_mutating("restore.apply"));
+    }
+
+    #[test]
+    fn replies_round_trip_including_errors() {
+        let ok = Reply {
+            id: 1,
+            outcome: Outcome::ok(Response::Done),
+        };
+        let json = serde_json::to_string(&ok).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Reply>(&json).unwrap().outcome,
+            Outcome::Ok(b) if matches!(*b, Response::Done)
+        ));
+
+        let err = Reply {
+            id: 2,
+            outcome: Outcome::Err(RpcError {
+                kind: ErrorKind::Refused,
+                message: "a rebase is in progress".into(),
+            }),
+        };
+        let json = serde_json::to_string(&err).unwrap();
+        let back: Reply = serde_json::from_str(&json).unwrap();
+        match back.outcome {
+            Outcome::Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Refused);
+                assert!(e.message.contains("rebase"));
+            }
+            Outcome::Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    #[test]
+    fn method_names_are_unique() {
+        // They appear in the journal and in logs, so a duplicate would make two different
+        // operations indistinguishable after the fact.
+        let calls = [
+            Call::RepoAttach {
+                path: String::new(),
+            },
+            Call::RepoDetach {
+                path: String::new(),
+            },
+            Call::RepoStatus { path: None },
+            Call::IntentBegin {
+                path: None,
+                title: String::new(),
+                body: None,
+                agent: None,
+                source: None,
+            },
+            Call::IntentEnd {
+                intent_id: String::new(),
+                outcome: String::new(),
+            },
+            Call::IntentList {
+                path: None,
+                limit: None,
+                cursor: None,
+            },
+            Call::IntentGet { id: String::new() },
+            Call::SnapshotCheckpoint {
+                path: None,
+                intent_id: None,
+                label: None,
+            },
+            Call::SnapshotList {
+                path: None,
+                limit: None,
+            },
+            Call::SnapshotDiff {
+                id: String::new(),
+                vs: None,
+                path_filter: None,
+                stat: false,
+            },
+            Call::RestorePlan {
+                id: String::new(),
+                before: false,
+                paths: vec![],
+            },
+            Call::RestoreApply {
+                id: String::new(),
+                before: false,
+                paths: vec![],
+                force: false,
+            },
+            Call::RestoreUndo { path: None },
+            Call::PolicyExplain {
+                path: None,
+                target: String::new(),
+            },
+            Call::DoctorRun { path: None },
+            Call::Shutdown,
+        ];
+        let names: std::collections::BTreeSet<&str> = calls.iter().map(Call::method).collect();
+        assert_eq!(names.len(), calls.len(), "duplicate method name");
     }
 }

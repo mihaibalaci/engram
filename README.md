@@ -20,13 +20,26 @@ engram undo                      # and that was reversible too
 
 ## Status
 
-**Under construction.** Steps 1-5 of the [build order](docs/DESIGN-PHASE1.md#17-build-order)
-are done: the data model, snapshot capture against real git objects, the watcher with its
-capture policy, restore with crash recovery, and the MCP server. 245 tests. The daemon's RPC
-server and the rest of the CLI are not written yet.
+**Working, unpolished.** All six implementation steps of the
+[build order](docs/DESIGN-PHASE1.md#17-build-order) are done. 260 tests, including acceptance
+tests that drive the real binaries against real git repositories.
 
-`engram mcp` speaks MCP 2026-07-28 over stdio today, though its backend has nothing to talk to
-until the daemon serves RPC. Every other `engram` command exits 70.
+You can point it at a repository today:
+
+```sh
+cargo build --release
+engram init                          # start watching this repo
+engram list                          # what has been recorded
+engram restore --before <intent>     # undo a session
+engram undo                          # and undo that
+```
+
+Add it to an agent as an MCP server with `engram mcp` (protocol revision 2026-07-28) and the
+agent can declare intents, which is what makes the timeline readable and gives each session a
+restore point.
+
+What is not built: no UI, and no code map. The next step is deliberately to *use this for a week*
+before writing a line of either — see the strategic bet below.
 
 ## Design
 
@@ -56,6 +69,9 @@ This tool writes to your working tree, so the contract is the product:
   confirmation request first, and the approval is single-use, expires in two minutes, and is
   bound to a digest of the exact plan — so an approval for one file cannot be redeemed against
   a plan that rewrites four hundred.
+- **Undoing a session leaves your own work alone.** `restore --before <intent>` is scoped to the
+  paths that session touched, and says how many other changes it is leaving untouched. Files you
+  saved from your editor during the session are excluded outright.
 - **A crash cannot leave a torn file.** Every write goes to a temporary file inside `.git`,
   is fsynced, then `rename(2)`d into place, so a reader sees the old content or the new one
   and never half of either. The fault-injection tests kill a real process mid-restore and
@@ -75,7 +91,7 @@ as well; and `git push --mirror` would publish `refs/engram/*`.
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 245 tests
+cargo test --workspace        # 260 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin engramd       # creates and migrates the index, then exits
 ```
@@ -91,9 +107,9 @@ crates/engram-store    the only module that knows SQL
 crates/engram-git      snapshot and restore against the git object database
 crates/engram-watch    watching, burst detection, capture policy, secret scan
 crates/engram-intent   MCP server and attribution; session adapters TODO
-crates/engram-rpc      wire types shared by daemon, CLI, extension, MCP   (scaffold)
-crates/engramd         the daemon
-crates/engram-cli      the `engram` binary
+crates/engram-rpc      wire types and transport shared by daemon, CLI and MCP
+crates/engramd         the daemon: socket server, watch threads, single writer
+crates/engram-cli      the `engram` binary, and the MCP server entry point
 ```
 
 ## License
