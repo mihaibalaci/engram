@@ -3,17 +3,24 @@
 //! Owns the single writer connection to the index, the `refs/engram/*` namespace, and one watch
 //! thread per attached worktree. Clients speak newline-delimited JSON over a Unix socket.
 //!
-//! # Single instance, enforced by `flock`
+//! # Single instance, enforced by `flock` — and continuously re-checked
 //!
-//! Exactly one daemon per machine, because exactly one process may write the index. The guard
-//! is an advisory lock on a sibling lockfile, not a check for the socket's existence: a socket
-//! file left behind by a killed process is indistinguishable from a live one by looking, and
-//! "is the daemon running" answered wrongly means either two writers or a tool that refuses to
-//! start.
+//! Exactly one daemon per machine, because exactly one process may write the index. The guard is
+//! an advisory lock on a sibling lockfile, not a check for the socket's existence: a socket file
+//! left behind by a killed process is indistinguishable from a live one by looking, and "is the
+//! daemon running" answered wrongly means either two writers or a tool that refuses to start.
+//!
+//! Acquiring the lock is not sufficient on its own. `flock` binds to an inode, so deleting the
+//! lock file leaves the holder locking an unlinked inode while the next daemon locks a fresh file
+//! at the same path — two processes, each certain it is the only writer. [`lifecycle::Sentinel`]
+//! therefore re-checks ownership of both the lock and the socket on an interval and exits if
+//! either has been replaced. See that module for why identity, not existence, is the thing to
+//! check.
 
 #![forbid(unsafe_code)]
 
 mod engine;
+mod lifecycle;
 mod repo;
 mod server;
 

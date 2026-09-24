@@ -10,6 +10,7 @@ use engram_rpc::{Connection, Envelope, Outcome, Reply, TransportError};
 use engram_store::Store;
 
 use crate::engine::Engine;
+use crate::lifecycle::{self, Sentinel, StopReason};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -28,7 +29,9 @@ pub enum ServeError {
 }
 
 pub fn run(store: Store, socket: &Path, lock: &Path) -> Result<(), ServeError> {
-    let _guard = SingleInstance::acquire(lock)?;
+    // Held for the whole function: dropping it releases the lock, so this binding is what makes
+    // "one daemon per machine" true for the duration.
+    let _instance = SingleInstance::acquire(lock)?;
 
     // The lock is ours, so any socket file here is a leftover from a dead process and safe to
     // remove. Doing this without the lock would be how two daemons end up fighting.
@@ -43,7 +46,13 @@ pub fn run(store: Store, socket: &Path, lock: &Path) -> Result<(), ServeError> {
     let engine = Engine::new(store);
     report_unresolved_restores(&engine);
 
-    tracing::info!(socket = %socket.display(), "listening");
+    // Recorded straight after binding and locking, so the sentinel knows which inodes are ours.
+    let mut sentinel = Sentinel::new(socket, lock);
+    tracing::info!(
+        socket = %socket.display(),
+        idle_timeout_secs = lifecycle::idle_timeout().map_or(0, |d| d.as_secs()),
+        "listening"
+    );
 
     // Non-blocking accept with a poll, so the shutdown flag is noticed promptly. A blocking
     // accept ignores the flag until the *next* connection arrives, which meant `engram stop`
@@ -51,6 +60,7 @@ pub fn run(store: Store, socket: &Path, lock: &Path) -> Result<(), ServeError> {
     // in one test run.
     listener.set_nonblocking(true)?;
     let mut connections: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut reason = StopReason::Requested;
 
     while !engine.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -58,6 +68,7 @@ pub fn run(store: Store, socket: &Path, lock: &Path) -> Result<(), ServeError> {
                 // Blocking again for the connection itself: a request handler should wait on its
                 // peer, and only the accept loop needs to stay responsive to shutdown.
                 stream.set_nonblocking(false)?;
+                sentinel.touch();
                 let engine = engine.clone();
                 // One thread per connection. Connections are short-lived and few — a CLI
                 // invocation, an editor, an MCP bridge — so a pool would be machinery without a
@@ -71,15 +82,39 @@ pub fn run(store: Store, socket: &Path, lock: &Path) -> Result<(), ServeError> {
                 connections.retain(|h| !h.is_finished());
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(stop) = sentinel.poll(engine.attached_count()) {
+                    reason = stop;
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(e) => tracing::warn!(%e, "accept failed"),
         }
     }
 
-    tracing::info!("shutting down");
+    match reason {
+        StopReason::Requested | StopReason::Idle => {
+            tracing::info!(reason = reason.as_str(), "shutting down");
+        }
+        // Not routine: something removed a file this process depends on, and anyone debugging a
+        // vanished daemon needs to find out why from the log.
+        StopReason::SocketLost | StopReason::LockLost => {
+            tracing::warn!(
+                reason = reason.as_str(),
+                "exiting: this daemon no longer owns its {}. Another daemon may have taken over.",
+                if reason == StopReason::LockLost {
+                    "lock"
+                } else {
+                    "socket"
+                }
+            );
+        }
+    }
+
     engine.shutdown_watchers();
-    let _ = std::fs::remove_file(socket);
+    if reason.may_remove_socket() {
+        let _ = std::fs::remove_file(socket);
+    }
     Ok(())
 }
 

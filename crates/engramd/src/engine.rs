@@ -92,6 +92,15 @@ impl Engine {
         f(&guard)
     }
 
+    /// How many worktrees are being watched.
+    ///
+    /// Drives the idle timeout: a daemon watching something is never idle, because somebody is
+    /// relying on it to capture their edits.
+    #[must_use]
+    pub fn attached_count(&self) -> usize {
+        self.repos.lock().map(|r| r.len()).unwrap_or(0)
+    }
+
     /// Stop every watch thread and wait for them.
     ///
     /// Joined rather than abandoned: a watch thread mid-snapshot holds the store lock, and
@@ -245,6 +254,22 @@ impl Engine {
             .lock()
             .map_err(|_| internal("threads lock"))?
             .push(thread);
+
+        // Wait for the watcher to actually be watching before reporting success. `engram init`
+        // prints "Watching <path>", and that had better be true when it returns — otherwise edits
+        // made in the next second are silently missed and `engram doctor` contradicts the message
+        // the user just read. Bounded, because a watcher that cannot start must surface as a
+        // not-watching repository rather than hanging the command.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !watched.is_running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !watched.is_running() {
+            tracing::warn!(
+                root = %root.display(),
+                "attached, but the watcher did not start; edits will not be captured"
+            );
+        }
 
         self.journal(
             Some(repo_id),

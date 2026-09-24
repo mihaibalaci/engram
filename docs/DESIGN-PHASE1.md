@@ -671,6 +671,44 @@ passes every textual test. Every intermediate component is therefore verified to
 directory, and there is a test that plants such a link over a real directory and asserts the
 file outside the worktree is untouched.
 
+### Four daemon bugs found by deploying to a remote host
+
+None of these was reachable from the test suite as it stood, and all four were found within
+minutes of installing on a real machine. Recorded because the *kind* of bug is the lesson: each one
+was the daemon carrying on while an assumption underneath it had quietly stopped being true.
+
+**`engram stop` did not stop the daemon.** The accept loop blocked until the next connection
+arrived, so the shutdown flag went unread. The command reported success and the process lived on —
+four orphaned daemons in one run. Fixed with a non-blocking accept and a 50 ms poll.
+
+**A daemon whose socket file was removed ran forever.** One daemon shut down and deleted the
+socket; another kept polling `accept()` on its own now-unlinked listener at 20 polls a second,
+unreachable by any client, with nothing able to tell it to stop.
+
+**The `flock` single-instance guard was defeatable by `rm`.** `flock` binds to an inode, so
+deleting the lock file leaves the holder locked to an unlinked inode while the next daemon creates
+a fresh file at the same path and locks *that*. Two processes, each certain it was the only writer
+to the index. This was not hypothetical — a cleanup command did exactly this on the deployed host
+and produced two live daemons.
+
+**The idle timeout was specified and never implemented.** §2 says the daemon exits after 30 minutes
+with no attached repositories. It never exited.
+
+All four now go through `lifecycle::Sentinel`, which re-checks on an interval that the socket and
+lock paths still resolve to *this* process's inodes, and that an unattached daemon has not been
+idle past its timeout. Two design points worth keeping:
+
+- **Identity, not existence.** Checking that the lock file still exists would not have caught the
+  two-daemon case; checking that it is still the same inode does.
+- **Losing a resource must not delete its replacement.** Whatever now sits at that path belongs to
+  another daemon that is doing nothing wrong, so `SocketLost` and `LockLost` exit *without*
+  cleaning up, while `Requested` and `Idle` clean up normally.
+
+A fifth, smaller one: `engram init` printed "Watching <path>" before the watch thread had entered
+its loop, so the message could be false and `engram doctor` would immediately contradict it.
+`attach` now waits (bounded) for the watcher to actually be running, and says so plainly when it
+is not.
+
 ### What step 6 changed about restore semantics
 
 Running against a real repository immediately broke acceptance criterion 4 — "every unrelated

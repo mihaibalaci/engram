@@ -567,6 +567,7 @@ dependencies = [
  "gix",
  "rusqlite",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tracing",
  "tracing-subscriber",

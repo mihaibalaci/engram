@@ -171,10 +171,17 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
             })?;
             emit(cli, &r, |r| {
                 if let Response::Attached(info) = r {
-                    println!("Watching {}", info.root);
-                    println!();
-                    println!("Edits are grouped into bursts and snapshotted as they settle.");
-                    println!("Nothing touches your branch, HEAD or the index.");
+                    if info.watching {
+                        println!("Watching {}", info.root);
+                        println!();
+                        println!("Edits are grouped into bursts and snapshotted as they settle.");
+                        println!("Nothing touches your branch, HEAD or the index.");
+                    } else {
+                        // Never claim to be watching when we are not: the whole value proposition
+                        // is that edits get captured.
+                        println!("Attached {} — but the watcher did not start.", info.root);
+                        println!("Edits are NOT being captured. Run `engram doctor` for details.");
+                    }
                     println!();
                     println!("  engram list       see what has been recorded");
                     println!("  engram status     check the daemon");
