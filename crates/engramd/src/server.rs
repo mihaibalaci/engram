@@ -10,7 +10,16 @@ use engram_rpc::{Connection, Envelope, Outcome, Reply, TransportError};
 use engram_store::Store;
 
 use crate::engine::Engine;
+use crate::http;
 use crate::lifecycle::{self, Sentinel, StopReason};
+
+/// UI port, or 0 to let the OS pick a free one.
+fn ui_port() -> u16 {
+    std::env::var("ENGRAM_UI_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -28,7 +37,7 @@ pub enum ServeError {
     Io(#[from] std::io::Error),
 }
 
-pub fn run(store: Store, socket: &Path, lock: &Path) -> Result<(), ServeError> {
+pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result<(), ServeError> {
     // Held for the whole function: dropping it releases the lock, so this binding is what makes
     // "one daemon per machine" true for the duration.
     let _instance = SingleInstance::acquire(lock)?;
@@ -45,6 +54,18 @@ pub fn run(store: Store, socket: &Path, lock: &Path) -> Result<(), ServeError> {
 
     let engine = Engine::new(store);
     report_unresolved_restores(&engine);
+
+    // The web UI, on loopback with a fresh token per start. Failing to start it is a warning, not a
+    // fatal error: the CLI and MCP paths are the product, and a port conflict must not stop them.
+    match http::issue_token(state_dir)
+        .and_then(|token| http::start(engine.clone(), token, ui_port()).map(|addr| (addr, ())))
+    {
+        Ok((addr, ())) => {
+            std::fs::write(state_dir.join("ui.addr"), addr.to_string()).ok();
+            tracing::info!(%addr, "web ui listening on loopback");
+        }
+        Err(e) => tracing::warn!(%e, "web ui unavailable"),
+    }
 
     // Recorded straight after binding and locking, so the sentinel knows which inodes are ours.
     let mut sentinel = Sentinel::new(socket, lock);

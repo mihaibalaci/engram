@@ -564,6 +564,7 @@ dependencies = [
  "engram-rpc",
  "engram-store",
  "engram-watch",
+ "getrandom 0.4.3",
  "gix",
  "rusqlite",
  "serde_json",

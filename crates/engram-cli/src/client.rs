@@ -123,6 +123,20 @@ fn spawn_daemon() -> Result<(), ClientError> {
     Ok(())
 }
 
+/// The web UI's URL, including this daemon's token.
+///
+/// Both the address and the token are written by the daemon at startup, so the CLI never has to
+/// guess a port or hold a secret of its own.
+pub fn ui_url() -> Result<String, ClientError> {
+    let dir = state_dir()?;
+    let addr = std::fs::read_to_string(dir.join("ui.addr")).map_err(|_| {
+        ClientError::Config("the daemon has not started its web UI. Check the daemon log.".into())
+    })?;
+    let token = std::fs::read_to_string(dir.join("ui.token"))
+        .map_err(|_| ClientError::Config("no UI token found; restart the daemon.".into()))?;
+    Ok(format!("http://{}/?token={}", addr.trim(), token.trim()))
+}
+
 /// Where the daemon's log lives, for error messages that need to point at it.
 pub fn log_path() -> Result<PathBuf, ClientError> {
     Ok(state_dir()?.join("engramd.log"))

@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 mod engine;
+mod http;
 mod lifecycle;
 mod repo;
 mod server;
@@ -67,7 +68,7 @@ fn main() -> ExitCode {
     };
     tracing::info!(db = %paths.db.display(), "index ready");
 
-    match server::run(store, &paths.socket, &paths.lock) {
+    match server::run(store, &paths.socket, &paths.lock, &paths.root) {
         Ok(()) => ExitCode::SUCCESS,
         Err(server::ServeError::AlreadyRunning) => {
             // Not a failure: the CLI races to spawn us, and losing that race is the normal
@@ -83,6 +84,7 @@ fn main() -> ExitCode {
 }
 
 struct Paths {
+    root: PathBuf,
     db: PathBuf,
     socket: PathBuf,
     lock: PathBuf,
@@ -107,6 +109,7 @@ impl Paths {
             db: root.join("engram.db"),
             socket: root.join(engram_rpc::SOCKET_NAME),
             lock: root.join(engram_rpc::LOCK_NAME),
+            root,
         })
     }
 }

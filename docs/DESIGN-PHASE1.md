@@ -852,6 +852,55 @@ broken when inspecting by hand.
 
 ---
 
+## 13a. The web UI
+
+Built out of order. §17 says to use the CLI for a week before writing any UI, and that step was
+skipped on request — so the risk the parent doc names (a map admired once and never reopened) has
+not been retired, it has been deferred. What *is* honoured is the part of §4.9 that matters: the
+homepage is a vertical list of intents, newest first, and there is no graph anywhere in it.
+
+**Served by the daemon on loopback, at `/`.** `engram ui` prints or opens the URL. The page is a
+single self-contained HTML file embedded in the binary with `include_str!`.
+
+### Recorded decision: one HTML file, not React + Vite
+
+§4.9 nominated React, Vite, shadcn, React Flow and Sigma. This is one file with no build step, no
+npm, and no external requests. The surface is a list, a detail pane and a confirm dialog — there is
+no graph to render, because blast radius is phase 3 — and a release staying at two binaries with
+nothing else to install is worth more than a component library. The npm supply chain is also a real
+consideration for a tool whose pitch is that code never leaves the laptop.
+
+Revisit when the VS Code webview arrives and the surface genuinely grows. The decision is cheap to
+reverse: the HTTP API is the contract, and the page is replaceable without touching it.
+
+### Recorded decision: a hand-written HTTP server
+
+Everything beneath this layer is synchronous threads, so `axum` would mean adding Tokio to a process
+with no other use for it. Eight routes, one page, one user, loopback only. The tradeoff is explicit
+and stated in the module: it parses only what it needs, is not a general-purpose server, and must
+never be exposed beyond loopback — which is enforced by construction, since there is no option to
+bind anything else.
+
+### Four defences, because this API rewrites files
+
+`POST /api/restore` deletes and overwrites files in a working tree, and `GET /api/intent/:id`
+returns prompt text. That makes it the most dangerous surface in the product.
+
+| Defence | Attack it stops |
+|---|---|
+| Bound to `127.0.0.1`, no option otherwise | Anything originating off-machine. Remote access is an SSH tunnel, which leaves authentication with sshd rather than reinventing it here |
+| 256-bit bearer token, fresh per daemon start, written `0600` | Another local process or a web page you are visiting driving the API. **Loopback is not an authorisation boundary** |
+| `Origin` and `Host` validation | A page on the internet POSTing to `127.0.0.1`, and DNS rebinding — where the browser resolves an attacker's domain to loopback and treats its origin as ours |
+| `confirm: true` required on restore | A restore arriving without the UI having shown a plan first, whether from a bug or from something driving the API directly |
+
+Verified against a running daemon: unauthenticated `401`, wrong token `401`, cross-origin `403`,
+rebinding `403`, unconfirmed restore `400`, and the page itself `401` without a token.
+
+The token travels in the URL so a single click works, then the page moves it into memory and strips
+it from the address bar, so it does not linger in history. A restrictive CSP (`default-src 'none'`)
+costs nothing because the page is entirely self-contained, and there is a test asserting it stays
+that way — an external reference would simply be blocked and break confusingly.
+
 ## 14. Recorded decisions
 
 | # | Decision | Rationale |

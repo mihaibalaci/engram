@@ -38,8 +38,14 @@ Add it to an agent as an MCP server with `engram mcp` (protocol revision 2026-07
 agent can declare intents, which is what makes the timeline readable and gives each session a
 restore point.
 
-What is not built: no UI, and no code map. The next step is deliberately to *use this for a week*
-before writing a line of either — see the strategic bet below.
+There is a web UI, served by the daemon on loopback:
+
+```sh
+engram ui        # prints or opens the URL, token included
+```
+
+It leads with a timeline of intents, not a graph — see the strategic bet below. **There is still no
+code map**; structural blast radius is phase 3.
 
 ## Design
 
@@ -65,6 +71,10 @@ This tool writes to your working tree, so the contract is the product:
 - **Every restore is preceded by its own snapshot**, so every restore is undoable. This is
   enforced by a `NOT NULL` in the schema, not by application code that could be refactored
   away.
+- **The web UI is loopback-only and token-authenticated.** The API can rewrite files, so it binds
+  `127.0.0.1` with no option otherwise, requires a bearer token minted per daemon start, validates
+  `Origin` and `Host` against DNS rebinding, and refuses a restore that was not confirmed. To reach
+  it from another machine, forward the port over SSH rather than exposing it.
 - **An agent cannot restore without a human saying yes.** `engram_restore` over MCP returns a
   confirmation request first, and the approval is single-use, expires in two minutes, and is
   bound to a digest of the exact plan — so an approval for one file cannot be redeemed against

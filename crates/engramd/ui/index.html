@@ -1,0 +1,385 @@
+<!doctype html>
+<!--
+  Engram web UI.
+
+  One self-contained file: no build step, no npm, no external requests. That is deliberate, and it
+  is a departure from DESIGN.md §4.9, which nominated React + Vite + shadcn. The reasoning is in
+  docs/DESIGN-PHASE1.md; the short version is that this surface is a list, a detail pane and a
+  confirm dialog, and a release that is two binaries and nothing else is worth more than a component
+  library. When the VS Code webview arrives and the surface grows, revisit.
+
+  The design is emphatic about one thing and it is honoured here: lead with a timeline, not a graph.
+  There is no graph. The homepage is a list of intents, newest first, because that is what someone
+  scans when something has just gone wrong.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engram</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #e6e8ec;
+    --dim: #8b929f; --accent: #7aa2f7; --warn: #e0af68; --danger: #f7768e; --ok: #9ece6a;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 16px; padding: 14px 20px;
+    border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 5;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+  header .repo { color: var(--dim); font-family: var(--mono); font-size: 12px; }
+  header .spacer { flex: 1; }
+  button {
+    font: inherit; background: var(--panel); color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 11px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.danger { border-color: #5a2a36; color: var(--danger); }
+  button.danger:hover:not(:disabled) { border-color: var(--danger); }
+  main { display: grid; grid-template-columns: minmax(340px, 420px) 1fr; min-height: calc(100vh - 53px); }
+  #list { border-right: 1px solid var(--line); overflow-y: auto; }
+  #detail { padding: 20px 24px; overflow-y: auto; }
+  .intent {
+    padding: 12px 20px; border-bottom: 1px solid var(--line); cursor: pointer;
+  }
+  .intent:hover { background: #13161c; }
+  .intent[aria-selected="true"] { background: #1a1f2b; box-shadow: inset 2px 0 0 var(--accent); }
+  .intent .title { font-weight: 500; margin-bottom: 3px; }
+  .intent .meta { color: var(--dim); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .tag {
+    font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line);
+    color: var(--dim);
+  }
+  .tag.open { color: var(--warn); border-color: #4a3a22; }
+  .tag.guess { color: var(--warn); border-color: #4a3a22; }
+  h2 { font-size: 17px; margin: 0 0 14px; font-weight: 600; }
+  dl { display: grid; grid-template-columns: 120px 1fr; gap: 4px 14px; margin: 0 0 18px; }
+  dt { color: var(--dim); font-size: 12px; }
+  dd { margin: 0; font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  .body {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: 10px 12px; margin: 0 0 18px; white-space: pre-wrap; color: var(--dim);
+    font-size: 13px; max-height: 160px; overflow-y: auto;
+  }
+  ul.files { list-style: none; margin: 0; padding: 0; font-family: var(--mono); font-size: 12px; }
+  ul.files li { padding: 3px 0; display: flex; gap: 10px; align-items: baseline; }
+  .kind { color: var(--dim); width: 58px; flex: none; }
+  .mine { color: var(--warn); font-size: 11px; }
+  .actions { display: flex; gap: 8px; margin: 20px 0 0; flex-wrap: wrap; }
+  .empty { color: var(--dim); padding: 28px 20px; }
+  .empty code { font-family: var(--mono); color: var(--text); }
+  .banner {
+    padding: 9px 14px; border-radius: 6px; margin-bottom: 16px; font-size: 13px;
+    border: 1px solid var(--line); background: var(--panel);
+  }
+  .banner.warn { border-color: #4a3a22; color: var(--warn); }
+  .banner.danger { border-color: #5a2a36; color: var(--danger); }
+  .banner.ok { border-color: #2f4a22; color: var(--ok); }
+  dialog {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 20px; max-width: 620px; width: 92%;
+  }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  dialog h3 { margin: 0 0 10px; font-size: 15px; }
+  dialog .plan {
+    font-family: var(--mono); font-size: 12px; background: var(--bg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 10px;
+    max-height: 240px; overflow-y: auto; margin: 10px 0;
+  }
+  .note { color: var(--dim); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Engram</h1>
+  <span class="repo" id="repo">connecting…</span>
+  <span class="spacer"></span>
+  <button id="refresh">Refresh</button>
+  <button id="undo" title="Reverse the last restore">Undo last restore</button>
+</header>
+
+<main>
+  <div id="list"><div class="empty">Loading…</div></div>
+  <div id="detail"><div class="empty">Select an intent.</div></div>
+</main>
+
+<dialog id="confirm">
+  <h3 id="confirm-title">Restore?</h3>
+  <div id="confirm-body"></div>
+  <div class="actions">
+    <button id="confirm-cancel">Cancel</button>
+    <button id="confirm-go" class="danger">Restore these files</button>
+  </div>
+</dialog>
+
+<script>
+"use strict";
+
+// The token arrives in the URL so a single click on the printed link works. It is moved into memory
+// and stripped from the address bar immediately, so it does not sit in history or get copied out of
+// the location bar by accident.
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+history.replaceState(null, "", location.pathname);
+
+const $ = (id) => document.getElementById(id);
+let intents = [];
+let selected = null;
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    ...options,
+    headers: {
+      "Authorization": "Bearer " + TOKEN,
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  const text = await res.text();
+  let json;
+  try { json = text ? JSON.parse(text) : {}; } catch { json = { error: text }; }
+  if (!res.ok) throw new Error(json.error || `${res.status} ${res.statusText}`);
+  return json;
+}
+
+const ago = (micros) => {
+  const s = Math.max(0, Math.floor((Date.now() * 1000 - micros) / 1e6));
+  if (s < 10) return "just now";
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+};
+
+// ULIDs sort in creation order, so recent ids differ at the *end*. Truncating from the front would
+// render every id in a session identically.
+const short = (id) => (id && id.length > 8 ? id.slice(-8) : id || "");
+const el = (tag, props = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v);
+  }
+  // Always appended as text nodes: nothing from the daemon — prompt text, paths, agent names — is
+  // ever parsed as HTML.
+  for (const kid of kids.flat()) {
+    if (kid == null) continue;
+    n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
+};
+
+function banner(kind, text) {
+  return el("div", { class: "banner " + kind }, text);
+}
+
+async function loadStatus() {
+  try {
+    const { status } = await api("/api/status");
+    const repo = status && status[0];
+    if (!repo) {
+      $("repo").textContent = "no repository attached";
+      return null;
+    }
+    $("repo").textContent = repo.root;
+    return repo;
+  } catch (e) {
+    $("repo").textContent = "daemon unreachable: " + e.message;
+    return null;
+  }
+}
+
+async function loadIntents() {
+  const list = $("list");
+  try {
+    const page = await api("/api/intents?limit=100");
+    intents = page.intents.intents || [];
+  } catch (e) {
+    list.replaceChildren(banner("danger", "Could not load intents: " + e.message));
+    return;
+  }
+
+  if (intents.length === 0) {
+    list.replaceChildren(
+      el("div", { class: "empty" },
+        el("p", {}, "No intents recorded yet."),
+        el("p", {}, "Engram records an intent when an agent declares one over MCP, and groups your edits into bursts either way."),
+        el("p", {}, "Start an agent session, or run "),
+        el("p", {}, el("code", {}, "engram checkpoint -m \"...\""))));
+    return;
+  }
+
+  list.replaceChildren(...intents.map((i) => {
+    const meta = [el("span", {}, i.files + " file" + (i.files === 1 ? "" : "s")),
+                  el("span", {}, ago(i.started_at))];
+    if (i.agent) {
+      // Confidence below 80 is a guess and is rendered as one. Overclaiming attribution is how a
+      // tool like this loses credibility.
+      meta.push(i.confidence >= 80
+        ? el("span", { class: "tag" }, i.agent)
+        : el("span", { class: "tag guess" }, "likely " + i.agent));
+    }
+    if (i.status === "open") meta.push(el("span", { class: "tag open" }, "open"));
+    if (!i.before_snapshot) meta.push(el("span", { class: "tag" }, "no restore point"));
+
+    const row = el("div", { class: "intent", role: "option", tabindex: "0" },
+      el("div", { class: "title" }, i.title),
+      el("div", { class: "meta" }, meta));
+    row.addEventListener("click", () => select(i.id));
+    row.addEventListener("keydown", (e) => { if (e.key === "Enter") select(i.id); });
+    if (i.id === selected) row.setAttribute("aria-selected", "true");
+    return row;
+  }));
+}
+
+async function select(id) {
+  selected = id;
+  await loadIntents();
+  const detail = $("detail");
+  detail.replaceChildren(el("div", { class: "empty" }, "Loading…"));
+
+  let d;
+  try {
+    d = (await api("/api/intent/" + encodeURIComponent(id))).intent;
+  } catch (e) {
+    detail.replaceChildren(banner("danger", e.message));
+    return;
+  }
+
+  const s = d.summary;
+  const nodes = [el("h2", {}, s.title)];
+
+  const dl = el("dl", {},
+    el("dt", {}, "id"), el("dd", {}, s.id),
+    el("dt", {}, "source"), el("dd", {}, s.source + (s.agent ? " · " + s.agent : "")),
+    el("dt", {}, "status"), el("dd", {}, s.status),
+    el("dt", {}, "started"), el("dd", {}, ago(s.started_at)),
+    el("dt", {}, "restore to"),
+    el("dd", {}, s.before_snapshot ? short(s.before_snapshot) : "unavailable"));
+  nodes.push(dl);
+
+  if (!s.before_snapshot) {
+    nodes.push(banner("warn",
+      "No snapshot was taken before this intent, so it cannot be undone. This happens when the daemon had no trustworthy view of the working tree at the time."));
+  }
+  if (s.confidence < 80) {
+    nodes.push(banner("warn",
+      "Attribution confidence " + s.confidence + "%: this grouping is inferred, not declared by the agent."));
+  }
+  if (d.body) nodes.push(el("div", { class: "body" }, d.body));
+
+  if (d.paths && d.paths.length) {
+    nodes.push(el("h2", {}, d.paths.length + " file" + (d.paths.length === 1 ? "" : "s")));
+    nodes.push(el("ul", { class: "files" }, d.paths.map((p) =>
+      el("li", {},
+        el("span", { class: "kind" }, p.change),
+        el("span", {}, p.path),
+        // The one signal distinguishing a human edit from an agent's.
+        p.origin === "editor_save" ? el("span", { class: "mine" }, "your edit") : null))));
+  }
+
+  const undoBtn = el("button", { class: "danger" }, "Restore to before this session");
+  undoBtn.disabled = !s.before_snapshot;
+  undoBtn.addEventListener("click", () => planRestore(s.id, true, s.title));
+  nodes.push(el("div", { class: "actions" }, undoBtn));
+  nodes.push(el("p", { class: "note" },
+    "Restoring rewrites files only. Your branch, HEAD and staged changes are untouched, and it is undoable."));
+
+  detail.replaceChildren(...nodes);
+}
+
+async function planRestore(id, before, title) {
+  let plan;
+  try {
+    plan = (await api("/api/plan", {
+      method: "POST",
+      body: JSON.stringify({ id, before }),
+    })).plan;
+  } catch (e) {
+    alert("Could not compute a plan: " + e.message);
+    return;
+  }
+
+  if (plan.ops === 0) {
+    alert("Nothing to restore: the working tree already matches that snapshot.");
+    return;
+  }
+
+  $("confirm-title").textContent = "Restore " + plan.ops + " file" + (plan.ops === 1 ? "" : "s") + "?";
+  const body = [
+    el("p", {}, "Undoing “" + title + "”."),
+    el("div", { class: "plan" }, plan.paths.join("\n")),
+    el("p", { class: "note" }, plan.summary),
+  ];
+  if (plan.filtered_out > 0) {
+    body.push(banner("ok", plan.filtered_out + " other change(s) are outside this session and will be left alone."));
+  }
+  if (plan.omissions && plan.omissions.length) {
+    // Never let someone believe a restore was complete when it was not.
+    body.push(banner("danger",
+      plan.omissions.length + " path(s) were never captured and cannot be restored: " + plan.omissions.join(", ")));
+  }
+  $("confirm-body").replaceChildren(...body);
+
+  const dialog = $("confirm");
+  const go = $("confirm-go");
+  go.onclick = async () => {
+    go.disabled = true;
+    try {
+      const r = (await api("/api/restore", {
+        method: "POST",
+        body: JSON.stringify({ id, before, confirm: true }),
+      })).restored;
+      dialog.close();
+      await refresh();
+      $("detail").prepend(banner("ok",
+        "Restored " + r.ops_applied + " file(s). Your working tree now differs from HEAD; `git status` will show the restored content as uncommitted changes. Use “Undo last restore” to reverse it."));
+    } catch (e) {
+      alert("Restore failed: " + e.message);
+    } finally {
+      go.disabled = false;
+    }
+  };
+  dialog.showModal();
+}
+
+$("confirm-cancel").addEventListener("click", () => $("confirm").close());
+
+$("undo").addEventListener("click", async () => {
+  if (!confirm("Reverse the last restore? This is itself snapshotted first, so it can be undone again.")) return;
+  try {
+    const r = (await api("/api/undo", { method: "POST" })).restored;
+    await refresh();
+    $("detail").prepend(banner("ok", "Reversed: " + r.ops_applied + " file(s) put back."));
+  } catch (e) {
+    alert("Undo failed: " + e.message);
+  }
+});
+
+async function refresh() {
+  const repo = await loadStatus();
+  await loadIntents();
+  if (repo && !repo.watching) {
+    $("list").prepend(banner("danger", "The watcher is not running, so edits are NOT being captured. Run `engram doctor`."));
+  }
+  if (repo && repo.needs_full_scan) {
+    $("list").prepend(banner("warn", "A rescan is pending; the most recent snapshots may be incomplete."));
+  }
+  if (selected) await select(selected);
+}
+
+$("refresh").addEventListener("click", refresh);
+refresh();
+// Polled rather than pushed: server-sent events would mean holding a connection open in a
+// hand-written HTTP server, and a five-second refresh is indistinguishable from live for a timeline.
+setInterval(() => { if (!$("confirm").open) refresh(); }, 5000);
+</script>
+</body>
+</html>

@@ -110,6 +110,12 @@ enum Command {
         command: PolicyCommand,
     },
 
+    /// Open the web UI, or print its URL.
+    Ui {
+        /// Print the URL instead of opening a browser.
+        #[arg(long)]
+        print: bool,
+    },
     /// Run as an MCP server on stdio. The guaranteed intent path.
     Mcp,
     /// Stop the daemon.
@@ -355,6 +361,25 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                 });
             }
         },
+        Command::Ui { print } => {
+            // Ensure the daemon is up, which is what starts the UI server and mints the token.
+            c.call(Call::RepoStatus { path: None })?;
+            let url = client::ui_url()?;
+            if *print || !open_browser(&url) {
+                println!("{url}");
+                println!();
+                println!("The token in that URL is this daemon's; it changes when the daemon");
+                println!("restarts. The server listens on loopback only — to reach it from");
+                println!("another machine, forward the port over SSH:");
+                println!();
+                let port = url
+                    .split(':')
+                    .nth(2)
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("PORT");
+                println!("  ssh -N -L {port}:127.0.0.1:{port} <user>@<host>");
+            }
+        }
         Command::Stop => {
             let r = c.call(Call::Shutdown)?;
             emit(cli, &r, |_| println!("Daemon stopped."));
@@ -375,6 +400,21 @@ fn emit(cli: &Cli, response: &Response, human: impl FnOnce(&Response)) {
     } else {
         human(response);
     }
+}
+
+/// Open a URL in the platform browser. Returns false if we could not.
+fn open_browser(url: &str) -> bool {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Ask for a yes.
