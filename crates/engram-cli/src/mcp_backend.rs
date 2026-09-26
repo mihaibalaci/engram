@@ -175,7 +175,19 @@ impl Backend for DaemonBackend {
             Response::Diff(d) => Ok(json!({
                 "from": d.from,
                 "to": d.to,
-                "files": d.files.iter().map(|f| json!({ "path": f.path, "change": f.change }))
+                "added": d.added,
+                "removed": d.removed,
+                // The content, which this tool previously withheld entirely. An agent asked
+                // to judge whether a change was right cannot do it from a list of filenames.
+                "unified": d.unified,
+                "truncated": d.truncated,
+                "files": d.files.iter().map(|f| json!({
+                    "path": f.path,
+                    "change": f.change,
+                    "added": f.added,
+                    "removed": f.removed,
+                    "suppressed": f.suppressed,
+                }))
                     .collect::<Vec<_>>(),
             })),
             other => Err(unexpected(&other)),
@@ -218,6 +230,37 @@ impl Backend for DaemonBackend {
             })),
             other => Err(unexpected(&other)),
         }
+    }
+
+    /// Collect what happened to the working tree since the agent's last call.
+    ///
+    /// Swallows errors and returns nothing. A failure here means the agent is not warned,
+    /// which is bad; turning the tool call it actually made into an error because the
+    /// warning channel is broken is worse.
+    fn take_notices(&mut self, repo: Option<&str>) -> Vec<engram_intent::mcp::server::Notice> {
+        let call = Call::NoticeList {
+            path: Self::repo(repo),
+            consume: true,
+        };
+        match self.call(call) {
+            Ok(Response::Notices(list)) => list
+                .notices
+                .into_iter()
+                .map(|n| engram_intent::mcp::server::Notice {
+                    id: n.id,
+                    kind: n.kind,
+                    message: n.message,
+                    detail: n.detail,
+                })
+                .collect(),
+            Ok(_) => Vec::new(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn acknowledge_notices(&mut self, ids: &[String]) -> Result<(), BackendError> {
+        self.call(Call::NoticeAck { ids: ids.to_vec() })?;
+        Ok(())
     }
 }
 

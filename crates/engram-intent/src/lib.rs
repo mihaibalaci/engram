@@ -1,7 +1,8 @@
 //! Intent capture and attribution.
 //!
 //! The MCP server is implemented in [`mcp`]. [`attribute`] below is the attribution decision
-//! rule. The session-transcript adapters remain scaffolded.
+//! rule. The session-transcript adapters live in `engramd::adapters`, because reading Cursor's
+//! SQLite state needs a database driver this crate deliberately does not carry.
 //!
 //! # Two paths, deliberately unequal
 //!
@@ -27,7 +28,12 @@
 //!   `inputResponses`. This is how agent-initiated restore gets gated without
 //!   inventing an approval mechanism.
 //!
-//! The server lives in [`mcp`]. Only the session adapters remain scaffolded.
+//! - **There are no server-initiated messages.** So when a restore happens behind an agent's
+//!   back, the only way to tell it is to attach the news to whatever it asks for next. That is
+//!   what [`mcp::server::Notice`] is for, and why the notice has to be durable rather than held
+//!   in the memory of a process that exits between calls.
+//!
+//! The server lives in [`mcp`].
 
 #![forbid(unsafe_code)]
 

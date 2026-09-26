@@ -9,7 +9,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use engram_intent::mcp::protocol::{codes, meta_keys};
-use engram_intent::mcp::server::{Backend, BackendError, RestorePreview, RestoreRequest};
+use engram_intent::mcp::server::{
+    Backend, BackendError, Notice, RestorePreview, RestoreRequest,
+};
 use engram_intent::mcp::{PROTOCOL_VERSION, Server};
 use serde_json::{Value, json};
 
@@ -19,12 +21,17 @@ use serde_json::{Value, json};
 struct Calls {
     applied: Vec<RestoreRequest>,
     planned: Vec<RestoreRequest>,
+    /// Ids the agent acknowledged. The whole point of the notice mechanism is that this can
+    /// become non-empty, so it is a side effect worth recording.
+    acknowledged: Vec<String>,
 }
 
 #[derive(Clone)]
 struct Fake {
     calls: Rc<RefCell<Calls>>,
     preview: Rc<RefCell<RestorePreview>>,
+    /// Undelivered notices, as the daemon would hold them.
+    notices: Rc<RefCell<Vec<Notice>>>,
 }
 
 impl Fake {
@@ -39,10 +46,21 @@ impl Fake {
                 filtered_out: 0,
                 omissions: vec![],
             })),
+            notices: Rc::new(RefCell::new(Vec::new())),
         }
     }
     fn applied_count(&self) -> usize {
         self.calls.borrow().applied.len()
+    }
+
+    /// Queue a notice, as a restore performed outside this agent's session would.
+    fn pending_notice(&self, id: &str, message: &str) {
+        self.notices.borrow_mut().push(Notice {
+            id: id.into(),
+            kind: "restore".into(),
+            message: message.into(),
+            detail: json!({ "paths": ["src/a.rs"] }),
+        });
     }
 }
 
@@ -89,6 +107,18 @@ impl Backend for Fake {
     fn apply_restore(&mut self, req: &RestoreRequest) -> Result<Value, BackendError> {
         self.calls.borrow_mut().applied.push(req.clone());
         Ok(json!({ "ops_applied": self.preview.borrow().op_count }))
+    }
+    /// Taking drains, exactly as the daemon's counted delivery does.
+    fn take_notices(&mut self, _repo: Option<&str>) -> Vec<Notice> {
+        std::mem::take(&mut *self.notices.borrow_mut())
+    }
+    fn acknowledge_notices(&mut self, ids: &[String]) -> Result<(), BackendError> {
+        self.calls
+            .borrow_mut()
+            .acknowledged
+            .extend_from_slice(ids);
+        self.notices.borrow_mut().retain(|n| !ids.contains(&n.id));
+        Ok(())
     }
 }
 
@@ -647,4 +677,178 @@ fn a_backend_refusal_surfaces_as_an_error_not_a_success() {
         .unwrap();
     assert_eq!(r["error"]["code"], codes::RESTORE_REFUSED);
     assert!(r["error"]["message"].as_str().unwrap().contains("rebase"));
+}
+
+// ---------------------------------------------------------------------------
+// Notices: closing the loop between a restore and the agent that caused it.
+//
+// The failure these guard against is concrete. A human runs `engram restore` to undo an
+// agent's work; the agent is still mid-session and its context still asserts those edits
+// exist. Without a channel back, it reads from memory, re-applies the change, and Engram
+// ends up fighting the agent whose damage it was undoing. MCP 2026-07-28 has no
+// server-initiated messages, so the agent's *next* tool call is the only way through.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_restore_the_agent_did_not_make_is_reported_on_its_next_call() {
+    let (mut s, fake) = server();
+    fake.pending_notice("01JNOTICE", "The user restored files in this repository.");
+
+    // Any tool will do; agents call these constantly, which is the point.
+    let r = s
+        .handle(&call("engram_list_intents", json!({}), true))
+        .unwrap();
+
+    let sc = &r["result"]["structuredContent"];
+    assert_eq!(
+        sc["engram_notices"][0]["id"], "01JNOTICE",
+        "the structured form must carry the notice for clients that parse"
+    );
+    assert_eq!(sc["engram_notices"][0]["kind"], "restore");
+    // The result the agent asked for is still there; a notice augments, never replaces.
+    assert!(sc.get("intents").is_some());
+    assert_eq!(r["result"]["isError"], false);
+}
+
+#[test]
+fn the_notice_comes_before_the_answer_in_the_text_block() {
+    // Models read `content` top-down. A warning that its picture of the filesystem is stale
+    // is worth more than the result it was waiting for, so it goes first — this is the whole
+    // mechanism, not a presentation detail.
+    let (mut s, fake) = server();
+    fake.pending_notice("01JNOTICE", "The user restored files in this repository.");
+
+    let r = s
+        .handle(&call("engram_diff", json!({ "id": "01JSNAP" }), true))
+        .unwrap();
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+
+    let notice_at = text.find("The user restored files").expect("notice in text");
+    let answer_at = text.find("01JSNAP").expect("the answer in text");
+    assert!(
+        notice_at < answer_at,
+        "the notice must precede the result:\n{text}"
+    );
+    assert!(
+        text.contains("engram_ack_notices"),
+        "the agent has to be told how to stop the repetition:\n{text}"
+    );
+}
+
+#[test]
+fn a_notice_names_the_files_the_agent_must_stop_trusting() {
+    let (mut s, fake) = server();
+    fake.pending_notice("01JNOTICE", "reverted");
+
+    let r = s
+        .handle(&call("engram_checkpoint", json!({}), true))
+        .unwrap();
+    let detail = &r["result"]["structuredContent"]["engram_notices"][0]["detail"];
+    assert_eq!(
+        detail["paths"][0], "src/a.rs",
+        "\"something changed\" is not actionable; the agent needs to know which files"
+    );
+}
+
+#[test]
+fn acknowledging_stops_the_repetition() {
+    let (mut s, fake) = server();
+    fake.pending_notice("01JNOTICE", "reverted");
+
+    let first = s
+        .handle(&call("engram_list_intents", json!({}), true))
+        .unwrap();
+    assert!(first["result"]["structuredContent"]["engram_notices"].is_array());
+
+    let ack = s
+        .handle(&call(
+            "engram_ack_notices",
+            json!({ "ids": ["01JNOTICE"] }),
+            true,
+        ))
+        .unwrap();
+    assert_eq!(ack["result"]["structuredContent"]["acknowledged"], 1);
+    assert_eq!(fake.calls.borrow().acknowledged, vec!["01JNOTICE"]);
+
+    let after = s
+        .handle(&call("engram_list_intents", json!({}), true))
+        .unwrap();
+    assert!(
+        after["result"]["structuredContent"]
+            .get("engram_notices")
+            .is_none(),
+        "an acknowledged notice must not keep riding along"
+    );
+}
+
+#[test]
+fn acknowledging_does_not_hand_back_the_notices_it_retired() {
+    // Attaching notices to the acknowledgement response would be a loop: the agent acks,
+    // gets the same notice back, and can never reach a clean state.
+    let (mut s, fake) = server();
+    fake.pending_notice("01JNOTICE", "reverted");
+
+    let r = s
+        .handle(&call(
+            "engram_ack_notices",
+            json!({ "ids": ["01JNOTICE"] }),
+            true,
+        ))
+        .unwrap();
+    assert!(
+        r["result"]["structuredContent"]
+            .get("engram_notices")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_clean_repository_adds_nothing_to_a_result() {
+    // The common case by far. A field that is always present teaches agents to skip it, so
+    // it must be absent when there is nothing to say.
+    let (mut s, _) = server();
+    let r = s
+        .handle(&call("engram_list_intents", json!({}), true))
+        .unwrap();
+    assert!(
+        r["result"]["structuredContent"]
+            .get("engram_notices")
+            .is_none()
+    );
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("[engram]"), "no banner when nothing happened");
+}
+
+#[test]
+fn several_notices_are_all_delivered_together() {
+    let (mut s, fake) = server();
+    fake.pending_notice("01JA", "first restore");
+    fake.pending_notice("01JB", "then an undo");
+
+    let r = s
+        .handle(&call("engram_list_intents", json!({}), true))
+        .unwrap();
+    let notices = r["result"]["structuredContent"]["engram_notices"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notices.len(), 2);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.find("first restore").unwrap() < text.find("then an undo").unwrap(),
+        "order has to be chronological or the agent reconstructs the wrong story"
+    );
+}
+
+#[test]
+fn a_notice_does_not_make_a_failed_call_look_successful() {
+    // A notice is news about the filesystem, not a result. Attaching one to an error would
+    // give the agent a payload to parse on a call that did not happen.
+    let (mut s, fake) = server();
+    fake.pending_notice("01JNOTICE", "reverted");
+
+    let r = s
+        .handle(&call("engram_intent_end", json!({ "outcome": "success" }), true))
+        .unwrap();
+    assert_eq!(r["error"]["code"], codes::INVALID_PARAMS);
+    assert!(r.get("result").is_none());
 }

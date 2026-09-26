@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+mod adapters;
 mod engine;
 mod http;
 mod lifecycle;

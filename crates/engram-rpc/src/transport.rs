@@ -127,16 +127,20 @@ mod tests {
 
     #[test]
     fn a_closed_peer_is_reported_as_closed_not_as_io_error() {
+        // Deliberately single-threaded. An earlier version spawned a thread that accepted and
+        // then dropped both the stream *and* the listener; when that thread won the race the
+        // client's `connect` hit a socket path with nothing listening and failed with EINVAL
+        // before the assertion was ever reached — failing roughly one run in forty. Connecting
+        // before accepting is safe because the kernel holds the connection in the backlog, and
+        // it removes the race rather than papering over it with a sleep.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        let server = std::thread::spawn(move || {
-            let _ = listener.accept().unwrap();
-            // Dropped immediately.
-        });
 
         let mut client = Connection::connect(&path).unwrap();
-        server.join().unwrap();
+        let accepted = listener.accept().unwrap().0;
+        drop(accepted);
+
         let err = client.recv::<Msg>().unwrap_err();
         assert!(
             matches!(err, TransportError::Closed),

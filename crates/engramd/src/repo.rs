@@ -221,7 +221,10 @@ fn run(engine: Arc<Engine>, w: Arc<Watched>) {
     let mut machine = BurstMachine::new(BurstConfig::default());
     tracing::info!(root = %w.root.display(), "watching");
 
+    let mut housekeeping = Housekeeping::new();
+
     while !w.should_stop() {
+        housekeeping.tick(&engine, &w);
         // Short poll: the burst machine needs ticks to notice a quiet period, and 100 ms is well
         // under the 1200 ms debounce so closing is never late by a noticeable amount.
         let first = watcher.recv_timeout(Duration::from_millis(100));
@@ -279,6 +282,93 @@ fn run(engine: Arc<Engine>, w: Arc<Watched>) {
     settle(&engine, &w, &mut machine, Signal::Shutdown);
     w.running.store(false, Ordering::SeqCst);
     tracing::info!(root = %w.root.display(), "stopped watching");
+}
+
+/// Periodic work the watch loop drives: adapter sync, and retention if it is turned on.
+///
+/// Lives on the repo thread rather than in a timer of its own because both jobs need the
+/// store and the worktree, and one more thread contending for the same mutex buys nothing.
+struct Housekeeping {
+    next_adapter_sync: std::time::Instant,
+    next_gc: Option<std::time::Instant>,
+    adapter_interval: Duration,
+    gc_interval: Option<Duration>,
+}
+
+/// How often session logs are re-read. Cheap: cursors mean a sync with nothing new is a
+/// stat and a bounded read.
+const DEFAULT_ADAPTER_INTERVAL: Duration = Duration::from_secs(60);
+
+impl Housekeeping {
+    fn new() -> Self {
+        let adapter_interval = env_secs("ENGRAM_ADAPTER_INTERVAL_SECS")
+            .map_or(DEFAULT_ADAPTER_INTERVAL, Duration::from_secs);
+
+        // Automatic garbage collection is **off unless asked for**. Snapshot deletion is
+        // irreversible, and a background process that silently starts deleting a user's
+        // history after an upgrade is not a trade this tool gets to make on their behalf.
+        // `engram gc` is the supported route; this exists for anyone who wants it unattended.
+        let gc_interval = env_secs("ENGRAM_GC_INTERVAL_SECS")
+            .filter(|s| *s > 0)
+            .map(Duration::from_secs);
+
+        let now = std::time::Instant::now();
+        Self {
+            // Not immediately: attach is already the slowest moment, and a first sync that
+            // walks every session log on the machine would land right on top of it.
+            next_adapter_sync: now + Duration::from_secs(5),
+            next_gc: gc_interval.map(|i| now + i),
+            adapter_interval,
+            gc_interval,
+        }
+    }
+
+    fn tick(&mut self, engine: &Arc<Engine>, w: &Arc<Watched>) {
+        let now = std::time::Instant::now();
+
+        if now >= self.next_adapter_sync {
+            self.next_adapter_sync = now + self.adapter_interval;
+            let root = w.root.display().to_string();
+            match engine.adapter_sync(Some(&root)) {
+                Ok(r) => {
+                    let created: u32 = r.adapters.iter().map(|a| a.intents_created).sum();
+                    if created > 0 {
+                        tracing::info!(root = %root, created, "ingested agent sessions");
+                    }
+                }
+                // Adapters are best-effort by design. A vendor changing a path must not
+                // show up as a broken daemon.
+                Err(e) => tracing::debug!(root = %root, error = %e.message, "adapter sync"),
+            }
+        }
+
+        if let (Some(due), Some(interval)) = (self.next_gc, self.gc_interval)
+            && now >= due
+        {
+            self.next_gc = Some(now + interval);
+            let root = w.root.display().to_string();
+            // The conservative policy, never the default one: an unattended sweep may only
+            // drop snapshots nobody could plausibly still want.
+            let conservative = engram_store::RetentionPolicy::conservative();
+            match engine.gc(
+                Some(&root),
+                false,
+                Some(conservative.hot_days),
+                Some(conservative.thin_days),
+                Some(conservative.max_snapshots),
+            ) {
+                Ok(r) if r.dropped > 0 => {
+                    tracing::info!(root = %root, dropped = r.dropped, "retention swept");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(root = %root, error = %e.message, "retention sweep"),
+            }
+        }
+    }
+}
+
+fn env_secs(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse().ok()
 }
 
 fn settle_on_tick(engine: &Arc<Engine>, w: &Arc<Watched>, machine: &mut BurstMachine) {

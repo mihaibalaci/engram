@@ -13,15 +13,16 @@ never touches HEAD, your branch, or the index.
 
 ```
 engram list                      # find the session by its prompt, not by a sha
-engram diff <id>                 # see what it did
+engram diff <id>                 # see what it did, with the actual lines
 engram restore --before <id>     # put it back
 engram undo                      # and that was reversible too
+engram redo                      # changed your mind again
 ```
 
 ## Status
 
 **Working, unpolished.** All six implementation steps of the
-[build order](docs/DESIGN-PHASE1.md#17-build-order) are done. 260 tests, including acceptance
+[build order](docs/DESIGN-PHASE1.md#17-build-order) are done. 383 tests, including acceptance
 tests that drive the real binaries against real git repositories.
 
 You can point it at a repository today:
@@ -32,7 +33,16 @@ engram init                          # start watching this repo
 engram list                          # what has been recorded
 engram restore --before <intent>     # undo a session
 engram undo                          # and undo that
+
+engram adapters                      # pull in Claude Code / Cursor sessions
+engram gc --dry-run                  # what retention would drop, and why
+engram pin <snapshot>                # keep one regardless
+engram notices                       # restores no agent has been told about yet
 ```
+
+`undo` and `redo` are scoped to the paths the restore touched, not the whole worktree. That
+distinction matters: the pre-image was captured immediately before the restore, so a
+whole-tree reversal would delete anything you created afterwards.
 
 Add it to an agent as an MCP server with `engram mcp` (protocol revision 2026-07-28) and the
 agent can declare intents, which is what makes the timeline readable and gives each session a
@@ -91,17 +101,40 @@ This tool writes to your working tree, so the contract is the product:
   one. Every refusal is recorded and surfaced, because letting you believe a restore was
   complete when it wasn't is worse than telling you a file couldn't be captured.
 
+- **An agent is told when you restore behind its back.** A restore invalidates everything a
+  running agent believes about the filesystem, and MCP has no way for a server to interrupt
+  one. So the news rides along on the agent's next tool call, and repeats until it is
+  acknowledged. Without this, restore fights the agent whose damage it was undoing.
+- **Retention never deletes anything undo depends on.** `engram gc` will not drop a restore's
+  pre-image, an intent's restore point, a pinned snapshot, or the newest snapshot. Automatic
+  sweeping is off unless you set `ENGRAM_GC_INTERVAL_SECS`; deleting history in the
+  background is not something an upgrade should start doing on your behalf.
+
 Two known footguns are documented rather than hidden, in
 [§8](docs/DESIGN-PHASE1.md#8-retention-and-gc): snapshot commits keep otherwise-dropped
 commits reachable, so rewriting history to remove a secret needs `engram forget --purge`
 as well; and `git push --mirror` would publish `refs/engram/*`.
+
+## What this does not do
+
+Worth stating, because every major coding agent now ships some form of restore:
+
+- **It does not rewind the conversation.** Claude Code's `/rewind`, Cursor's checkpoints and
+  Copilot CLI's `/undo` all roll back chat state alongside files. Engram cannot reach inside
+  an agent host, so it tells the agent instead. That is weaker.
+- **It does not branch.** The timeline is linear; you can go back, not sideways.
+- **It has no code map.** Structural blast radius is phase 3.
+
+What it has that in-agent checkpointers structurally cannot: one timeline across every agent,
+work that outlives a single session, coverage of shell commands and untracked files rather
+than just tool-mediated writes, and secret scanning before anything reaches an object.
 
 ## Building
 
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 260 tests
+cargo test --workspace        # 383 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin engramd       # creates and migrates the index, then exits
 ```
@@ -113,12 +146,13 @@ semantics, and path-casing work; it buys no phase 1 learning.
 
 ```
 crates/engram-core     domain types; enums mirroring the SQL CHECK constraints
-crates/engram-store    the only module that knows SQL
+crates/engram-store    the schema, the restore journal, retention, notices
 crates/engram-git      snapshot and restore against the git object database
 crates/engram-watch    watching, burst detection, capture policy, secret scan
-crates/engram-intent   MCP server and attribution; session adapters TODO
+crates/engram-intent   MCP server and attribution
 crates/engram-rpc      wire types and transport shared by daemon, CLI and MCP
-crates/engramd         the daemon: socket server, watch threads, single writer
+crates/engramd         the daemon: socket server, watch threads, single writer,
+                       session adapters for Claude Code and Cursor
 crates/engram-cli      the `engram` binary, and the MCP server entry point
 ```
 

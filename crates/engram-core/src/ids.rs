@@ -163,6 +163,11 @@ typed_id!(
     RepoId,
     "repo"
 );
+typed_id!(
+    /// Something an agent needs to be told about on its next tool call.
+    NoticeId,
+    "notice"
+);
 
 impl SnapshotId {
     /// The ref that keeps this snapshot's objects reachable.

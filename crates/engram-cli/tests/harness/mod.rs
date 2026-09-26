@@ -13,6 +13,9 @@ pub struct Harness {
     pub state: tempfile::TempDir,
     pub repo_path: PathBuf,
     idle_timeout_secs: Option<u64>,
+    /// Extra environment for both the CLI and the daemon it spawns. Used to point the session
+    /// adapters at fixture directories instead of the developer's real `~/.claude`.
+    extra_env: Vec<(String, String)>,
 }
 
 impl Harness {
@@ -35,6 +38,7 @@ impl Harness {
             state,
             repo_path,
             idle_timeout_secs: None,
+            extra_env: Vec::new(),
         }
     }
 
@@ -42,6 +46,16 @@ impl Harness {
     #[must_use]
     pub fn with_idle_timeout_secs(mut self, secs: u64) -> Self {
         self.idle_timeout_secs = Some(secs);
+        self
+    }
+
+    /// Set an environment variable for the CLI and the daemon it spawns.
+    #[must_use]
+    pub fn with_env(mut self, key: &str, value: impl AsRef<Path>) -> Self {
+        self.extra_env.push((
+            key.to_owned(),
+            value.as_ref().to_string_lossy().into_owned(),
+        ));
         self
     }
 
@@ -98,6 +112,9 @@ impl Harness {
             // Inherited by the daemon, since the CLI does not clear the environment when spawning.
             cmd.env("ENGRAM_IDLE_TIMEOUT_SECS", secs.to_string());
         }
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
         let out = cmd.output().expect("run engram");
         (
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -147,8 +164,8 @@ impl Harness {
                 }
             }
         });
-        let mut child = Command::new(cli_binary())
-            .current_dir(&self.repo_path)
+        let mut cmd = Command::new(cli_binary());
+        cmd.current_dir(&self.repo_path)
             .args(["mcp"])
             .env("ENGRAM_STATE_DIR", self.state())
             .env(
@@ -158,7 +175,11 @@ impl Harness {
                     target_dir().display(),
                     std::env::var("PATH").unwrap_or_default()
                 ),
-            )
+            );
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()

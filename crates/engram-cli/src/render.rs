@@ -11,8 +11,8 @@
 //!   refusing to capture in the first place.
 
 use engram_rpc::{
-    DiffResult, DoctorResult, IntentDetail, IntentPage, PlanResult, PolicyResult, RepoInfo,
-    RestoreResult, SnapshotInfo,
+    AdapterResult, DiffResult, DoctorResult, GcResult, IntentDetail, IntentPage, NoticeList,
+    PlanResult, PolicyResult, RepoInfo, RestoreResult, SnapshotInfo,
 };
 
 /// Short form of a ULID: enough to identify, short enough to retype.
@@ -214,10 +214,148 @@ pub fn diff(d: &DiffResult) {
     println!("{} → {}", short(&d.from), short(&d.to));
     println!();
     for f in &d.files {
-        println!("  {:<8} {}", f.change, f.path);
+        // Counts alongside the name, so `--stat` is readable on its own and the full diff
+        // below still has a summary at the top.
+        let counts = if f.added == 0 && f.removed == 0 {
+            String::new()
+        } else {
+            format!("  +{} -{}", f.added, f.removed)
+        };
+        let why = f
+            .suppressed
+            .as_deref()
+            .filter(|s| *s != "summary only")
+            .map(|s| format!("  ({s})"))
+            .unwrap_or_default();
+        println!("  {:<8} {}{counts}{why}", f.change, f.path);
     }
     println!();
-    println!("{} file(s) changed", d.files.len());
+    println!(
+        "{} file(s) changed, {} insertion(s), {} deletion(s)",
+        d.files.len(),
+        d.added,
+        d.removed
+    );
+
+    if let Some(text) = &d.unified {
+        println!();
+        print!("{text}");
+        if d.truncated {
+            println!();
+            println!(
+                "Output was truncated: some files were too large or the total budget was \
+                 reached. Narrow it with --path."
+            );
+        }
+    }
+}
+
+pub fn gc(g: &GcResult) {
+    if g.dry_run {
+        println!("Retention preview — nothing has been deleted.");
+    }
+    println!(
+        "{} snapshot(s) examined, {} {}.",
+        g.examined,
+        if g.dry_run {
+            g.candidates.len() as u32
+        } else {
+            g.dropped
+        },
+        if g.dry_run {
+            "would be dropped"
+        } else {
+            "dropped"
+        }
+    );
+
+    if !g.kept.is_empty() {
+        println!();
+        println!("Kept:");
+        // Why a snapshot survived is the part a user actually questions, so it is spelled
+        // out rather than left to be inferred from the difference between two numbers.
+        for k in &g.kept {
+            println!("  {:>6}  {}", k.count, k.reason);
+        }
+    }
+
+    if !g.candidates.is_empty() && g.dry_run {
+        println!();
+        for id in g.candidates.iter().take(20) {
+            println!("  {}", short(id));
+        }
+        if g.candidates.len() > 20 {
+            println!("  ... and {} more", g.candidates.len() - 20);
+        }
+    }
+
+    if !g.failures.is_empty() {
+        println!();
+        println!("{} ref(s) could not be deleted and were left alone:", g.failures.len());
+        for f in g.failures.iter().take(10) {
+            println!("  {f}");
+        }
+    }
+
+    println!();
+    println!("{}", g.note);
+}
+
+pub fn adapters(a: &AdapterResult) {
+    for s in &a.adapters {
+        println!("{}", s.name);
+        if let Some(why) = &s.unavailable {
+            // "Not installed" is the normal case for most people and must not read as an
+            // error they need to fix.
+            println!("  unavailable  {why}");
+            continue;
+        }
+        println!("  sources      {}", s.sources);
+        println!(
+            "  intents      {} new, {} updated",
+            s.intents_created, s.intents_updated
+        );
+        if s.bursts_attributed > 0 {
+            println!(
+                "  attributed   {} burst(s) by time overlap (likely, not declared)",
+                s.bursts_attributed
+            );
+        }
+        if s.parse_failures > 0 {
+            println!(
+                "  unreadable   {} record(s); the session format may have changed",
+                s.parse_failures
+            );
+        }
+        println!();
+    }
+    if a.adapters.iter().all(|s| s.unavailable.is_some()) {
+        println!("No agent session logs were found. Engram still records everything it");
+        println!("watches; sessions declared over MCP are unaffected by this.");
+    }
+}
+
+pub fn notices(n: &NoticeList) {
+    if n.notices.is_empty() {
+        println!("No pending notices: no agent is owed news of a restore.");
+        return;
+    }
+    println!(
+        "{} notice(s) waiting to be delivered to an agent:",
+        n.notices.len()
+    );
+    println!();
+    for notice in &n.notices {
+        println!("  {}  {}", short(&notice.id), ago(notice.at));
+        println!("    {}", notice.message);
+        println!(
+            "    delivered {} of {} time(s)",
+            notice.delivered, n.max_deliveries
+        );
+        println!();
+    }
+    println!("A notice stops repeating once an agent acknowledges it, or after the");
+    println!("last delivery. Nothing here affects your files.");
 }
 
 pub fn plan(p: &PlanResult) {

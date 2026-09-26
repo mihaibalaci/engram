@@ -1,7 +1,8 @@
 //! Engram's SQLite index.
 //!
-//! The only module in the tree that knows SQL. Everything else goes through typed
-//! calls, so the schema can change without rippling.
+//! Owns the schema and the queries whose shape is load-bearing: the restore journal,
+//! retention, the timeline page. Everything here goes through typed calls, so the
+//! schema can change without rippling.
 //!
 //! Concurrency model, from `docs/DESIGN-PHASE1.md` §11: exactly one writer
 //! connection owned by the daemon, plus read-only connections that are concurrent
@@ -11,12 +12,19 @@
 
 pub mod error;
 pub mod migrate;
+pub mod notices;
 pub mod open;
 pub mod queries;
 pub mod restores;
+pub mod retention;
 
 pub use error::{Error, Result};
 pub use migrate::{MIGRATIONS, SCHEMA_VERSION, applied_version, migrate};
+pub use notices::{MAX_DELIVERIES, Notice};
 pub use open::{Store, StoreMode};
 pub use queries::{MAX_PAGE_LIMIT, Page, TimelineCursor};
-pub use restores::{InterruptedRestore, SqliteRestoreJournal, find_interrupted, last_applied};
+pub use restores::{
+    InterruptedRestore, LastRestore, SqliteRestoreJournal, find_interrupted, last_applied,
+    last_restore, restore_op_paths,
+};
+pub use retention::{Candidate as GcCandidate, Kept, Policy as RetentionPolicy, Survey};

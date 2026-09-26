@@ -235,6 +235,25 @@ sql_enum! {
 }
 
 sql_enum! {
+    /// `agent_notice.kind`. What an agent is being told happened behind its back.
+    ///
+    /// Every variant describes a change to the working tree or to what ids resolve to —
+    /// facts that invalidate an agent's cached picture of the filesystem. Nothing that
+    /// leaves the tree alone belongs here, because a notice an agent can safely ignore
+    /// teaches it to ignore all of them.
+    NoticeKind as "agent_notice.kind" {
+        /// The working tree was rewritten by someone other than this agent.
+        Restore => "restore",
+        /// A restore was reversed.
+        Undo => "undo",
+        /// A reversed restore was re-applied.
+        Redo => "redo",
+        /// Snapshots were dropped; ids the agent is holding may no longer resolve.
+        Gc => "gc",
+    }
+}
+
+sql_enum! {
     /// `snapshot_omission.reason`. Every refusal is recorded and surfaced; a restore
     /// from a snapshot with omissions says what it cannot give back.
     OmissionReason as "snapshot_omission.reason" {
@@ -488,6 +507,7 @@ mod tests {
             SnapshotKind,
             Fidelity,
             RetentionClass,
+            NoticeKind,
             OmissionReason,
             Attribution,
             BurstCloseReason,

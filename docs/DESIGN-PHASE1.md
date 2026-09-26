@@ -351,8 +351,27 @@ instead of pretending otherwise.
 | `engram restore --before <intent>` | to `intent.before_snapshot_id` — the headline operation |
 | `engram restore <id> --paths <glob>...` | partial. "undo what it did to auth.rs, keep the rest" |
 | `engram restore <id> --dry-run` | print the plan, touch nothing. Default for anything over 200 ops |
-| `engram undo` | reverse the last restore via its pre-image. Itself snapshotted, so undo/redo composes |
-| `engram extract <id> --into <dir>` | materialise a snapshot elsewhere. Zero risk, because the live tree is untouched — the safety valve for "I just want to look" |
+| `engram undo` | reverse the last restore, scoped to the paths it wrote. Itself snapshotted, so undo/redo composes |
+| `engram redo` | re-apply the restore the last undo reversed |
+| `engram extract <id> --into <dir>` | **not built.** materialise a snapshot elsewhere — the safety valve for "I just want to look" |
+
+#### `undo` is path-scoped, and that is a correction
+
+This table originally said undo works "via its pre-image", and the first implementation read that
+as a whole-worktree restore to it. That is wrong in a way that destroys user data. The pre-image is
+captured immediately *before* the restore, so it predates anything created *after* it — undo
+therefore deleted work done in between. It is the same failure that once removed an unrelated notes
+file through `restore --before`, in a different code path, which is the sign it was a
+misunderstanding of the operation rather than a slip.
+
+The correct inverse of a restore is: put back the paths that restore touched, leave everything else
+alone. `restore_op` recorded exactly that set before the first operation ran, which is the second
+thing that journal turns out to be good for. `redo` recovers its scope the same way, from the
+journal of the restore being re-applied, so it can never be wider than what was undone.
+
+`undoes_restore_id` — in the schema since 0001 and never populated — is what makes `redo` possible
+at all. An undo records what it reversed, and a redo records that it reversed the undo, so
+alternating the two composes indefinitely rather than walking off the end of a stack.
 
 `--paths` is not a nicety. Whole-worktree rollback is a blunt instrument and the common real case
 is "the refactor was 80% right".
@@ -426,8 +445,43 @@ rather than trusting inode numbers.
 Adapters are **best-effort and must never affect correctness**. `parse_failures` increments, a
 `degraded` status appears in `engram doctor`, and snapshots keep happening. The formats are
 undocumented and will break; the design's response is that nothing load-bearing depends on them.
-Neither `~/.claude` nor Cursor state exists on this machine, so these adapters are currently
-unvalidated — they need a real agent session before anyone believes them.
+
+#### As built
+
+Claude Code and Cursor are implemented, in `engramd::adapters` rather than `engram-intent`:
+reading Cursor's state needs a SQLite driver, and `engram-intent` is deliberately
+dependency-light. aider, Cline and Continue are not built.
+
+Four things the implementation settled that this section did not:
+
+- **Discovery is by content, not by filename.** Claude Code encodes the project path into a
+  directory name by replacing separators with dashes. Reproducing that encoding would be faster
+  and would silently miss every session the day it changes, so the adapter reads the `cwd`
+  recorded *inside* each transcript and matches on that. A record with no `cwd` is never
+  adopted — attributing it to whichever repository happened to be syncing would be a
+  fabrication, and confidence 50 does not make a fabrication acceptable.
+- **The rotation checksum has to record its own prefix length.** "Checksum the first 4 KiB" does
+  not work as stated: for a transcript shorter than the window, appending a line changes the
+  region covered, so every append looks like a rotation and the whole file is re-read on every
+  sync. Storing the length alongside the hash lets the same prefix be re-hashed later, so an
+  append compares equal and a rewrite does not.
+- **A prompt is a `type: "user"` record whose `message.content` is a string.** Tool results are
+  also `type: "user"` but carry an array of content blocks. Ingesting those turns one task into
+  forty intents named `tool_result`.
+- **Cursor is read from a copy.** Its databases are WAL-mode and held open by a running editor,
+  so the committed data may live in the `-wal` file. The adapter copies the `.vscdb` and both
+  sidecars to a temporary directory and reads the copy read-only — it cannot contend with, or
+  write to, a live editor's state.
+
+Adapter intents get a `before_snapshot_id` resolved to the nearest snapshot at or before the
+session started, so `restore --before` works on them at all. That is an approximation, and the
+confidence of 50 on the row is what says so.
+
+**Still unvalidated against a live installation.** Neither `~/.claude` nor Cursor state exists on
+this machine; the tests run against fixtures built from published format documentation. An
+adapter that cannot find its product reports `unavailable` with a reason, which is how "not
+installed" is distinguished from "installed and broken" — but neither has been seen working
+against a real agent session.
 
 ---
 
@@ -438,18 +492,54 @@ problem, and the policy has to be legible enough that users trust what's being d
 
 | Age | Class | Kept |
 |---|---|---|
-| < 48 h | `hot` | everything |
-| < 14 d | `thin` | intent boundaries: `pre_intent`, last snapshot per intent, all `pre_restore` |
-| < 90 d | `cold` | snapshots referenced by a journal `restore_*` entry, plus pinned |
+| < 14 d | `hot` | everything |
+| < 30 d | `thin` | explicit snapshots, plus the first and last snapshot of each session |
+| older | `cold` | explicit snapshots only |
 | ever | `pinned` | `engram pin <id>` — never collected |
 
-Triggers: a nightly idle sweep, and a per-repo `max_store_bytes` budget (default 2 GiB) that
-forces early thinning with a warning rather than filling someone's disk silently.
+"Explicit" means someone asked for it by name: `checkpoint`, `manual`, `pre_intent`. Those are the
+snapshots a person navigates to. Intermediate `burst` and `boundary` snapshots are the ones that
+accumulate in the thousands and that nobody reaches for individually.
 
-GC deletes the ref and the row and records a `gc` journal entry naming what went. It does **not**
-run `git gc` on the user's repository — that's their call, invoked explicitly via
-`engram gc --repack`. Loose objects become unreachable and git's own auto-gc handles them on its
-normal schedule.
+#### As built, and where it deviates
+
+The horizons are longer than the table originally specified — 14 d / 30 d rather than 48 h / 14 d.
+The reason is that the first month of use must never delete something a user is likely to reach
+for. "I broke it last Tuesday" has to work; "I broke it in March" is a question for git. 48 hours
+of complete history is not enough to build trust in a tool whose entire pitch is getting work
+back.
+
+**Four things retention may never drop.** Each prevents a specific way the tool could lose data
+or start lying, and each is a test:
+
+1. **Anything a `restore` row references**, as target or pre-image. "Every restore is undoable" is
+   advertised and enforced by `pre_restore_snapshot_id NOT NULL`; collecting a pre-image would
+   make `engram undo` fail on a restore the user was told they could reverse.
+2. **Anything an `intent.before_snapshot_id` points at.** That column is what
+   `restore --before <intent>` resolves, and it carries no foreign key — a delete would leave a
+   dangling pointer that only surfaces when someone tries to undo a session.
+3. **`pinned`.** The user override exists so "keep this one" is expressible without arguing with
+   the policy.
+4. **The newest snapshot in the repo.** It is the incremental base the next capture builds on.
+   Dropping it silently converts the following burst into a full scan — 101 seconds on a
+   100k-file repository, per §13.
+
+**Automatic sweeping is off by default**, which is a deliberate departure from "a nightly idle
+sweep". Snapshot deletion is irreversible, and a background process that starts deleting a user's
+history after an upgrade is not a trade this tool gets to make unasked. `ENGRAM_GC_INTERVAL_SECS`
+turns it on, and when on it uses a policy strictly weaker than the manual one (30 d / 90 d) — an
+unattended process may only delete things nobody could plausibly still want. There is a test
+asserting the automatic policy never drops something the manual policy keeps.
+
+The `max_store_bytes` budget is not implemented; the cap is on snapshot count instead, because
+`repo.bytes_added` is explicitly approximate and thinning against an approximation would be
+unpredictable in exactly the wrong direction.
+
+GC deletes the ref **before** the row. A ref with no row is invisible and harmless; a row with no
+ref points at objects that may already be gone, and a restore would fail having already told the
+user it could proceed. A ref that will not delete leaves its row alone and is reported. It does
+**not** run `git gc` on the user's repository — that's their call. The reported figure is "refs
+dropped", and every caller says so rather than implying disk was freed.
 
 **A security consequence that must be documented, not buried.** Because snapshot commits parent
 onto HEAD-at-capture, they keep otherwise-dropped commits reachable. Someone who rewrites history
@@ -489,7 +579,8 @@ match it:
 | `engram_intent_end(intent_id, outcome)` | closes; sets `ended_at` |
 | `engram_checkpoint(intent_id?, label?)` | snapshot now; closes the current burst as `declared` |
 | `engram_list_intents(limit, since?)` | paginated, always |
-| `engram_diff(id, path?)` | stat or unified |
+| `engram_diff(id, path?, stat?)` | stat or unified. `stat` produces counts and no text |
+| `engram_ack_notices(ids)` | stops a notice repeating. Not gated: it writes one column in Engram's own index and nothing in the repository |
 | `engram_restore_plan(id, ...)` | read-only preview. Never gated — looking is safe |
 | `engram_restore(...)` | **gated.** Returns `input_required` and requires human approval via MRTR |
 
@@ -497,6 +588,38 @@ That gate is the important line. An agent quietly reverting a developer's work b
 its own earlier edit was better is a nightmare scenario, and MRTR gives us a spec-native way to
 put a human in the loop instead of inventing one. `extract` and `diff` stay ungated — reading is
 safe, writing to someone's working tree is not.
+
+### Telling an agent the tree moved under it
+
+Not in the original design, and the most important thing added after it.
+
+A restore the agent did not request invalidates everything it believes about the filesystem. It
+will read from memory, build on work that no longer exists, or re-apply the very change the human
+just reverted — so restore ends up fighting the agent whose damage it was undoing, which is worse
+than not having restore at all.
+
+There is no channel for this. Revision 2026-07-28 has no server-initiated messages, `discover`
+advertises `tools.listChanged: false`, and `engram mcp` is a short-lived stdio child per session,
+so nothing in this process reliably outlives the event. What does exist is the agent's **next tool
+call**. So:
+
+- The fact is durable and repo-scoped (`schema/0002_notices.sql`), not held in process memory.
+- Every successful tool result carries any outstanding notice, with the prose **first in the text
+  block**, ahead of the answer. Models read `content` top-down, and a warning that the filesystem
+  moved is worth more than the result being waited on.
+- Delivery is at-least-once and repeats until acknowledged, bounded at three. Repetition is the
+  enforcement — an agent that silently drops one field of one response must not be left with a
+  stale picture — and the bound is because an agent that has ignored the same warning three times
+  will not read it the fourth, and the noise starts crowding out the answer.
+- Notices are recorded for `cli`, `extension` and `hook` requesters, **not** for `mcp`. That caller
+  already received the full result synchronously in the same response; telling it again would train
+  agents to ignore the field.
+- A notice names the affected paths, capped at 50. "Something changed" is not actionable.
+
+What this does **not** solve: conversation state. Claude Code's `/rewind`, Cursor's checkpoints and
+Copilot CLI's `/undo` all roll back chat history alongside files, and Engram cannot reach inside an
+agent host to do that. Telling the agent is strictly weaker than rewinding it, and that remains a
+real gap rather than a closed one.
 
 ---
 
@@ -507,10 +630,16 @@ extension, MCP bridge. Types are derived from the Rust definitions via `schemars
 TypeScript, so the extension cannot drift from the daemon.
 
 Methods mirror the CLI one-to-one — `repo.attach`, `repo.status`, `intent.list`, `intent.get`,
-`snapshot.list`, `snapshot.diff`, `restore.plan`, `restore.apply`, `restore.undo`,
-`policy.explain`, `gc.run`, `doctor.run`. Every list method is cursor-paginated with a mandatory
-server-clamped limit; §3's measurement is the reason that's a protocol-level rule rather than a
-client convention.
+`snapshot.list`, `snapshot.diff`, `snapshot.pin`, `restore.plan`, `restore.apply`, `restore.undo`,
+`restore.redo`, `policy.explain`, `gc.run`, `adapter.sync`, `notice.list`, `notice.ack`,
+`doctor.run`. Every list method is cursor-paginated with a mandatory server-clamped limit; §3's
+measurement is the reason that's a protocol-level rule rather than a client convention.
+
+`Call` carries two independent predicates, not one. `is_mutating` means "can rewrite the user's
+files" and drives restore confirmation; `is_destructive` means "destroys recorded history" and is
+true only for a real `gc.run`. Folding GC into `is_mutating` would weaken the flag that gates
+restore, and treating it as a plain read would let a browser click delete history — the web UI
+refuses any destructive call outright, and the route table never builds one.
 
 ```
 engram init | watch | status | doctor
@@ -518,19 +647,26 @@ engram list [--repo R] [--since T] [--limit N] [--json]
 engram show <id>
 engram diff <id> [--vs <id>] [--path P] [--stat]
 engram restore <id> [--before] [--paths G...] [--dry-run] [--yes]
-engram undo
-engram extract <id> --into DIR
+engram undo | redo
 engram checkpoint [-m MSG]
 engram pin <id> | unpin <id>
 engram policy show | explain PATH
-engram gc [--dry-run] [--repack]
-engram forget --repo R | --purge PATH
+engram gc [--dry-run] [--keep-days N] [--thin-days N] [--max N]
+engram adapters     # read agent session logs
+engram notices      # restores no agent has been told about yet
+engram ui [--print]
 engram mcp          # stdio MCP server
-engram daemon       # foreground, for debugging
+engram stop
+
+not built: engram extract | forget | search | policy show | watch | gc --repack
 ```
 
-Human-readable by default, `--json` on everything. Phase 1 has no UI, so the CLI *is* the
-product and its output quality is a feature, not polish.
+Human-readable by default, `--json` on everything. The CLI is still where most of the value is
+reached, so its output quality is a feature rather than polish.
+
+An interactive `engram gc` previews and asks before deleting; `--dry-run` skips to the report and
+`--json` is presumed to be a script that knows what it asked for. The preview and the sweep call
+the same survey function, so they cannot disagree about what would go.
 
 ---
 
@@ -922,8 +1058,15 @@ that way — an external reference would simply be blocked and break confusingly
 
 ## 15. Open questions from the parent doc
 
-**Retention and GC for `refs/intent/*`** — answered in §8. Tiered decay with pinning, a byte
-budget, and no unprompted `git gc`.
+**Retention and GC for `refs/intent/*`** — answered in §8 and **implemented**. Tiered decay with
+pinning, four hard protections around anything undo depends on, and no unprompted `git gc`. The
+byte budget became a snapshot-count cap, because `repo.bytes_added` is approximate by design.
+Automatic sweeping is off unless asked for.
+
+**Restore versus a live agent's context** — not in the parent doc at all, and it should have been.
+Answered in §9: a durable notice queue delivered on the agent's next tool call, because MCP gives
+the server no way to interrupt one. The conversation-state half is **not** answered and cannot be
+from outside an agent host.
 
 **Should intent be pushed to the remote?** Local-only in phase 1, designed so it needn't stay
 that way: ULID identity, a narrow publishable subset, bodies redacted by default. Publishing is
@@ -1004,5 +1147,21 @@ test suite.
   and `engram restore --before <intent>` reverts exactly the agent's three while reporting the
   other two as left alone — with HEAD, the branch, history and the index unmoved, and `engram
   undo` bringing the session back.
+- [x] **6a. Competitive gap closure.** Prompted by a survey of what shipped while this was being
+  built: Claude Code's `/rewind`, Cursor's automatic checkpoints, Copilot CLI's `/undo`, VS Code's
+  per-edit Keep/Undo, Windsurf and Cline. Restore is no longer a differentiator on its own, and
+  `DESIGN.md` §2's prior art does not mention any of it. Five gaps closed — 383 tests:
+  - Retention and GC (§8), the only gap that got worse with use.
+  - Telling a live agent the tree moved (§9), the gap that made restore actively fight the agent.
+  - `engram redo`, plus `undo` corrected from whole-worktree to path-scoped (§6) — a data-loss
+    bug, verified by reverting the fix and watching the test fail.
+  - Session adapters for Claude Code and Cursor (§7), the difference between "works with any
+    agent" as a claim and as a fact.
+  - `engram diff` content (§6), which had listed filenames and nothing else.
+
+  Two defects found in passing: `DiffFile.change` reported deletions as `"add"` because it was
+  derived from a restore plan, which describes the inverse transformation; and an `engram-rpc`
+  test was flaky one run in forty because a server thread could drop its listener before the
+  client connected.
 - [ ] **7. Use it for a week** before writing a single line of UI. This is the step the whole
   phase exists to reach.

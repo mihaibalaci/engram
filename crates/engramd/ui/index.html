@@ -73,6 +73,16 @@
   .kind { color: var(--dim); width: 58px; flex: none; }
   .mine { color: var(--warn); font-size: 11px; }
   .actions { display: flex; gap: 8px; margin: 20px 0 0; flex-wrap: wrap; }
+  pre.diff {
+    font-family: var(--mono); font-size: 12px; line-height: 1.45;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: 12px; margin: 14px 0 0; max-height: 460px; overflow: auto;
+    /* Patch text has meaningful leading whitespace and long lines; wrapping it would
+       make an indentation change unreadable, which is often the change itself. */
+    white-space: pre; tab-size: 4;
+  }
+  #notices { padding: 0 20px; }
+  #notices .banner { margin: 14px 0 0; }
   .empty { color: var(--dim); padding: 28px 20px; }
   .empty code { font-family: var(--mono); color: var(--text); }
   .banner {
@@ -104,6 +114,8 @@
   <button id="refresh">Refresh</button>
   <button id="undo" title="Reverse the last restore">Undo last restore</button>
 </header>
+
+<div id="notices"></div>
 
 <main>
   <div id="list"><div class="empty">Loading…</div></div>
@@ -288,11 +300,83 @@ async function select(id) {
   const undoBtn = el("button", { class: "danger" }, "Restore to before this session");
   undoBtn.disabled = !s.before_snapshot;
   undoBtn.addEventListener("click", () => planRestore(s.id, true, s.title));
-  nodes.push(el("div", { class: "actions" }, undoBtn));
+
+  // Deciding whether a restore is the right call needs the content, not a file list. Loaded
+  // on demand rather than with the detail pane: a diff can be hundreds of kilobytes and most
+  // visits to this pane are to read the prompt, not the patch.
+  const diffBtn = el("button", {}, "Show what changed");
+  diffBtn.addEventListener("click", () => showDiff(s.id, diffBtn));
+
+  nodes.push(el("div", { class: "actions" }, diffBtn, undoBtn));
+  nodes.push(el("div", { id: "diff" }));
   nodes.push(el("p", { class: "note" },
     "Restoring rewrites files only. Your branch, HEAD and staged changes are untouched, and it is undoable."));
 
   detail.replaceChildren(...nodes);
+}
+
+async function showDiff(id, button) {
+  const target = $("diff");
+  if (!target) return;
+  button.disabled = true;
+  target.replaceChildren(el("p", { class: "note" }, "Loading diff…"));
+
+  let diff;
+  try {
+    diff = (await api("/api/diff/" + encodeURIComponent(id))).diff;
+  } catch (e) {
+    target.replaceChildren(banner("danger", "Could not load the diff: " + e.message));
+    button.disabled = false;
+    return;
+  }
+
+  const nodes = [];
+  if (!diff.files.length) {
+    nodes.push(el("p", { class: "note" }, "No differences."));
+  } else {
+    nodes.push(el("p", { class: "note" },
+      diff.files.length + " file(s), +" + diff.added + " −" + diff.removed));
+
+    // Files whose content was withheld are listed with the reason. Silently showing a
+    // shorter diff than the change actually was would be the worst option here.
+    const withheld = diff.files.filter((f) => f.suppressed);
+    if (withheld.length) {
+      nodes.push(banner("warn", withheld.length + " file(s) are not shown below: " +
+        withheld.map((f) => f.path + " (" + f.suppressed + ")").join(", ")));
+    }
+    if (diff.truncated) {
+      nodes.push(banner("warn",
+        "This diff was truncated to keep the page responsive. Use `engram diff --path <file>` for the rest."));
+    }
+    if (diff.unified) {
+      // A <pre> of text nodes: patch content is untrusted and is never parsed as HTML.
+      nodes.push(el("pre", { class: "diff" }, diff.unified));
+    }
+  }
+
+  target.replaceChildren(...nodes);
+  button.disabled = false;
+}
+
+/// Restores the agent has not been told about. Peeked, never consumed — the page polling must
+/// not spend one of an agent's three deliveries.
+async function loadNotices() {
+  const host = $("notices");
+  try {
+    const { notices } = await api("/api/notices");
+    const list = notices.notices || [];
+    if (!list.length) {
+      host.replaceChildren();
+      return;
+    }
+    host.replaceChildren(banner("warn",
+      list.length + " restore(s) have not yet been reported to a running agent. " +
+      "An agent mid-session may still believe its earlier edits are on disk."));
+  } catch {
+    // Reporting is not worth an error banner of its own; the status line already shows
+    // whether the daemon is reachable.
+    host.replaceChildren();
+  }
 }
 
 async function planRestore(id, before, title) {
@@ -365,6 +449,7 @@ $("undo").addEventListener("click", async () => {
 
 async function refresh() {
   const repo = await loadStatus();
+  await loadNotices();
   await loadIntents();
   if (repo && !repo.watching) {
     $("list").prepend(banner("danger", "The watcher is not running, so edits are NOT being captured. Run `engram doctor`."));

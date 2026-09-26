@@ -282,8 +282,22 @@ not the visualisation side.
 
 ## 8. Open questions
 
-- Snapshot retention and garbage collection policy for `refs/intent/*` — unbounded growth is
-  a real problem on active repos
+- ~~Snapshot retention and garbage collection policy for `refs/intent/*` — unbounded growth is
+  a real problem on active repos~~ **Answered.** Three age bands (`hot` / `thin` / `cold`) plus
+  `pinned`, with four things retention may never drop: anything a `restore` row references
+  (or `engram undo` breaks on a restore the user was told was reversible), anything an
+  `intent.before_snapshot_id` points at (or `restore --before` breaks), pinned snapshots, and
+  the newest snapshot (the incremental base). Implemented in `engram-store::retention` and
+  exposed as `engram gc`, `engram pin`, `engram unpin`. Automatic sweeping is **off by
+  default** — see the note in that module on why a background process that silently deletes
+  a user's history is not a trade this tool makes unasked.
+- **Restore versus a live agent's context.** A restore the agent did not request invalidates
+  everything it believes about the filesystem, and MCP revision 2026-07-28 has no
+  server-initiated messages to tell it. Answered by a durable notice queue delivered on the
+  agent's next tool call (`schema/0002_notices.sql`), which is the only channel available.
+  Still open: the same problem for *conversation* state, which Engram cannot reach at all —
+  the agent's own history lives inside the host, and every in-agent checkpointer rewinds it
+  as part of the same operation. That is a real remaining gap, not a solved one.
 - Whether intent should be a first-class object pushed to the remote (team visibility) or stay
   local-only (privacy, simplicity)
 - Multi-repo / monorepo boundaries for blast radius

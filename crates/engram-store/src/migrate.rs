@@ -17,14 +17,21 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "init",
-    sql: include_str!("../../../schema/0001_init.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "init",
+        sql: include_str!("../../../schema/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "notices",
+        sql: include_str!("../../../schema/0002_notices.sql"),
+    },
+];
 
 /// Schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Version recorded in the database, or 0 if the schema has never been applied.
 pub fn applied_version(conn: &Connection) -> Result<u32> {

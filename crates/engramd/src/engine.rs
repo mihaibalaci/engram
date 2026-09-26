@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engram_core::{
-    Attribution, IntentId, IntentSource, Micros, RepoId, RestoreRequester, SnapshotId, SnapshotKind,
+    Attribution, IntentId, IntentSource, Micros, NoticeKind, RepoId, RestoreRequester, SnapshotId,
+    SnapshotKind,
 };
 use engram_git::snapshot::{CaptureContext, Snapshotter};
 use engram_git::{RelPath, Worktree};
@@ -172,6 +173,9 @@ impl Engine {
             } => self
                 .diff(&id, vs.as_deref(), path_filter.as_deref(), stat)
                 .map(Response::Diff),
+            Call::SnapshotPin { path, id, pinned } => self
+                .pin(path.as_deref(), &id, pinned)
+                .map(Response::Snapshot),
 
             Call::RestorePlan { id, before, paths } => {
                 self.restore_plan(&id, before, &paths).map(Response::Plan)
@@ -185,6 +189,32 @@ impl Engine {
                 .restore_apply(&id, before, &paths, force)
                 .map(Response::Restored),
             Call::RestoreUndo { path } => self.undo(path.as_deref()).map(Response::Restored),
+            Call::RestoreRedo { path } => self.redo(path.as_deref()).map(Response::Restored),
+
+            Call::GcRun {
+                path,
+                dry_run,
+                keep_days,
+                thin_days,
+                max_snapshots,
+            } => self
+                .gc(
+                    path.as_deref(),
+                    dry_run,
+                    keep_days,
+                    thin_days,
+                    max_snapshots,
+                )
+                .map(Response::Gc),
+
+            Call::AdapterSync { path } => {
+                self.adapter_sync(path.as_deref()).map(Response::Adapters)
+            }
+
+            Call::NoticeList { path, consume } => self
+                .notice_list(path.as_deref(), consume)
+                .map(Response::Notices),
+            Call::NoticeAck { ids } => self.notice_ack(&ids).map(|()| Response::Done),
 
             Call::PolicyExplain { path, target } => self
                 .policy_explain(path.as_deref(), &target)
@@ -941,12 +971,21 @@ impl Engine {
         Ok((sid, oid))
     }
 
+    /// What changed between two trees, with line-level content.
+    ///
+    /// Previously this reused the restore planner, which had two consequences worth
+    /// recording. A plan carries only the *target* blob for each path, so there was no
+    /// second side to diff against and `unified` was hard-coded `None` — the command
+    /// listed filenames and nothing else. And because a plan describes turning the new
+    /// tree back into the old one, the change kinds came out inverted: a deletion was
+    /// reported as `"add"`. Both are fixed by diffing the trees directly; see
+    /// `engram_git::textdiff`.
     fn diff(
         &self,
         id: &str,
         vs: Option<&str>,
         path_filter: Option<&str>,
-        _stat: bool,
+        stat: bool,
     ) -> RpcResult<DiffResult> {
         let w = self.resolve(None)?;
         let (from_id, from) = self.resolve_tree(&w, id, true)?;
@@ -964,31 +1003,31 @@ impl Engine {
             ),
             None => engram_git::PathFilter::All,
         };
-        let plan = engram_git::plan(&worktree, from, to, &filter).map_err(internal)?;
-
-        let files = plan
-            .ops
-            .iter()
-            .map(|op| DiffFile {
-                path: op.path.to_string(),
-                change: match op.kind {
-                    engram_core::RestoreOpKind::Delete => "add",
-                    engram_core::RestoreOpKind::Write | engram_core::RestoreOpKind::Symlink => {
-                        "modify"
-                    }
-                    _ => "chmod",
-                }
-                .to_owned(),
-                added: 0,
-                removed: 0,
-            })
-            .collect();
+        let budget = if stat {
+            engram_git::Budget::stat()
+        } else {
+            engram_git::Budget::default()
+        };
+        let d = engram_git::diff_trees(&worktree, from, to, &filter, budget).map_err(internal)?;
 
         Ok(DiffResult {
             from: from_id.to_string(),
             to: to_id.to_string(),
-            files,
-            unified: None,
+            added: d.total_added(),
+            removed: d.total_removed(),
+            truncated: d.truncated,
+            unified: d.unified(),
+            files: d
+                .files
+                .iter()
+                .map(|f| DiffFile {
+                    path: f.path.clone(),
+                    change: f.change.as_str().to_owned(),
+                    added: f.added,
+                    removed: f.removed,
+                    suppressed: f.suppressed.map(|s| s.as_str().to_owned()),
+                })
+                .collect(),
         })
     }
 
@@ -1113,27 +1152,109 @@ impl Engine {
         // The same scoping rule the plan used. Applying something wider than what was previewed
         // would make `--dry-run` a lie.
         let filter = self.effective_filter(id, before, paths)?;
-        self.apply_to_tree(&w, target_id, target, filter, force, RestoreRequester::Cli)
+        self.apply_to_tree(
+            &w,
+            target_id,
+            target,
+            filter,
+            force,
+            RestoreRequester::Cli,
+            None,
+            NoticeKind::Restore,
+        )
     }
 
+    /// Reverse the last applied restore.
+    ///
+    /// # Why this is path-scoped
+    ///
+    /// The obvious implementation — restore the whole worktree to the pre-image — is
+    /// wrong, for exactly the reason `restore --before` had to become path-scoped. The
+    /// pre-image was captured immediately before the restore, so it predates anything
+    /// created *after* it. A whole-tree undo therefore deletes work the user did in
+    /// between, which is the same class of bug that once removed an unrelated notes file.
+    ///
+    /// The correct inverse is: put back the paths that restore touched, and leave
+    /// everything else alone. `restore_op` recorded exactly that set before the first
+    /// operation ran, which is the one thing the journal was always going to be good for.
     fn undo(&self, path: Option<&str>) -> RpcResult<RestoreResult> {
         let w = self.resolve(path)?;
         let last = self
-            .with_store(|s| engram_store::last_applied(s.conn(), w.repo_id).map_err(internal))?
+            .with_store(|s| engram_store::last_restore(s.conn(), w.repo_id).map_err(internal))?
             .ok_or_else(|| not_found("nothing to undo: no restore has been applied"))?;
-        let (snap_id, tree) = self.snapshot_tree(&w, &last.1.to_string())?;
-        // Undo is whole-worktree on purpose: the pre-image is exactly the state before the
-        // restore, so restoring all of it is precisely "put things back as they were".
+
+        let touched = self
+            .with_store(|s| engram_store::restore_op_paths(s.conn(), last.id).map_err(internal))?;
+        let filter = if touched.is_empty() {
+            // A restore that planned nothing changed nothing; reversing the whole tree
+            // would be a surprising reading of "undo a no-op".
+            engram_git::PathFilter::Only(Default::default())
+        } else {
+            path_filter(&touched)?
+        };
+
+        let (snap_id, tree) = self.snapshot_tree(&w, &last.pre_restore_snapshot.to_string())?;
         self.apply_to_tree(
             &w,
             snap_id,
             tree,
-            engram_git::PathFilter::All,
+            filter,
             false,
             RestoreRequester::Cli,
+            Some(last.id),
+            NoticeKind::Undo,
         )
     }
 
+    /// Re-apply the restore that the last undo reversed.
+    ///
+    /// Redo is only meaningful directly after an undo, and `restore.undoes_restore_id` is
+    /// the only record of that. Because an undo is itself a restore that records what it
+    /// reversed, and a redo records that it reversed the undo, alternating the two
+    /// composes indefinitely instead of walking off the end of a stack.
+    fn redo(&self, path: Option<&str>) -> RpcResult<RestoreResult> {
+        let w = self.resolve(path)?;
+        let last = self
+            .with_store(|s| engram_store::last_restore(s.conn(), w.repo_id).map_err(internal))?
+            .ok_or_else(|| not_found("nothing to redo: no restore has been applied"))?;
+
+        let undone = last.undoes.ok_or_else(|| {
+            refused(
+                "nothing to redo: the last thing that happened was a restore, not an undo. \
+                 Run `engram undo` to reverse it, or `engram restore <id>` to go somewhere else.",
+            )
+        })?;
+
+        let original = self
+            .with_store(|s| engram_store::restores::restore_by_id(s.conn(), undone).map_err(internal))?
+            .ok_or_else(|| not_found("the restore that was undone is no longer recorded"))?;
+
+        // The same scope the original restore used, recovered from its own journal rather
+        // than recomputed: re-applying something wider than what was undone would make
+        // redo a different operation from the one the user reversed.
+        let touched = self.with_store(|s| {
+            engram_store::restore_op_paths(s.conn(), original.id).map_err(internal)
+        })?;
+        let filter = if touched.is_empty() {
+            engram_git::PathFilter::Only(Default::default())
+        } else {
+            path_filter(&touched)?
+        };
+
+        let (snap_id, tree) = self.snapshot_tree(&w, &original.target_snapshot.to_string())?;
+        self.apply_to_tree(
+            &w,
+            snap_id,
+            tree,
+            filter,
+            false,
+            RestoreRequester::Cli,
+            Some(last.id),
+            NoticeKind::Redo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_to_tree(
         &self,
         w: &Arc<Watched>,
@@ -1142,6 +1263,8 @@ impl Engine {
         filter: engram_git::PathFilter,
         force: bool,
         requester: RestoreRequester,
+        undoes: Option<engram_core::RestoreId>,
+        notice_kind: NoticeKind,
     ) -> RpcResult<RestoreResult> {
         let worktree = w.open_worktree()?;
 
@@ -1167,6 +1290,9 @@ impl Engine {
                     pre.id,
                     requester,
                 );
+                if let Some(undone) = undoes {
+                    journal = journal.undoing(undone);
+                }
                 engram_git::apply(
                     &worktree,
                     &plan,
@@ -1177,20 +1303,313 @@ impl Engine {
                 .map_err(|e| refused(e.to_string()))
             })?;
 
-            Ok(RestoreResult {
+            let result = RestoreResult {
                 restore_id: applied.id.to_string(),
                 target_snapshot: target_id.to_string(),
                 pre_restore_snapshot: pre.id.to_string(),
                 ops_applied: u32::try_from(applied.ops_applied).unwrap_or(u32::MAX),
                 bytes_written: applied.bytes_written,
                 omissions,
-            })
+            };
+
+            // Tell any agent that is mid-session. Deliberately not done for restores the
+            // agent itself requested: that caller received this same result synchronously,
+            // and telling it again would train agents to ignore the field.
+            if requester != RestoreRequester::Mcp {
+                let paths: Vec<String> = plan.ops.iter().map(|o| o.path.to_string()).collect();
+                self.record_restore_notice(w, notice_kind, &result, &paths);
+            }
+
+            Ok(result)
         })();
         w.resume();
         // The restore changed files without the watcher looking, so the incremental view is no
         // longer trustworthy until a rescan reconciles it.
         w.mark_needs_rescan();
         result
+    }
+
+    // -----------------------------------------------------------------------
+    // agent notices
+    // -----------------------------------------------------------------------
+
+    /// Record that the working tree moved under an agent's feet.
+    ///
+    /// Never fails the restore. The restore already succeeded and the user has been told;
+    /// failing afterwards because a notice could not be written would turn a completed
+    /// operation into an apparent error.
+    fn record_restore_notice(
+        &self,
+        w: &Arc<Watched>,
+        kind: NoticeKind,
+        result: &RestoreResult,
+        paths: &[String],
+    ) {
+        // Named paths, capped. An agent needs to know *which* files to stop trusting, and a
+        // list of four thousand of them is not something a model will read.
+        const NAMED: usize = 50;
+        let shown: Vec<&String> = paths.iter().take(NAMED).collect();
+        let verb = match kind {
+            NoticeKind::Undo => "reversed a restore in",
+            NoticeKind::Redo => "re-applied a restore in",
+            _ => "restored files in",
+        };
+        let mut message = format!(
+            "The user {verb} this repository since your last call. {} file(s) on disk were \
+             rewritten and no longer match anything you did earlier. Re-read any file you are \
+             about to edit; do not re-apply edits from memory.",
+            result.ops_applied
+        );
+        if !shown.is_empty() {
+            message.push_str(" Affected: ");
+            message.push_str(
+                &shown
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            if paths.len() > shown.len() {
+                message.push_str(&format!(" and {} more", paths.len() - shown.len()));
+            }
+            message.push('.');
+        }
+
+        let payload = serde_json::json!({
+            "restore_id": result.restore_id,
+            "target_snapshot": result.target_snapshot,
+            "pre_restore_snapshot": result.pre_restore_snapshot,
+            "ops_applied": result.ops_applied,
+            "paths": shown,
+            "paths_total": paths.len(),
+        })
+        .to_string();
+
+        let recorded = self.with_store(|s| {
+            engram_store::notices::record(
+                s.conn(),
+                w.repo_id,
+                kind,
+                Some(&result.restore_id),
+                &message,
+                &payload,
+            )
+            .map_err(internal)
+        });
+        if let Err(e) = recorded {
+            tracing::warn!(
+                error = %e.message,
+                "could not record an agent notice; agents may act on stale state"
+            );
+        }
+    }
+
+    fn notice_list(&self, path: Option<&str>, consume: bool) -> RpcResult<engram_rpc::NoticeList> {
+        let w = self.resolve(path)?;
+        let notices = self.with_store(|s| {
+            if consume {
+                engram_store::notices::pending(s.conn(), w.repo_id).map_err(internal)
+            } else {
+                // Reporting must not consume: `engram status` and the web UI look at this,
+                // and a glance at the UI must not spend an agent's delivery.
+                engram_store::notices::peek(s.conn(), w.repo_id).map_err(internal)
+            }
+        })?;
+
+        Ok(engram_rpc::NoticeList {
+            max_deliveries: engram_store::MAX_DELIVERIES,
+            notices: notices
+                .into_iter()
+                .map(|n| engram_rpc::NoticeInfo {
+                    id: n.id.to_string(),
+                    kind: n.kind.to_string(),
+                    at: n.at.0,
+                    subject_id: n.subject_id,
+                    detail: serde_json::from_str(&n.payload_json)
+                        .unwrap_or(serde_json::Value::Null),
+                    message: n.message,
+                    delivered: n.delivery_count,
+                })
+                .collect(),
+        })
+    }
+
+    fn notice_ack(&self, ids: &[String]) -> RpcResult<()> {
+        self.with_store(|s| engram_store::notices::acknowledge(s.conn(), ids).map_err(internal))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // retention
+    // -----------------------------------------------------------------------
+
+    fn pin(&self, path: Option<&str>, id: &str, pinned: bool) -> RpcResult<SnapshotInfo> {
+        let w = self.resolve(path)?;
+        let sid: SnapshotId = id
+            .parse()
+            .map_err(|_| invalid(format!("malformed snapshot id {id}")))?;
+
+        let changed = self.with_store(|s| {
+            engram_store::retention::set_pinned(s.conn(), w.repo_id, sid, pinned).map_err(internal)
+        })?;
+        if !changed && pinned {
+            return Err(not_found(format!("no snapshot {id} in this repository")));
+        }
+
+        self.snapshot_info(&w, sid)
+    }
+
+    fn snapshot_info(&self, w: &Arc<Watched>, id: SnapshotId) -> RpcResult<SnapshotInfo> {
+        self.with_store(|s| {
+            s.conn()
+                .query_row(
+                    "SELECT id, commit_sha, tree_sha, kind, fidelity, created_at, file_count,
+                            omission_count
+                       FROM snapshot WHERE id = ?1 AND repo_id = ?2",
+                    rusqlite::params![id, w.repo_id],
+                    |r| {
+                        Ok(SnapshotInfo {
+                            id: r.get(0)?,
+                            commit: r.get(1)?,
+                            tree: r.get(2)?,
+                            kind: r.get(3)?,
+                            fidelity: r.get(4)?,
+                            created_at: r.get(5)?,
+                            files: r.get(6)?,
+                            omissions: r.get(7)?,
+                            intent_id: None,
+                            intent_title: None,
+                        })
+                    },
+                )
+                .map_err(|_| not_found(format!("no snapshot {id} in this repository")))
+        })
+    }
+
+    /// Apply retention: drop the refs the policy released, then their index rows.
+    ///
+    /// Ordering matters. The ref goes first, because a ref whose row is gone is invisible
+    /// and harmless, while a row whose ref is gone points at objects that may already have
+    /// been collected — and a restore would fail having already told the user it could
+    /// proceed. A ref that will not delete leaves its row alone and is reported.
+    pub fn gc(
+        &self,
+        path: Option<&str>,
+        dry_run: bool,
+        keep_days: Option<u32>,
+        thin_days: Option<u32>,
+        max_snapshots: Option<u32>,
+    ) -> RpcResult<engram_rpc::GcResult> {
+        let w = self.resolve(path)?;
+        let default = engram_store::RetentionPolicy::default();
+        let policy = engram_store::RetentionPolicy {
+            hot_days: keep_days.unwrap_or(default.hot_days),
+            thin_days: thin_days.unwrap_or(default.thin_days).max(
+                // A thin horizon inside the hot one is incoherent; the bands would overlap
+                // and `thin` would never be reachable.
+                keep_days.unwrap_or(default.hot_days),
+            ),
+            max_snapshots: max_snapshots.unwrap_or(default.max_snapshots),
+        };
+
+        let survey = self.with_store(|s| {
+            engram_store::retention::survey(s.conn(), w.repo_id, Micros::now(), policy)
+                .map_err(internal)
+        })?;
+
+        let mut result = engram_rpc::GcResult {
+            dry_run,
+            examined: survey.total,
+            dropped: 0,
+            failures: Vec::new(),
+            kept: survey
+                .kept
+                .iter()
+                .map(|(k, n)| engram_rpc::GcKept {
+                    reason: k.as_str().to_owned(),
+                    count: *n,
+                })
+                .collect(),
+            candidates: survey
+                .candidates
+                .iter()
+                .take(200)
+                .map(|c| c.id.to_string())
+                .collect(),
+            note: String::new(),
+        };
+
+        if dry_run {
+            result.note = format!(
+                "Nothing was deleted. {} snapshot(s) would be dropped; run without --dry-run to \
+                 apply.",
+                survey.candidates.len()
+            );
+            return Ok(result);
+        }
+
+        let worktree = w.open_worktree()?;
+        for candidate in &survey.candidates {
+            match engram_git::refs::delete_ref(&worktree, &candidate.ref_name) {
+                Ok(()) => {
+                    let dropped = self.with_store(|s| {
+                        engram_store::retention::drop_snapshot(s.conn(), candidate.id)
+                            .map_err(internal)
+                    });
+                    match dropped {
+                        Ok(()) => result.dropped += 1,
+                        Err(e) => result
+                            .failures
+                            .push(format!("{}: index row: {}", candidate.id, e.message)),
+                    }
+                }
+                Err(e) => {
+                    // Leave the row. A snapshot whose ref survives is still restorable, and
+                    // that is the direction to be wrong in.
+                    result
+                        .failures
+                        .push(format!("{}: {}", candidate.ref_name, e));
+                }
+            }
+        }
+
+        let _ = self.journal(
+            Some(w.repo_id),
+            "gc",
+            "daemon",
+            None,
+            &serde_json::json!({
+                "examined": result.examined,
+                "dropped": result.dropped,
+                "failures": result.failures.len(),
+            })
+            .to_string(),
+        );
+
+        // Deliberately not run for the user: firing `git gc` inside someone's repository
+        // unasked is how a tool eventually eats an object somebody cared about.
+        result.note = format!(
+            "Dropped {} snapshot ref(s). Their objects are now unreachable but still on disk; \
+             run `git gc` yourself if you want the space back.",
+            result.dropped
+        );
+        Ok(result)
+    }
+
+    // -----------------------------------------------------------------------
+    // session adapters
+    // -----------------------------------------------------------------------
+
+    /// Read agent session logs and ingest what they describe.
+    ///
+    /// Additive only: adapters create intents and adopt bursts nothing stronger has
+    /// claimed. Safe to run repeatedly, which is what makes the background timer in
+    /// `repo.rs` acceptable.
+    pub fn adapter_sync(&self, path: Option<&str>) -> RpcResult<engram_rpc::AdapterResult> {
+        let w = self.resolve(path)?;
+        let adapters =
+            self.with_store(|s| Ok(crate::adapters::sync(s.conn(), w.repo_id, &w.root)))?;
+        Ok(engram_rpc::AdapterResult { adapters })
     }
 
     fn omissions_for(&self, snapshot: &SnapshotId) -> RpcResult<Vec<String>> {

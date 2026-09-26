@@ -49,6 +49,33 @@ pub trait Backend {
 
     /// Apply a restore. Only ever called after an approval has been redeemed.
     fn apply_restore(&mut self, req: &RestoreRequest) -> Result<Value, BackendError>;
+
+    /// Things that happened to the working tree since the agent's last call.
+    ///
+    /// Called after every tool invocation; see [`Server::call_tool`] for why. Taking them
+    /// counts a delivery, so this must not be called speculatively.
+    ///
+    /// Defaulted to empty because an adapter with no daemon behind it — the stdio tests —
+    /// has nothing to report, and forcing every stub to implement it adds noise without
+    /// adding coverage.
+    fn take_notices(&mut self, _repo: Option<&str>) -> Vec<Notice> {
+        Vec::new()
+    }
+
+    /// Stop repeating notices the agent has read.
+    fn acknowledge_notices(&mut self, _ids: &[String]) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
+/// Something the agent needs to know before it touches the filesystem again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub id: String,
+    pub kind: String,
+    /// Prose the agent is expected to act on.
+    pub message: String,
+    pub detail: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,12 +292,33 @@ impl<B: Backend> Server<B> {
                 Some(req) => self.backend.plan_restore(&req).map(|p| preview_content(&p)),
                 None => return missing(id, "id"),
             },
+            "engram_ack_notices" => {
+                let ids = str_list(args, "ids");
+                self.backend
+                    .acknowledge_notices(&ids)
+                    .map(|()| json!({ "acknowledged": ids.len() }))
+            }
             "engram_restore" => return self.gated_restore(id, request),
             _ => unreachable!("tool existence checked above"),
         };
 
         match outcome {
-            Ok(value) => ok_response(id, tool_content(value), ResultType::Complete),
+            Ok(value) => {
+                // Every successful tool call is a delivery opportunity. This is the only
+                // channel available: revision 2026-07-28 has no server-initiated messages,
+                // and `engram mcp` is a short-lived child per session, so a restore the
+                // human performed from the CLI or the web UI can only reach the agent by
+                // riding along on whatever it asks for next.
+                //
+                // Skipped for the acknowledgement tool itself, which would otherwise hand
+                // back the very notices it was called to retire.
+                let notices = if name == "engram_ack_notices" {
+                    Vec::new()
+                } else {
+                    self.backend.take_notices(str_arg(args, "repo"))
+                };
+                ok_response(id, tool_content_with(value, &notices), ResultType::Complete)
+            }
             Err(e) => error_response(id, e.code(), e.message(), None),
         }
     }
@@ -471,6 +519,18 @@ fn str_arg<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
     args.get(name).and_then(Value::as_str)
 }
 
+fn str_list(args: &Value, name: &str) -> Vec<String> {
+    args.get(name)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn missing(id: &Value, name: &str) -> Value {
     error_response(
         id,
@@ -486,6 +546,60 @@ fn tool_content(value: Value) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": value,
+        "isError": false
+    })
+}
+
+/// Tool content with any outstanding notices attached.
+///
+/// The notice goes **first in the text block**, before the answer the agent asked for. That
+/// ordering is the whole point: models read `content` top-down, and a warning that its
+/// picture of the filesystem is stale is worth more than the result it was waiting for.
+/// The structured form carries the same facts under `engram_notices` for clients that parse
+/// rather than read.
+fn tool_content_with(value: Value, notices: &[Notice]) -> Value {
+    if notices.is_empty() {
+        return tool_content(value);
+    }
+
+    let mut structured = value;
+    let listed: Vec<Value> = notices
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "kind": n.kind,
+                "message": n.message,
+                "detail": n.detail,
+            })
+        })
+        .collect();
+    let ids: Vec<&str> = notices.iter().map(|n| n.id.as_str()).collect();
+
+    if let Some(o) = structured.as_object_mut() {
+        o.insert("engram_notices".into(), json!(listed));
+    } else {
+        // Every backend returns an object today, but a non-object result must not silently
+        // drop the notice.
+        structured = json!({ "result": structured, "engram_notices": listed });
+    }
+
+    let mut banner = String::new();
+    for n in notices {
+        banner.push_str("[engram] ");
+        banner.push_str(&n.message);
+        banner.push('\n');
+    }
+    banner.push_str(&format!(
+        "[engram] Call engram_ack_notices with ids {} once you have taken this into account.\n",
+        serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into())
+    ));
+
+    let body = serde_json::to_string_pretty(&structured)
+        .unwrap_or_else(|_| structured.to_string());
+    json!({
+        "content": [{ "type": "text", "text": format!("{banner}\n{body}") }],
+        "structuredContent": structured,
         "isError": false
     })
 }

@@ -20,10 +20,10 @@ pub mod time;
 
 pub use enums::{
     Attribution, BurstCloseReason, ChangeKind, EntryKind, Fidelity, IntentOutcome, IntentSource,
-    IntentStatus, JournalActor, JournalOp, ObjectHash, OmissionReason, Origin, RefBackend,
-    RepoState, RestoreOpKind, RestoreRequester, RestoreState, RetentionClass, SnapshotKind,
-    WatchState,
+    IntentStatus, JournalActor, JournalOp, NoticeKind, ObjectHash, OmissionReason, Origin,
+    RefBackend, RepoState, RestoreOpKind, RestoreRequester, RestoreState, RetentionClass,
+    SnapshotKind, WatchState,
 };
 pub use error::{Error, Result};
-pub use ids::{BurstId, IntentId, RepoId, RestoreId, SnapshotId};
+pub use ids::{BurstId, IntentId, NoticeId, RepoId, RestoreId, SnapshotId};
 pub use time::Micros;

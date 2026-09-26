@@ -174,6 +174,8 @@ fn every_enum_matches_its_check_constraint() {
 
     assert_enum_matches_schema!(c, JournalOp, "journal", "op");
     assert_enum_matches_schema!(c, JournalActor, "journal", "actor");
+
+    assert_enum_matches_schema!(c, NoticeKind, "agent_notice", "kind");
 }
 
 #[test]
@@ -191,13 +193,63 @@ fn migration_is_idempotent_and_records_its_version() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, "1");
+        assert_eq!(v, engram_store::SCHEMA_VERSION.to_string());
     }
-    // Reopening must not re-run migration 0001; if it did, the CREATE TABLE would fail.
+    // Reopening must not re-run the migrations; if it did, the CREATE TABLEs would fail.
     {
         let s = Store::open_writer(&path).unwrap();
-        assert_eq!(engram_store::applied_version(s.conn()).unwrap(), 1);
+        assert_eq!(
+            engram_store::applied_version(s.conn()).unwrap(),
+            engram_store::SCHEMA_VERSION
+        );
     }
+}
+
+#[test]
+fn a_database_from_an_earlier_version_upgrades_in_place() {
+    // Real deployments exist at version 1. An upgrade that only works on a fresh
+    // database is not an upgrade, and the failure would be a daemon that refuses to
+    // start on a machine holding someone's history.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engram.db");
+
+    {
+        // Apply only migration 1, as the previous build would have.
+        let conn = Connection::open(&path).unwrap();
+        let first = &engram_store::MIGRATIONS[0];
+        conn.execute_batch(first.sql).unwrap();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version','1')
+             ON CONFLICT(key) DO UPDATE SET value='1'",
+            [],
+        )
+        .unwrap();
+        // A row of real history, so the upgrade has something to preserve.
+        conn.execute(
+            "INSERT INTO repo(id, root_path, git_dir, common_dir, policy_json, policy_hash,
+                              needs_full_scan, created_at, updated_at)
+             VALUES ('R','/w','/w/.git','/w/.git','{}','p',0,0,0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let s = Store::open_writer(&path).unwrap();
+    assert_eq!(
+        engram_store::applied_version(s.conn()).unwrap(),
+        engram_store::SCHEMA_VERSION
+    );
+    let kept: i64 = s
+        .conn()
+        .query_row("SELECT COUNT(*) FROM repo", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1, "an upgrade must not lose existing rows");
+    // And the new table is usable.
+    s.conn()
+        .query_row("SELECT COUNT(*) FROM agent_notice", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
 }
 
 #[test]

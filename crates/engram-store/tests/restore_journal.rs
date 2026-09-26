@@ -309,12 +309,15 @@ fn ops_are_persisted_with_everything_needed_to_replay_them() {
     let store = f.open();
     engram_store::restores::persist_plan(
         store.conn(),
-        f.repo_id,
         &plan,
-        f.target_snapshot,
-        f.pre_snapshot,
-        RestoreRequester::Cli,
-        None,
+        &engram_store::restores::PlanRecord {
+            repo: f.repo_id,
+            target_snapshot: f.target_snapshot,
+            pre_restore_snapshot: f.pre_snapshot,
+            requested_by: RestoreRequester::Cli,
+            path_filter_json: None,
+            undoes: None,
+        },
     )
     .unwrap();
 
@@ -344,12 +347,15 @@ fn restores_in_other_repositories_are_not_reported() {
     let store = f.open();
     engram_store::restores::persist_plan(
         store.conn(),
-        f.repo_id,
         &plan,
-        f.target_snapshot,
-        f.pre_snapshot,
-        RestoreRequester::Cli,
-        None,
+        &engram_store::restores::PlanRecord {
+            repo: f.repo_id,
+            target_snapshot: f.target_snapshot,
+            pre_restore_snapshot: f.pre_snapshot,
+            requested_by: RestoreRequester::Cli,
+            path_filter_json: None,
+            undoes: None,
+        },
     )
     .unwrap();
 

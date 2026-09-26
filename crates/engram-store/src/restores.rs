@@ -31,6 +31,11 @@ pub struct SqliteRestoreJournal<'a> {
     pre_restore_snapshot: SnapshotId,
     requested_by: engram_core::RestoreRequester,
     path_filter_json: Option<String>,
+    /// Set when this restore reverses an earlier one. Populates `restore.undoes_restore_id`,
+    /// which is what makes undo and redo navigable rather than merely possible: without it
+    /// the journal records a sequence of restores with no way to tell which of them were
+    /// corrections of the one before.
+    undoes: Option<RestoreId>,
 }
 
 impl<'a> SqliteRestoreJournal<'a> {
@@ -49,6 +54,7 @@ impl<'a> SqliteRestoreJournal<'a> {
             pre_restore_snapshot,
             requested_by,
             path_filter_json: None,
+            undoes: None,
         }
     }
 
@@ -57,18 +63,28 @@ impl<'a> SqliteRestoreJournal<'a> {
         self.path_filter_json = Some(json.into());
         self
     }
+
+    /// Mark this restore as the reversal of `id`.
+    #[must_use]
+    pub fn undoing(mut self, id: RestoreId) -> Self {
+        self.undoes = Some(id);
+        self
+    }
 }
 
 impl RestoreJournal for SqliteRestoreJournal<'_> {
     fn persist_plan(&mut self, plan: &Plan) -> engram_git::Result<()> {
         persist_plan(
             self.conn,
-            self.repo,
             plan,
-            self.target_snapshot,
-            self.pre_restore_snapshot,
-            self.requested_by,
-            self.path_filter_json.as_deref(),
+            &PlanRecord {
+                repo: self.repo,
+                target_snapshot: self.target_snapshot,
+                pre_restore_snapshot: self.pre_restore_snapshot,
+                requested_by: self.requested_by,
+                path_filter_json: self.path_filter_json.as_deref(),
+                undoes: self.undoes,
+            },
         )
         .map_err(to_git_error)
     }
@@ -96,31 +112,41 @@ fn to_git_error(e: Error) -> engram_git::Error {
     engram_git::Error::Other(format!("restore journal: {e}"))
 }
 
+/// Everything about a restore that is not derivable from its [`Plan`].
+///
+/// Grouped rather than passed as eight positional arguments: four of the fields are ids of the
+/// same textual shape, and at a call site `(target, pre_image)` transposed would be a silent
+/// data-loss bug that compiles.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanRecord<'a> {
+    pub repo: RepoId,
+    pub target_snapshot: SnapshotId,
+    pub pre_restore_snapshot: SnapshotId,
+    pub requested_by: engram_core::RestoreRequester,
+    /// `None` means the whole worktree.
+    pub path_filter_json: Option<&'a str>,
+    /// Set when this restore reverses an earlier one.
+    pub undoes: Option<RestoreId>,
+}
+
 /// Write the `restore` row and all `restore_op` rows in one committed transaction.
-pub fn persist_plan(
-    conn: &Connection,
-    repo: RepoId,
-    plan: &Plan,
-    target_snapshot: SnapshotId,
-    pre_restore_snapshot: SnapshotId,
-    requested_by: engram_core::RestoreRequester,
-    path_filter_json: Option<&str>,
-) -> Result<()> {
+pub fn persist_plan(conn: &Connection, plan: &Plan, rec: &PlanRecord<'_>) -> Result<()> {
     let now = engram_core::Micros::now();
     let tx = conn.unchecked_transaction()?;
 
     tx.execute(
         "INSERT INTO restore(id, repo_id, target_snapshot_id, pre_restore_snapshot_id,
-                             requested_by, path_filter_json, state, ops_total, ops_applied,
-                             started_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned', ?7, 0, ?8)",
+                             undoes_restore_id, requested_by, path_filter_json, state,
+                             ops_total, ops_applied, started_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'planned', ?8, 0, ?9)",
         params![
             plan.id,
-            repo,
-            target_snapshot,
-            pre_restore_snapshot,
-            requested_by,
-            path_filter_json,
+            rec.repo,
+            rec.target_snapshot,
+            rec.pre_restore_snapshot,
+            rec.undoes,
+            rec.requested_by,
+            rec.path_filter_json,
             i64::try_from(plan.ops.len()).unwrap_or(i64::MAX),
             now,
         ],
@@ -321,4 +347,83 @@ pub fn last_applied(conn: &Connection, repo: RepoId) -> Result<Option<(RestoreId
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
+}
+
+/// The most recent applied restore, in full.
+///
+/// `undo` and `redo` both need more than the pre-image id:
+///
+/// - `undo` needs the **paths the restore actually wrote**, so it can reverse exactly
+///   that and nothing else. Restoring the whole worktree to a pre-image is wrong for the
+///   same reason `restore --before` had to become path-scoped: the pre-image predates
+///   anything created after the restore, so a whole-tree undo deletes work the user did
+///   in between. See [`restore_op_paths`].
+/// - `redo` needs `undoes_restore_id`, which is the only record of whether the last thing
+///   that happened was a correction and therefore whether there is anything to re-apply.
+#[derive(Debug, Clone)]
+pub struct LastRestore {
+    pub id: RestoreId,
+    pub target_snapshot: SnapshotId,
+    pub pre_restore_snapshot: SnapshotId,
+    /// Set when this restore reversed an earlier one.
+    pub undoes: Option<RestoreId>,
+    pub path_filter_json: Option<String>,
+}
+
+pub fn last_restore(conn: &Connection, repo: RepoId) -> Result<Option<LastRestore>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, target_snapshot_id, pre_restore_snapshot_id, undoes_restore_id,
+                    path_filter_json
+               FROM restore
+              WHERE repo_id = ?1 AND state = 'applied'
+              ORDER BY started_at DESC LIMIT 1",
+            params![repo],
+            |r| {
+                Ok(LastRestore {
+                    id: r.get(0)?,
+                    target_snapshot: r.get(1)?,
+                    pre_restore_snapshot: r.get(2)?,
+                    undoes: r.get(3)?,
+                    path_filter_json: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// One restore by id, for `redo` resolving the restore an undo reversed.
+pub fn restore_by_id(conn: &Connection, id: RestoreId) -> Result<Option<LastRestore>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, target_snapshot_id, pre_restore_snapshot_id, undoes_restore_id,
+                    path_filter_json
+               FROM restore WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(LastRestore {
+                    id: r.get(0)?,
+                    target_snapshot: r.get(1)?,
+                    pre_restore_snapshot: r.get(2)?,
+                    undoes: r.get(3)?,
+                    path_filter_json: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Every path a restore planned to touch.
+///
+/// The exact inverse scope for an undo. Includes ops that were skipped or failed as well
+/// as applied ones: a half-applied restore is precisely the case where the user needs the
+/// whole intended set considered, and reversing a path that was never written is a no-op
+/// rather than a hazard.
+pub fn restore_op_paths(conn: &Connection, id: RestoreId) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT path FROM restore_op WHERE restore_id = ?1 ORDER BY path")?;
+    let rows = stmt
+        .query_map(params![id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }

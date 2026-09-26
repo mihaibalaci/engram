@@ -28,6 +28,9 @@ gix = { version = "0.87.1", default-features = false, features = [
     "attributes",
     "status",
 ] }
+# Line-level diffing for `engram diff`. Default features only: we need the text
+# algorithms and the unified-diff emitter, not the bytes/inline/serde extras.
+similar = "3.2.0"
 thiserror = "2.0.17"
 tracing = "0.1.41"
 tempfile = { version = "3.27.0", optional = true }

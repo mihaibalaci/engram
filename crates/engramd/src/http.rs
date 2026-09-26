@@ -231,6 +231,42 @@ fn route(engine: &Arc<Engine>, request: &Request) -> (u16, String) {
         ("GET", path) if path.starts_with("/api/intent/") => Call::IntentGet {
             id: path.trim_start_matches("/api/intent/").to_owned(),
         },
+        ("GET", path) if path.starts_with("/api/diff/") => Call::SnapshotDiff {
+            id: path.trim_start_matches("/api/diff/").to_owned(),
+            vs: request.query.get("vs").cloned(),
+            path_filter: request.query.get("path").cloned(),
+            stat: request.query.get("stat").is_some_and(|v| v == "1"),
+        },
+        // Reporting, so it must not consume a delivery: the page polls, and an agent's
+        // three chances to hear about a restore are not the dashboard's to spend.
+        ("GET", "/api/notices") => Call::NoticeList {
+            path: repo,
+            consume: false,
+        },
+        ("POST", "/api/notices/ack") => match string_list(&request.body, "ids") {
+            Ok(ids) => Call::NoticeAck { ids },
+            Err(e) => return (400, error_json(&e)),
+        },
+        ("GET", "/api/adapters") => Call::AdapterSync { path: repo },
+        // Preview only from the browser. A sweep deletes history irreversibly, and a click
+        // in a web page is not the deliberate act that should be able to do that — the CLI
+        // is. Mirrors the rule that a restore must carry a confirmation.
+        ("GET", "/api/gc") => Call::GcRun {
+            path: repo,
+            dry_run: true,
+            keep_days: num("keep_days"),
+            thin_days: num("thin_days"),
+            max_snapshots: num("max"),
+        },
+        ("POST", "/api/redo") => Call::RestoreRedo { path: repo },
+        ("POST", "/api/pin") => match pin_args(&request.body) {
+            Ok((id, pinned)) => Call::SnapshotPin {
+                path: repo,
+                id,
+                pinned,
+            },
+            Err(e) => return (400, error_json(&e)),
+        },
         ("POST", "/api/plan") => match restore_args(&request.body) {
             Ok((id, before, paths, _)) => Call::RestorePlan { id, before, paths },
             Err(e) => return (400, error_json(&e)),
@@ -255,6 +291,18 @@ fn route(engine: &Arc<Engine>, request: &Request) -> (u16, String) {
         ("POST", "/api/undo") => Call::RestoreUndo { path: repo },
         _ => return (404, error_json("no such endpoint")),
     };
+
+    // Belt and braces: the route table above never builds a destructive call, and this
+    // makes that a checked property rather than a reading of the code.
+    if call.is_destructive() {
+        return (
+            403,
+            error_json(
+                "this operation deletes recorded history and is not available over the web UI; \
+                 run it from a terminal",
+            ),
+        );
+    }
 
     let mutating = call.is_mutating();
     match engine.dispatch(call) {
@@ -305,6 +353,38 @@ fn restore_args(body: &str) -> Result<(String, bool, Vec<String>, bool), String>
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
     ))
+}
+
+fn pin_args(body: &str) -> Result<(String, bool), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("malformed body: {e}"))?;
+    let id = v
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing id")?
+        .to_owned();
+    // Defaults to pinning, which is the safe direction: the failure mode of an ambiguous
+    // request is keeping a snapshot, not releasing one.
+    Ok((
+        id,
+        v.get("pinned")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+    ))
+}
+
+fn string_list(body: &str, key: &str) -> Result<Vec<String>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("malformed body: {e}"))?;
+    Ok(v.get(key)
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 fn error_json(message: &str) -> String {

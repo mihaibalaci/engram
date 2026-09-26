@@ -84,6 +84,12 @@ pub enum Call {
         path_filter: Option<String>,
         stat: bool,
     },
+    /// Exempt a snapshot from retention, or return it to the policy.
+    SnapshotPin {
+        path: Option<String>,
+        id: String,
+        pinned: bool,
+    },
 
     /// Compute a restore plan. Changes nothing.
     RestorePlan {
@@ -101,6 +107,37 @@ pub enum Call {
     /// Reverse the last applied restore.
     RestoreUndo {
         path: Option<String>,
+    },
+    /// Re-apply the restore that the last undo reversed.
+    RestoreRedo {
+        path: Option<String>,
+    },
+
+    /// Apply retention. `dry_run` reports what would go and changes nothing.
+    GcRun {
+        path: Option<String>,
+        dry_run: bool,
+        /// Override the age bands. `None` uses the default policy.
+        keep_days: Option<u32>,
+        thin_days: Option<u32>,
+        max_snapshots: Option<u32>,
+    },
+
+    /// Read agent session logs and ingest what they describe.
+    AdapterSync {
+        path: Option<String>,
+    },
+
+    /// Notices an agent has not seen yet.
+    ///
+    /// `consume` distinguishes the two callers: the MCP path takes them (which counts a
+    /// delivery), while `engram status` and the web UI only look.
+    NoticeList {
+        path: Option<String>,
+        consume: bool,
+    },
+    NoticeAck {
+        ids: Vec<String>,
     },
 
     PolicyExplain {
@@ -129,9 +166,15 @@ impl Call {
             Self::SnapshotCheckpoint { .. } => "snapshot.checkpoint",
             Self::SnapshotList { .. } => "snapshot.list",
             Self::SnapshotDiff { .. } => "snapshot.diff",
+            Self::SnapshotPin { .. } => "snapshot.pin",
             Self::RestorePlan { .. } => "restore.plan",
             Self::RestoreApply { .. } => "restore.apply",
             Self::RestoreUndo { .. } => "restore.undo",
+            Self::RestoreRedo { .. } => "restore.redo",
+            Self::GcRun { .. } => "gc.run",
+            Self::AdapterSync { .. } => "adapter.sync",
+            Self::NoticeList { .. } => "notice.list",
+            Self::NoticeAck { .. } => "notice.ack",
             Self::PolicyExplain { .. } => "policy.explain",
             Self::DoctorRun { .. } => "doctor.run",
             Self::Shutdown => "shutdown",
@@ -145,7 +188,7 @@ impl Call {
     #[must_use]
     pub fn is_mutating(&self) -> bool {
         match self {
-            Self::RestoreApply { .. } | Self::RestoreUndo { .. } => true,
+            Self::RestoreApply { .. } | Self::RestoreUndo { .. } | Self::RestoreRedo { .. } => true,
             Self::RepoAttach { .. }
             | Self::RepoDetach { .. }
             | Self::RepoStatus { .. }
@@ -156,11 +199,27 @@ impl Call {
             | Self::SnapshotCheckpoint { .. }
             | Self::SnapshotList { .. }
             | Self::SnapshotDiff { .. }
+            | Self::SnapshotPin { .. }
             | Self::RestorePlan { .. }
+            | Self::GcRun { .. }
+            | Self::AdapterSync { .. }
+            | Self::NoticeList { .. }
+            | Self::NoticeAck { .. }
             | Self::PolicyExplain { .. }
             | Self::DoctorRun { .. }
             | Self::Shutdown => false,
         }
+    }
+
+    /// Whether this call destroys recorded history.
+    ///
+    /// Deliberately separate from [`Self::is_mutating`], which is about the user's *files*.
+    /// Garbage collection touches no file in the worktree, so folding it into `is_mutating`
+    /// would weaken a flag that drives restore confirmation — but it deletes snapshots
+    /// irreversibly, so it cannot be treated as a read either. Two questions, two answers.
+    #[must_use]
+    pub fn is_destructive(&self) -> bool {
+        matches!(self, Self::GcRun { dry_run: false, .. })
     }
 }
 
@@ -226,6 +285,9 @@ pub enum Response {
     Restored(RestoreResult),
     Policy(PolicyResult),
     Doctor(DoctorResult),
+    Gc(GcResult),
+    Adapters(AdapterResult),
+    Notices(NoticeList),
     Done,
 }
 
@@ -300,15 +362,26 @@ pub struct DiffResult {
     pub from: String,
     pub to: String,
     pub files: Vec<DiffFile>,
+    /// Concatenated unified diff. `None` when nothing produced text — every file was
+    /// binary, over budget, or a pure mode change — or when the caller asked for a
+    /// summary. Distinguishable from an empty string on purpose.
     pub unified: Option<String>,
+    pub added: u32,
+    pub removed: u32,
+    /// True when a size budget stopped text being produced for at least one file, so the
+    /// output is not the whole story and the caller can say so.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffFile {
     pub path: String,
+    /// `add` | `delete` | `modify` | `chmod`.
     pub change: String,
     pub added: u32,
     pub removed: u32,
+    /// Why this file has no text, when it has none: `binary`, `too large`, and so on.
+    pub suppressed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,6 +412,80 @@ pub struct PolicyResult {
     pub target: String,
     pub captured: bool,
     pub reason: String,
+}
+
+/// What a retention sweep did, or would do.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcResult {
+    pub dry_run: bool,
+    /// Snapshots in the repository before the sweep.
+    pub examined: u32,
+    pub dropped: u32,
+    /// Refs whose deletion failed, with the reason. A ref that will not delete leaves its
+    /// snapshot row in place rather than orphaning it.
+    pub failures: Vec<String>,
+    /// Reasons snapshots survived, with counts, so the answer explains itself.
+    pub kept: Vec<GcKept>,
+    /// Snapshot ids that went, or would go. Capped for readability.
+    pub candidates: Vec<String>,
+    /// Deleting refs makes objects unreachable; it does not reclaim disk. Carried so every
+    /// caller says the same true thing instead of implying space was freed.
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcKept {
+    pub reason: String,
+    pub count: u32,
+}
+
+/// One session adapter's report from a sync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterResult {
+    pub adapters: Vec<AdapterStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterStatus {
+    pub name: String,
+    /// Files or databases found for this repository.
+    pub sources: u32,
+    pub intents_created: u32,
+    pub intents_updated: u32,
+    /// Bursts that had no declared intent and were attributed to a session by time
+    /// overlap. Always reported separately from declared attribution, because it is a
+    /// weaker claim and the UI has to be able to say so.
+    pub bursts_attributed: u32,
+    /// Adapters are best-effort by design: a format change degrades loudly here rather
+    /// than crashing the daemon.
+    pub parse_failures: u32,
+    /// Set when the adapter could not run at all — not installed, unreadable, locked.
+    pub unavailable: Option<String>,
+}
+
+/// Notices waiting for an agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoticeList {
+    pub notices: Vec<NoticeInfo>,
+    /// How many times an unacknowledged notice will be delivered before it retires itself.
+    ///
+    /// Carried on the wire rather than compiled into each client: the CLI and the web UI both
+    /// render "delivered 1 of 3", and a copy of the number in three places is a copy that
+    /// eventually disagrees with the one that matters.
+    pub max_deliveries: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoticeInfo {
+    pub id: String,
+    pub kind: String,
+    pub at: i64,
+    pub subject_id: Option<String>,
+    pub message: String,
+    /// Structured detail: which paths, which restore.
+    pub detail: serde_json::Value,
+    /// Deliveries already made before this one.
+    pub delivered: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +533,7 @@ mod tests {
                 force: false,
             },
             Call::RestoreUndo { path: None },
+            Call::RestoreRedo { path: None },
         ];
         for c in &mutating {
             assert!(c.is_mutating(), "{} should be mutating", c.method());
@@ -408,6 +556,46 @@ mod tests {
         ];
         for c in &reads {
             assert!(!c.is_mutating(), "{} should be a read", c.method());
+        }
+    }
+
+    #[test]
+    fn garbage_collection_is_destructive_without_being_mutating() {
+        // Two different questions. `is_mutating` guards the user's files and drives
+        // restore confirmation; folding GC into it would weaken that flag. But GC deletes
+        // snapshots irreversibly, so it must not read as a plain query either.
+        let sweep = Call::GcRun {
+            path: None,
+            dry_run: false,
+            keep_days: None,
+            thin_days: None,
+            max_snapshots: None,
+        };
+        assert!(!sweep.is_mutating(), "GC writes no file in the worktree");
+        assert!(sweep.is_destructive(), "GC deletes snapshots for good");
+
+        let preview = Call::GcRun {
+            path: None,
+            dry_run: true,
+            keep_days: None,
+            thin_days: None,
+            max_snapshots: None,
+        };
+        assert!(
+            !preview.is_destructive(),
+            "--dry-run must be safe to run anywhere, or nobody will preview"
+        );
+
+        for c in [
+            Call::RestoreUndo { path: None },
+            Call::DoctorRun { path: None },
+            Call::AdapterSync { path: None },
+        ] {
+            assert!(
+                !c.is_destructive(),
+                "{} does not destroy history",
+                c.method()
+            );
         }
     }
 

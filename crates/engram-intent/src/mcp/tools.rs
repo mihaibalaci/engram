@@ -133,6 +133,31 @@ Recent intents, newest first, with the files each touched. Use this to find a re
         },
     },
     Tool {
+        name: "engram_ack_notices",
+        title: "Acknowledge an Engram notice",
+        description: "\
+Confirm you have read a notice that arrived with an earlier result. Engram attaches a notice \
+when the user restored, undid or redid files behind your back, and repeats it on every \
+response until you acknowledge it — so call this once you have re-read the affected files. \
+Acknowledging does not change anything on disk.",
+        mutating: false,
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The ids from engram_notices in an earlier result."
+                    },
+                    "repo": { "type": "string" }
+                },
+                "required": ["ids"],
+                "additionalProperties": false
+            })
+        },
+    },
+    Tool {
         name: "engram_restore_plan",
         title: "Preview a restore",
         description: "\
@@ -239,6 +264,21 @@ mod tests {
             mutating,
             vec!["engram_restore"],
             "every new mutating tool needs its own approval gate; keep this list at one"
+        );
+    }
+
+    #[test]
+    fn acknowledging_a_notice_is_not_a_working_tree_change() {
+        // `mutating` means "can rewrite the user's files", which is what drives the approval
+        // gate and the destructive annotation. Acknowledging writes one column in Engram's
+        // own index and touches nothing in the repository, so marking it mutating would put
+        // a human confirmation in front of an operation with nothing to confirm — and train
+        // people to click through the one that matters.
+        let tool = find("engram_ack_notices").expect("the tool must be registered");
+        assert!(!tool.mutating);
+        assert!(
+            tool.description.contains("does not change anything on disk"),
+            "the description has to say so, because the name does not"
         );
     }
 

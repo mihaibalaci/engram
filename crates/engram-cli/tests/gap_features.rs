@@ -1,0 +1,658 @@
+//! End-to-end tests for the five capabilities added after the competitive gap analysis.
+//!
+//! These drive the real binaries against real git repositories with a real daemon, because every
+//! one of these features has a failure mode that only appears when the pieces are wired together.
+//! The unit tests prove the policies; these prove the wiring.
+
+mod harness;
+
+use harness::Harness;
+use serde_json::Value;
+
+// ---------------------------------------------------------------------------
+// 5. `engram diff` shows content
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diff_shows_the_actual_lines_that_changed() {
+    let h = Harness::new();
+    h.write("src/lib.rs", "one\ntwo\nthree\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let intent = h.mcp_intent_begin("rewrite the middle line");
+    let intent_id = intent["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .expect("intent id")
+        .to_owned();
+
+    h.write("src/lib.rs", "one\nTWO\nthree\nfour\n");
+    assert!(h.wait_for_intent_files(1), "the edit was never captured");
+    h.mcp_intent_end(&intent_id);
+
+    let d = &h.json(&["diff", &intent_id])["diff"];
+    assert_eq!(
+        d["files"][0]["path"], "src/lib.rs",
+        "diff did not find the changed file: {d}"
+    );
+    assert_eq!(d["files"][0]["change"], "modify");
+    assert_eq!(d["added"], 2, "+TWO and +four: {d}");
+    assert_eq!(d["removed"], 1, "-two: {d}");
+
+    let unified = d["unified"].as_str().expect("unified diff text");
+    assert!(unified.contains("--- a/src/lib.rs"), "{unified}");
+    assert!(unified.contains("-two"), "{unified}");
+    assert!(unified.contains("+TWO"), "{unified}");
+    assert!(unified.contains("+four"), "{unified}");
+
+    // And the human rendering carries it too, since that is what most people see.
+    let text = h.ok(&["diff", &intent_id]);
+    assert!(text.contains("+TWO"), "{text}");
+    assert!(text.contains("insertion(s)"), "{text}");
+}
+
+#[test]
+fn diff_stat_reports_counts_without_the_text() {
+    let h = Harness::new();
+    h.write("a.txt", "1\n2\n3\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let intent = h.mcp_intent_begin("touch a file");
+    let id = intent["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.write("a.txt", "1\nX\n3\n");
+    assert!(h.wait_for_intent_files(1));
+
+    let d = &h.json(&["diff", &id, "--stat"])["diff"];
+    assert_eq!(d["added"], 1);
+    assert_eq!(d["removed"], 1);
+    assert!(
+        d["unified"].is_null(),
+        "--stat must not pay for text it will not show: {d}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. undo and redo
+// ---------------------------------------------------------------------------
+
+#[test]
+fn undo_does_not_delete_work_done_after_the_restore() {
+    // The bug this pins down. `undo` used to restore the whole worktree to the pre-image, and
+    // the pre-image is captured immediately *before* the restore — so it predates anything
+    // created afterwards, and undoing deleted it. Same failure that once removed an unrelated
+    // notes file through `restore --before`, in a different code path.
+    let h = Harness::new();
+    h.write("src/app.rs", "original\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let intent = h.mcp_intent_begin("refactor app.rs");
+    let id = intent["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.write("src/app.rs", "agent rewrote this\n");
+    assert!(h.wait_for_intent_files(1));
+    h.mcp_intent_end(&id);
+
+    // Undo the agent's session.
+    h.ok(&["restore", &id, "--before", "--yes"]);
+    assert_eq!(h.read("src/app.rs"), "original\n");
+
+    // Now the developer does something else entirely, after the restore.
+    h.write("NOTES.md", "my own notes, nothing to do with the agent\n");
+    h.write("src/app.rs", "original\nplus my own line\n");
+    assert!(h.wait_for_snapshot_count(2));
+
+    // Changed their mind: put the agent's work back.
+    h.ok(&["undo"]);
+
+    assert!(
+        h.exists("NOTES.md"),
+        "undo deleted a file created after the restore; the pre-image predates it"
+    );
+    assert_eq!(
+        h.read("NOTES.md"),
+        "my own notes, nothing to do with the agent\n",
+        "undo must leave untouched paths exactly as they were"
+    );
+    assert_eq!(
+        h.read("src/app.rs"),
+        "agent rewrote this\n",
+        "undo must put back the paths the restore actually wrote"
+    );
+}
+
+#[test]
+fn redo_reapplies_what_the_undo_reversed() {
+    let h = Harness::new();
+    h.write("src/app.rs", "original\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let intent = h.mcp_intent_begin("change app.rs");
+    let id = intent["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.write("src/app.rs", "agent version\n");
+    assert!(h.wait_for_intent_files(1));
+    h.mcp_intent_end(&id);
+
+    h.ok(&["restore", &id, "--before", "--yes"]);
+    assert_eq!(h.read("src/app.rs"), "original\n");
+
+    h.ok(&["undo"]);
+    assert_eq!(h.read("src/app.rs"), "agent version\n");
+
+    // Redo reverses the undo, landing back where the restore left things.
+    h.ok(&["redo"]);
+    assert_eq!(
+        h.read("src/app.rs"),
+        "original\n",
+        "redo must re-apply the restore the undo reversed"
+    );
+
+    // And the pair composes: undo again returns to the agent's version.
+    h.ok(&["undo"]);
+    assert_eq!(h.read("src/app.rs"), "agent version\n");
+}
+
+#[test]
+fn redo_without_an_undo_is_refused_with_an_actionable_message() {
+    let h = Harness::new();
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    // Nothing has been restored at all.
+    let (_, stderr, ok) = h.engram(&["redo"]);
+    assert!(!ok, "redo with no history must fail");
+    assert!(
+        stderr.contains("nothing to redo"),
+        "the message has to say what is missing: {stderr}"
+    );
+
+    // Now restore something, so the last event is a restore rather than an undo.
+    let checkpoint = h.json(&["checkpoint", "-m", "before"]);
+    let snap = checkpoint["snapshot"]["id"].as_str().unwrap().to_owned();
+    h.write("a.txt", "y\n");
+    assert!(h.wait_for_snapshot_count(2));
+    h.ok(&["restore", &snap, "--yes"]);
+
+    let (_, stderr, ok) = h.engram(&["redo"]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("not an undo"),
+        "redo has to explain that the last operation was not a reversal: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1. the restore/agent-context loop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_agent_learns_on_its_next_call_that_the_user_restored() {
+    // The whole point: the human reverts from a terminal while the agent is mid-session. The
+    // agent's context still asserts its edits exist, and MCP 2026-07-28 gives the server no way
+    // to push. The next tool call is the only channel.
+    let h = Harness::new();
+    h.write("src/app.rs", "original\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let intent = h.mcp_intent_begin("edit app.rs");
+    let id = intent["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        intent["result"]["structuredContent"]
+            .get("engram_notices")
+            .is_none(),
+        "nothing has happened yet; a notice here would be noise"
+    );
+
+    h.write("src/app.rs", "agent version\n");
+    assert!(h.wait_for_intent_files(1));
+
+    // The human reverts, from the CLI, without telling the agent.
+    h.ok(&["restore", &id, "--before", "--yes"]);
+    assert_eq!(h.read("src/app.rs"), "original\n");
+
+    // The agent's next call carries the news.
+    let next = h.mcp_call("engram_list_intents", serde_json::json!({}));
+    let notices = next["result"]["structuredContent"]["engram_notices"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no notice on the next call: {next}"));
+    assert_eq!(notices.len(), 1);
+
+    let message = notices[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("restored") || message.contains("rewritten"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Re-read"),
+        "the notice has to tell the agent what to do, not just what happened: {message}"
+    );
+    let paths = notices[0]["detail"]["paths"].as_array().unwrap();
+    assert!(
+        paths.iter().any(|p| p == "src/app.rs"),
+        "the agent needs the file list to know what to stop trusting: {paths:?}"
+    );
+
+    // Text content carries it first, ahead of the answer, because that is what models read.
+    let text = next["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("[engram]"), "{text}");
+
+    // Acknowledging stops the repetition.
+    let ids: Vec<&str> = notices
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    h.mcp_call(
+        "engram_ack_notices",
+        serde_json::json!({ "ids": ids, "repo": h.path().display().to_string() }),
+    );
+    let after = h.mcp_call("engram_list_intents", serde_json::json!({}));
+    assert!(
+        after["result"]["structuredContent"]
+            .get("engram_notices")
+            .is_none(),
+        "an acknowledged notice must not keep riding along: {after}"
+    );
+}
+
+#[test]
+fn engram_notices_reports_without_consuming_a_delivery() {
+    let h = Harness::new();
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let checkpoint = h.json(&["checkpoint", "-m", "before"]);
+    let snap = checkpoint["snapshot"]["id"].as_str().unwrap().to_owned();
+    h.write("a.txt", "y\n");
+    assert!(h.wait_for_snapshot_count(2));
+    h.ok(&["restore", &snap, "--yes"]);
+
+    // Looking repeatedly must not spend the agent's three chances.
+    for _ in 0..4 {
+        let n = &h.json(&["notices"])["notices"];
+        assert_eq!(
+            n["notices"].as_array().map(Vec::len),
+            Some(1),
+            "a report that consumes state changes the answer by asking: {n}"
+        );
+        assert_eq!(n["notices"][0]["delivered"], 0);
+    }
+
+    // The agent still gets it.
+    let call = h.mcp_call("engram_list_intents", serde_json::json!({}));
+    assert!(
+        call["result"]["structuredContent"]["engram_notices"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. garbage collection and pinning
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_dry_run_changes_nothing_and_explains_what_it_would_keep() {
+    let h = Harness::new();
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+    h.ok(&["checkpoint", "-m", "one"]);
+    h.ok(&["checkpoint", "-m", "two"]);
+
+    let before = snapshot_count(&h);
+    assert!(before >= 2, "expected snapshots to exist");
+
+    let g = &h.json(&["gc", "--dry-run"])["gc"];
+    assert_eq!(g["dry_run"], true);
+    assert_eq!(g["dropped"], 0);
+    assert_eq!(
+        g["candidates"].as_array().map(Vec::len),
+        Some(0),
+        "everything here is minutes old and must be inside the hot window: {g}"
+    );
+    assert!(
+        g["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["reason"] == "recent"),
+        "the report has to say why things survived: {g}"
+    );
+    assert_eq!(snapshot_count(&h), before, "--dry-run deleted something");
+}
+
+#[test]
+fn gc_drops_released_snapshots_and_never_the_protected_ones() {
+    let h = Harness::new();
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    for i in 0..4 {
+        h.write("a.txt", &format!("version {i}\n"));
+        assert!(h.wait_for_snapshot_count(u64::try_from(i).unwrap() + 1));
+    }
+    let before = snapshot_count(&h);
+
+    // `--keep-days 0` releases everything the age bands can release. What survives is what the
+    // protection rules hold back, which is the property worth testing.
+    let g = &h.json(&["gc", "--keep-days", "0", "--thin-days", "0"])["gc"];
+    assert_eq!(g["dry_run"], false);
+    assert!(
+        g["failures"].as_array().unwrap().is_empty(),
+        "every ref should have deleted cleanly: {g}"
+    );
+
+    let after = snapshot_count(&h);
+    assert!(
+        after < before,
+        "nothing was collected even with every band released: {g}"
+    );
+    assert!(
+        after >= 1,
+        "the newest snapshot is the incremental base and must survive"
+    );
+
+    // The daemon still works afterwards: the next capture builds on what is left rather than
+    // failing to find a base.
+    h.write("a.txt", "after gc\n");
+    assert!(
+        h.wait_for_snapshot_count(u64::try_from(after).unwrap() + 1),
+        "capture stopped working after a sweep"
+    );
+
+    // And the note does not claim to have freed disk, which deleting refs does not do.
+    let note = g["note"].as_str().unwrap();
+    assert!(note.contains("git gc"), "{note}");
+}
+
+#[test]
+fn a_pinned_snapshot_survives_a_sweep_that_would_otherwise_drop_it() {
+    let h = Harness::new();
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    for i in 0..4 {
+        h.write("a.txt", &format!("version {i}\n"));
+        assert!(h.wait_for_snapshot_count(u64::try_from(i).unwrap() + 1));
+    }
+
+    // Pin the oldest, which is the one a sweep would take first.
+    let snapshots = h.json(&["snapshots"]);
+    let list = snapshots["snapshots"].as_array().unwrap();
+    let oldest = list.last().unwrap()["id"].as_str().unwrap().to_owned();
+    h.ok(&["pin", &oldest]);
+
+    h.ok(&["gc", "--keep-days", "0", "--thin-days", "0", "--json"]);
+
+    let still_there = h.json(&["snapshots"])["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == oldest.as_str());
+    assert!(
+        still_there,
+        "a pin is a user decision and must outrank the retention policy"
+    );
+
+    // Unpinning returns it to the policy.
+    h.ok(&["unpin", &oldest]);
+    h.ok(&["gc", "--keep-days", "0", "--thin-days", "0", "--json"]);
+    let gone = !h.json(&["snapshots"])["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == oldest.as_str());
+    assert!(gone, "unpinning must actually release the snapshot");
+}
+
+#[test]
+fn a_restores_pre_image_survives_gc_so_undo_keeps_working() {
+    // "Every restore is undoable" is advertised. Retention must not be able to break it.
+    let h = Harness::new();
+    h.write("a.txt", "original\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let checkpoint = h.json(&["checkpoint", "-m", "before"]);
+    let snap = checkpoint["snapshot"]["id"].as_str().unwrap().to_owned();
+    h.write("a.txt", "changed\n");
+    assert!(h.wait_for_snapshot_count(2));
+
+    h.ok(&["restore", &snap, "--yes"]);
+    assert_eq!(h.read("a.txt"), "original\n");
+
+    h.ok(&["gc", "--keep-days", "0", "--thin-days", "0", "--json"]);
+
+    // Undo must still be possible after the sweep.
+    h.ok(&["undo"]);
+    assert_eq!(
+        h.read("a.txt"),
+        "changed\n",
+        "gc collected the pre-image of a restore the user was told was reversible"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. session adapters
+// ---------------------------------------------------------------------------
+
+/// A Claude Code transcript directory, in the documented layout.
+fn claude_fixture(dir: &std::path::Path, repo: &std::path::Path, prompts: &[(&str, &str, &str)]) {
+    let projects = dir.join("projects").join("-fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    let mut body = String::new();
+    for (uuid, ts, text) in prompts {
+        body.push_str(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": uuid,
+                "sessionId": "11111111-2222-3333-4444-555555555555",
+                "cwd": repo.display().to_string(),
+                "gitBranch": "main",
+                "version": "2.1.63",
+                "timestamp": ts,
+                "message": { "role": "user", "content": text }
+            })
+            .to_string(),
+        );
+        body.push('\n');
+    }
+    std::fs::write(projects.join("session.jsonl"), body).unwrap();
+}
+
+#[test]
+fn a_claude_code_session_becomes_an_intent_in_the_timeline() {
+    let claude = tempfile::tempdir().unwrap();
+    let h = Harness::new().with_env("CLAUDE_CONFIG_DIR", claude.path());
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+
+    claude_fixture(
+        claude.path(),
+        h.path(),
+        &[
+            (
+                "u-1",
+                "2026-03-08T12:00:00Z",
+                "add rate limiting to the public API\nuse a token bucket",
+            ),
+            ("u-2", "2026-03-08T12:30:00Z", "now add tests for it"),
+        ],
+    );
+
+    h.ok(&["init"]);
+    let a = &h.json(&["adapters"])["adapters"];
+    let claude_status = a["adapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "claude_code")
+        .unwrap_or_else(|| panic!("no claude_code adapter in the report: {a}"));
+
+    assert!(
+        claude_status["unavailable"].is_null(),
+        "the fixture should look installed: {claude_status}"
+    );
+    assert_eq!(claude_status["sources"], 1);
+    assert_eq!(claude_status["intents_created"], 2);
+    assert_eq!(claude_status["parse_failures"], 0);
+
+    // And they show up in the timeline the user actually reads.
+    let titles: Vec<String> = h.json(&["list"])["intents"]["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        titles.contains(&"add rate limiting to the public API".to_owned()),
+        "the title must be the first line of the prompt, not the whole thing: {titles:?}"
+    );
+    assert!(titles.contains(&"now add tests for it".to_owned()));
+
+    // Adapter attribution is a time-overlap argument and is never presented as certain.
+    let confidences: Vec<u64> = h.json(&["list"])["intents"]["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["source"] == "adapter")
+        .map(|i| i["confidence"].as_u64().unwrap_or_default())
+        .collect();
+    assert!(
+        !confidences.is_empty() && confidences.iter().all(|c| *c < 80),
+        "an inferred session must not claim declared-level confidence: {confidences:?}"
+    );
+}
+
+#[test]
+fn re_syncing_the_same_transcript_does_not_duplicate_intents() {
+    // Sessions are append-only logs read repeatedly by a background timer, so idempotence is
+    // not an optimisation — without it the timeline fills with copies within minutes.
+    let claude = tempfile::tempdir().unwrap();
+    let h = Harness::new().with_env("CLAUDE_CONFIG_DIR", claude.path());
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    claude_fixture(
+        claude.path(),
+        h.path(),
+        &[("u-1", "2026-03-08T12:00:00Z", "only task")],
+    );
+
+    h.ok(&["init"]);
+    h.ok(&["adapters"]);
+    let first = adapter_intent_count(&h);
+
+    for _ in 0..3 {
+        h.ok(&["adapters"]);
+    }
+    assert_eq!(
+        adapter_intent_count(&h),
+        first,
+        "re-reading a transcript must not create a second intent for the same prompt"
+    );
+}
+
+#[test]
+fn sessions_from_another_repository_are_not_imported() {
+    // Every project shares one transcript tree, so this is the difference between a
+    // repository's timeline and everyone's.
+    let claude = tempfile::tempdir().unwrap();
+    let h = Harness::new().with_env("CLAUDE_CONFIG_DIR", claude.path());
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    claude_fixture(
+        claude.path(),
+        std::path::Path::new("/somewhere/else"),
+        &[("u-1", "2026-03-08T12:00:00Z", "not our work")],
+    );
+
+    h.ok(&["init"]);
+    h.ok(&["adapters"]);
+    assert_eq!(adapter_intent_count(&h), 0);
+}
+
+#[test]
+fn an_absent_agent_is_reported_as_absent_not_as_a_failure() {
+    // "Not installed" is the normal case for most people and must not read like something
+    // they need to fix.
+    let empty = tempfile::tempdir().unwrap();
+    let h = Harness::new().with_env("CLAUDE_CONFIG_DIR", empty.path().join("nope"));
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let a = &h.json(&["adapters"])["adapters"];
+    let claude = a["adapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "claude_code")
+        .unwrap();
+    assert!(
+        claude["unavailable"].as_str().is_some_and(|m| m.contains("has not run")),
+        "{claude}"
+    );
+
+    let text = h.ok(&["adapters"]);
+    assert!(text.contains("unavailable"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn snapshot_count(h: &Harness) -> usize {
+    h.json(&["snapshots", "--limit", "200"])["snapshots"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
+fn adapter_intent_count(h: &Harness) -> usize {
+    h.json(&["list", "--limit", "200"])["intents"]["intents"]
+        .as_array()
+        .map(|a| a.iter().filter(|i| i["source"] == "adapter").count())
+        .unwrap_or(0)
+}
+
+/// Assert a JSON path is present, with the whole value in the failure message.
+///
+/// Used where a missing field would otherwise produce `None` and an unhelpful panic.
+#[allow(dead_code)]
+fn require<'a>(v: &'a Value, key: &str) -> &'a Value {
+    v.get(key)
+        .unwrap_or_else(|| panic!("missing `{key}` in {v}"))
+}

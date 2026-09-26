@@ -98,6 +98,31 @@ enum Command {
     },
     /// Reverse the last restore. Itself snapshotted first, so undo composes.
     Undo,
+    /// Re-apply the restore that the last undo reversed.
+    Redo,
+    /// Keep a snapshot regardless of retention.
+    Pin { id: String },
+    /// Return a snapshot to the retention policy.
+    Unpin { id: String },
+    /// Drop snapshots the retention policy has released.
+    Gc {
+        /// Report what would go and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Keep everything newer than this many days. Default 14.
+        #[arg(long)]
+        keep_days: Option<u32>,
+        /// Thin session interiors older than this many days. Default 30.
+        #[arg(long)]
+        thin_days: Option<u32>,
+        /// Ceiling on snapshots kept per repository.
+        #[arg(long)]
+        max: Option<u32>,
+    },
+    /// Read agent session logs and ingest what they describe.
+    Adapters,
+    /// Restores an agent has not been told about yet.
+    Notices,
     /// Snapshot now.
     Checkpoint {
         #[arg(long, short)]
@@ -327,6 +352,105 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
             emit(cli, &r, |r| {
                 if let Response::Restored(res) = r {
                     render::restored(res);
+                }
+            });
+        }
+        Command::Redo => {
+            let r = c.call(Call::RestoreRedo { path: repo })?;
+            emit(cli, &r, |r| {
+                if let Response::Restored(res) = r {
+                    render::restored(res);
+                }
+            });
+        }
+        Command::Pin { id } | Command::Unpin { id } => {
+            let pinned = matches!(&cli.command, Command::Pin { .. });
+            let r = c.call(Call::SnapshotPin {
+                path: repo,
+                id: id.clone(),
+                pinned,
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Snapshot(s) = r {
+                    if pinned {
+                        println!(
+                            "Pinned snapshot {} — retention will not drop it.",
+                            render::short(&s.id)
+                        );
+                    } else {
+                        println!(
+                            "Unpinned snapshot {} — it is subject to retention again.",
+                            render::short(&s.id)
+                        );
+                    }
+                }
+            });
+        }
+        Command::Gc {
+            dry_run,
+            keep_days,
+            thin_days,
+            max,
+        } => {
+            // A sweep deletes snapshots for good, so an interactive run previews first and
+            // asks. `--dry-run` skips straight to the report; `--json` implies a script,
+            // which is presumed to know what it asked for.
+            if !dry_run && !cli.json {
+                let preview = c.call(Call::GcRun {
+                    path: repo.clone(),
+                    dry_run: true,
+                    keep_days: *keep_days,
+                    thin_days: *thin_days,
+                    max_snapshots: *max,
+                })?;
+                let Response::Gc(g) = &preview else {
+                    return Err(ClientError::Config("unexpected reply".into()));
+                };
+                render::gc(g);
+                if g.candidates.is_empty() {
+                    return Ok(());
+                }
+                println!();
+                if !confirm(&format!(
+                    "Delete {} snapshot(s)? This cannot be undone.",
+                    g.candidates.len()
+                ))? {
+                    println!("Nothing changed.");
+                    return Ok(());
+                }
+            }
+
+            let r = c.call(Call::GcRun {
+                path: repo,
+                dry_run: *dry_run,
+                keep_days: *keep_days,
+                thin_days: *thin_days,
+                max_snapshots: *max,
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Gc(g) = r {
+                    render::gc(g);
+                }
+            });
+        }
+        Command::Adapters => {
+            let r = c.call(Call::AdapterSync { path: repo })?;
+            emit(cli, &r, |r| {
+                if let Response::Adapters(a) = r {
+                    render::adapters(a);
+                }
+            });
+        }
+        Command::Notices => {
+            // Looking, not taking: `engram notices` must not spend one of an agent's three
+            // deliveries.
+            let r = c.call(Call::NoticeList {
+                path: repo,
+                consume: false,
+            })?;
+            emit(cli, &r, |r| {
+                if let Response::Notices(n) = r {
+                    render::notices(n);
                 }
             });
         }

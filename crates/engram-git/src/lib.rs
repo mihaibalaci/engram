@@ -52,6 +52,7 @@ pub mod refs;
 pub mod repo;
 pub mod restore;
 pub mod snapshot;
+pub mod textdiff;
 pub mod trailers;
 
 #[cfg(any(test, feature = "testing"))]
@@ -67,6 +68,7 @@ pub use restore::{
     RestoreJournal, apply, plan, recover,
 };
 pub use snapshot::{CaptureContext, Omission, Snapshot, Snapshotter, changed_set};
+pub use textdiff::{Budget, FileDiff, Suppressed, TreeDiff, diff_trees, read_blob};
 pub use trailers::Trailers;
 
 /// Ref namespace this crate is permitted to write. Anything else is a bug.
