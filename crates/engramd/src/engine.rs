@@ -56,6 +56,18 @@ pub fn invalid(msg: impl Into<String>) -> RpcError {
         message: msg.into(),
     }
 }
+/// Short form of a ULID for an error message: enough to identify, short enough to retype.
+///
+/// ULIDs sort in creation order, so the characters that distinguish recent ids are at the end.
+#[must_use]
+pub fn short_id(id: &str) -> &str {
+    if id.len() <= 8 {
+        id
+    } else {
+        &id[id.len() - 8..]
+    }
+}
+
 pub fn internal(msg: impl std::fmt::Display) -> RpcError {
     RpcError {
         kind: ErrorKind::Internal,
@@ -971,6 +983,55 @@ impl Engine {
         Ok((sid, oid))
     }
 
+    /// The "after" side of `engram diff <id>` when no `--vs` was given.
+    ///
+    /// For an **intent**, that is the state the intent left behind, so the diff answers "what did
+    /// this session do".
+    ///
+    /// For a **snapshot**, the question is "what changed since then", and the honest answer is the
+    /// newest snapshot in the repository. An earlier version resolved both sides through the same
+    /// path, which for a snapshot id produced the snapshot itself on both sides and therefore
+    /// always reported no differences — a command that silently answered a different question than
+    /// the one asked. The current worktree would be better still, but `diff` is a read and
+    /// capturing a snapshot to serve it would make an inspection command mutate the index; the
+    /// newest snapshot trails disk by one debounce interval, which is a knowable and small error.
+    fn diff_target(
+        &self,
+        w: &Arc<Watched>,
+        id: &str,
+    ) -> RpcResult<(SnapshotId, gix::ObjectId)> {
+        if let Ok(intent) = id.parse::<IntentId>()
+            && self.intent_exists(intent)?
+        {
+            return self.resolve_tree(w, id, false);
+        }
+
+        // A snapshot. Compare against the newest one recorded.
+        let newest: Option<String> = self.with_store(|s| {
+            Ok(s.conn()
+                .query_row(
+                    "SELECT id FROM snapshot WHERE repo_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                    rusqlite::params![w.repo_id],
+                    |r| r.get(0),
+                )
+                .ok())
+        })?;
+
+        match newest {
+            Some(newest) if newest != id => self.snapshot_tree(w, &newest),
+            // The named snapshot *is* the newest. Returning it on both sides would render as "no
+            // differences", which reads as "nothing changed" rather than "there is nothing after
+            // this to compare with".
+            _ => Err(refused(format!(
+                "{} is the most recent snapshot, so there is nothing after it to compare against. \
+                 Use `engram diff {} --vs <older-snapshot>`, or name an intent to see what a \
+                 session changed.",
+                crate::engine::short_id(id),
+                crate::engine::short_id(id),
+            ))),
+        }
+    }
+
     /// What changed between two trees, with line-level content.
     ///
     /// Previously this reused the restore planner, which had two consequences worth
@@ -991,7 +1052,7 @@ impl Engine {
         let (from_id, from) = self.resolve_tree(&w, id, true)?;
         let (to_id, to) = match vs {
             Some(v) => self.snapshot_tree(&w, v)?,
-            None => self.resolve_tree(&w, id, false)?,
+            None => self.diff_target(&w, id)?,
         };
 
         let worktree = w.open_worktree()?;

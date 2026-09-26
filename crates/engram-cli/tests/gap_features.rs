@@ -53,6 +53,75 @@ fn diff_shows_the_actual_lines_that_changed() {
 }
 
 #[test]
+fn diff_of_a_snapshot_shows_what_changed_since_it() {
+    // The bug this pins down. Both sides of the diff resolved through the same path, so naming a
+    // *snapshot* produced that snapshot on both sides and the command always answered "No
+    // differences" — silently answering a different question than the one asked. The first
+    // version of the test above used an intent id and sailed past it.
+    let h = Harness::new();
+    h.write("main.rs", "fn main() {\n    println!(\"hello\");\n}\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let snap = h.json(&["checkpoint", "-m", "before the edit"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    h.write(
+        "main.rs",
+        "fn main() {\n    println!(\"goodbye\");\n    println!(\"extra\");\n}\n",
+    );
+    // Waiting on a snapshot *count* is not enough here: `engram init` already takes a boundary
+    // snapshot, so the count reaches two before the edit is captured and the poll returns during
+    // the window where the checkpoint is still the newest snapshot. Wait for the condition the
+    // assertion actually depends on.
+    assert!(
+        h.poll(|h| newest_snapshot(h).is_some_and(|newest| newest != snap)),
+        "the edit was never captured as a newer snapshot"
+    );
+
+    let d = &h.json(&["diff", &snap])["diff"];
+    assert_eq!(
+        d["files"][0]["path"], "main.rs",
+        "diffing a snapshot must show what changed since it: {d}"
+    );
+    let unified = d["unified"].as_str().unwrap_or_default();
+    assert!(unified.contains("-    println!(\"hello\");"), "{unified}");
+    assert!(unified.contains("+    println!(\"goodbye\");"), "{unified}");
+
+    let text = h.ok(&["diff", &snap]);
+    assert!(
+        !text.contains("No differences"),
+        "a changed file must never render as no differences: {text}"
+    );
+}
+
+#[test]
+fn diffing_the_newest_snapshot_says_so_instead_of_claiming_nothing_changed() {
+    // "No differences" would read as "nothing has changed", when the truth is "there is nothing
+    // after this to compare with". Different facts, and the second one is actionable.
+    let h = Harness::new();
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let snap = h.json(&["checkpoint", "-m", "newest"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (_, stderr, ok) = h.engram(&["diff", &snap]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("most recent snapshot") && stderr.contains("--vs"),
+        "the message has to name the way out: {stderr}"
+    );
+}
+
+#[test]
 fn diff_stat_reports_counts_without_the_text() {
     let h = Harness::new();
     h.write("a.txt", "1\n2\n3\n");
@@ -633,6 +702,13 @@ fn an_absent_agent_is_reported_as_absent_not_as_a_failure() {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/// The most recent snapshot id, which `engram snapshots` lists first.
+fn newest_snapshot(h: &Harness) -> Option<String> {
+    h.json(&["snapshots", "--limit", "1"])["snapshots"][0]["id"]
+        .as_str()
+        .map(str::to_owned)
+}
 
 fn snapshot_count(h: &Harness) -> usize {
     h.json(&["snapshots", "--limit", "200"])["snapshots"]
