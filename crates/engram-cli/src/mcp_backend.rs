@@ -216,7 +216,12 @@ impl Backend for DaemonBackend {
                     .coupled
                     .into_iter()
                     .filter(|c| c.risk == "high" || c.risk == "medium")
-                    .map(|c| (c.path, c.risk))
+                    // The basis travels with the path. An agent that cannot tell an import
+                    // from a correlation will treat both as fact, and only one of them is.
+                    .map(|c| {
+                        let basis = if c.is_dependency() { "imports" } else { "co-change" };
+                        (c.path, format!("{}:{basis}", c.risk))
+                    })
                     .collect(),
             }),
             other => Err(unexpected(&other)),

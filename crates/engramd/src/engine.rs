@@ -1270,7 +1270,92 @@ impl Engine {
                     .unwrap_or_default(),
             )
         })?;
-        Ok(found.couplings.into_iter().map(coupled_from).collect())
+        let mut out: Vec<engram_rpc::Coupled> =
+            found.couplings.into_iter().map(coupled_from).collect();
+        self.merge_imports(w, scope, &mut out, opts.limit)?;
+        Ok(out)
+    }
+
+    /// Fold import edges into a co-change neighbourhood.
+    ///
+    /// The two signals answer different questions and are deliberately not averaged. Co-change
+    /// is "these moved together", which is correlation; an import is "this one references that
+    /// one", which is causation. A file can appear for either reason, and one that appears for
+    /// both is the strongest warning the tool can give — so an importer with no co-change
+    /// history is *added* rather than discarded, and its risk is set from the import alone.
+    fn merge_imports(
+        &self,
+        w: &Arc<Watched>,
+        scope: &[String],
+        out: &mut Vec<engram_rpc::Coupled>,
+        limit: u32,
+    ) -> RpcResult<()> {
+        let edges = self.with_store(|s| {
+            Ok(
+                engram_store::imports::importers_of(s.conn(), w.repo_id, scope, limit.max(200))
+                    .unwrap_or_default(),
+            )
+        })?;
+        if edges.is_empty() {
+            return Ok(());
+        }
+
+        // Grouped by importing file: one file may reference several paths in the change set,
+        // and naming them all is what makes the warning actionable.
+        let mut by_file: std::collections::BTreeMap<String, (Vec<String>, String, u8)> =
+            std::collections::BTreeMap::new();
+        for e in edges {
+            let slot = by_file
+                .entry(e.from)
+                .or_insert_with(|| (Vec::new(), e.how.clone(), e.confidence));
+            slot.0.push(e.to);
+            if e.confidence > slot.2 {
+                slot.1 = e.how;
+                slot.2 = e.confidence;
+            }
+        }
+
+        for (path, (mut targets, how, confidence)) in by_file {
+            targets.sort();
+            targets.dedup();
+            match out.iter_mut().find(|c| c.path == path) {
+                Some(existing) => {
+                    existing.imports = targets;
+                    existing.import_how = Some(how);
+                    // An import is evidence the co-change numbers cannot supply, so a file
+                    // that was only weakly correlated is promoted once it turns out to
+                    // actually reference the change set.
+                    if confidence >= 85 {
+                        existing.risk = "high".to_owned();
+                    } else if existing.risk == "low" {
+                        existing.risk = "medium".to_owned();
+                    }
+                }
+                None => out.push(engram_rpc::Coupled {
+                    path,
+                    // No shared bursts: this file has never been edited alongside the change
+                    // set, and is here purely because it references it. Reporting zero
+                    // support is the honest answer rather than a fabricated count.
+                    support: 0,
+                    own_bursts: 0,
+                    confidence,
+                    risk: if confidence >= 85 { "high" } else { "medium" }.to_owned(),
+                    imports: targets,
+                    import_how: Some(how),
+                }),
+            }
+        }
+
+        // Dependencies first, then by risk, so the causal evidence leads.
+        out.sort_by(|a, b| {
+            b.is_dependency()
+                .cmp(&a.is_dependency())
+                .then(risk_rank(&b.risk).cmp(&risk_rank(&a.risk)))
+                .then(b.confidence.cmp(&a.confidence))
+                .then(a.path.cmp(&b.path))
+        });
+        out.truncate(limit as usize);
+        Ok(())
     }
 
     fn blast_radius(
@@ -1311,11 +1396,19 @@ impl Engine {
             engram_store::cochange::neighbours(s.conn(), w.repo_id, &scope, opts).map_err(internal)
         })?;
 
+        // Both answers come from the same two signals, so both paths must merge them. An
+        // earlier version merged imports only into the restore plan, which left
+        // `engram blast-radius` reporting "no usable history" on a repository whose import
+        // edges were sitting in the database.
+        let mut neighbours: Vec<engram_rpc::Coupled> =
+            found.couplings.into_iter().map(coupled_from).collect();
+        self.merge_imports(&w, &scope, &mut neighbours, opts.limit)?;
+
         Ok(engram_rpc::BlastResult {
             scope,
             bursts_considered: found.bursts_considered,
             bursts_ignored_as_bulk: found.bursts_ignored_as_bulk,
-            neighbours: found.couplings.into_iter().map(coupled_from).collect(),
+            neighbours,
         })
     }
 
@@ -2045,6 +2138,18 @@ fn coupled_from(c: engram_store::Coupling) -> engram_rpc::Coupled {
         own_bursts: c.own_bursts,
         confidence: c.confidence,
         risk,
+        imports: Vec::new(),
+        import_how: None,
+    }
+}
+
+/// Severity of a risk label, ascending. Mirrors `engram_store::Risk::rank` across the wire,
+/// where the tier is a string.
+const fn risk_rank(risk: &str) -> u8 {
+    match risk.as_bytes() {
+        b"high" => 2,
+        b"medium" => 1,
+        _ => 0,
     }
 }
 

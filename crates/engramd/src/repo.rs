@@ -111,7 +111,6 @@ impl Watched {
     /// Recorded but not yet consumed: the daemon currently takes full scans on every burst, so
     /// the incremental path — and the §13 performance question it belongs to — is still open.
     #[must_use]
-    #[allow(dead_code)]
     pub fn last_tree(&self) -> Option<gix::ObjectId> {
         self.last_tree.lock().ok().and_then(|g| *g)
     }
@@ -293,6 +292,8 @@ struct Housekeeping {
     next_gc: Option<std::time::Instant>,
     adapter_interval: Duration,
     gc_interval: Option<Duration>,
+    /// Import edges have never been scanned for this repository in this process.
+    imports_pending: bool,
 }
 
 /// How often session logs are re-read. Cheap: cursors mean a sync with nothing new is a
@@ -320,11 +321,35 @@ impl Housekeeping {
             next_gc: gc_interval.map(|i| now + i),
             adapter_interval,
             gc_interval,
+            imports_pending: true,
         }
     }
 
     fn tick(&mut self, engine: &Arc<Engine>, w: &Arc<Watched>) {
         let now = std::time::Instant::now();
+
+        // The one full import scan, after the first snapshot exists to scan. Deferred to this
+        // thread rather than done during `attach`, because reading every source blob in a large
+        // repository takes seconds and attach is already the slowest moment — and because this
+        // thread can do it with the store lock released between files.
+        if self.imports_pending
+            && let Some(tree) = w.last_tree()
+        {
+            self.imports_pending = false;
+            match crate::imports::scan_tree(engine, w, tree, None) {
+                Ok(s) => tracing::info!(
+                    root = %w.root.display(),
+                    files = s.files_rescanned,
+                    edges = s.edges,
+                    "scanned imports"
+                ),
+                // Advisory data. A repository in a language with no scanner, or one that fails
+                // to read, must not stop the watcher.
+                Err(e) => {
+                    tracing::debug!(root = %w.root.display(), error = %e.message, "import scan")
+                }
+            }
+        }
 
         if now >= self.next_adapter_sync {
             self.next_adapter_sync = now + self.adapter_interval;
@@ -405,6 +430,16 @@ fn capture_burst(engine: &Arc<Engine>, w: &Arc<Watched>, burst: &engram_watch::C
             );
             if let Err(e) = engine.record_burst(w, burst, &snapshot, before) {
                 tracing::error!(error = %e.message, "could not record burst");
+            }
+
+            // Refresh import edges for just the paths this burst touched. Bounded by the burst,
+            // and files whose blob did not actually change are skipped inside `scan_tree`, so a
+            // burst that rewrote a file to its previous contents costs nothing.
+            let touched: std::collections::BTreeSet<String> = burst.paths.keys().cloned().collect();
+            if touched.iter().any(|p| engram_graph::Lang::of(p).is_some())
+                && let Err(e) = crate::imports::scan_tree(engine, w, snapshot.tree, Some(&touched))
+            {
+                tracing::debug!(error = %e.message, "could not refresh import edges");
             }
         }
         Err(e) => {

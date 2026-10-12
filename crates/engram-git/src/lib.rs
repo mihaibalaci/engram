@@ -68,7 +68,7 @@ pub use restore::{
     RestoreJournal, apply, plan, recover,
 };
 pub use snapshot::{CaptureContext, Omission, Snapshot, Snapshotter, changed_set};
-pub use textdiff::{Budget, FileDiff, Suppressed, TreeDiff, diff_trees, read_blob};
+pub use textdiff::{Budget, FileDiff, Suppressed, TreeDiff, diff_trees, read_blob, tree_files};
 pub use trailers::Trailers;
 
 /// Ref namespace this crate is permitted to write. Anything else is a bug.

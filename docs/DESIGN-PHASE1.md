@@ -411,8 +411,41 @@ Two filters carry the whole signal, and both are correctness rather than tuning:
 Restore-origin and scan-origin rows are excluded, or a restore manufactures the coupling that
 justifies the next one and the signal feeds on itself.
 
-**Every rendering says "changed together", never "depends on".** Engram parses no code and will
-not pretend otherwise, for the same reason attribution carries a confidence instead of asserting
+#### Import edges, added after measuring the co-change signal
+
+Co-change is correlation and cannot be made into anything else. `engram-graph` supplies the
+causal half: file-level import edges for Rust, Python, TypeScript/JavaScript and Go, scanned from
+source and resolved against a snapshot tree. Stored in `file_import` (migration 0003), refreshed
+per file whenever its blob changes, and merged into the same answer.
+
+The two signals are **not averaged**. A file appears for either reason, the basis is stated per
+file, and a file that appears for both is the strongest warning available. An importer with no
+shared edit history is *added* rather than discarded — that case is the whole point, since
+co-change by definition cannot see it.
+
+Three decisions worth recording:
+
+- **No parser.** Finding an import statement is the easy half; resolving one to a file is the
+  hard half, and no grammar helps with Rust's two module layouts, Python's package rules,
+  TypeScript's `index` fallbacks or Go's module prefix. What makes a scanner safe instead is
+  **resolve-or-drop**: an import becomes an edge only if it lands on a path in the tree, so
+  mis-scanned lines, commented-out imports, specifiers inside string literals and external
+  crates all produce nothing. The expensive failure here is a *wrong* edge, since it would put
+  "depends on" in front of a destructive operation; a missing edge costs a warning nobody sees.
+- **Scanned from a snapshot tree, not the worktree.** The capture policy is therefore already
+  applied — a scanner reading tree blobs cannot open a `.env` the policy refused — there are no
+  races, and the tree doubles as the existence check that resolution needs. Re-deciding the
+  policy question in a second place is how two answers eventually disagree.
+- **Two manifest facts are read**, and only two: Go's `module` line and Cargo's crate names.
+  Measured necessity, not completeness — without the Cargo names only 94 of 800 import
+  statements in this workspace resolve, because most coupling in a workspace is *between*
+  members and `crate::` never reaches it. With them, 184, and files holding unresolvable
+  imports drop from 276 to 73 (the remainder being `std`, `gix`, `serde` and friends, correctly
+  absent).
+
+**Every co-change rendering says "changed together", never "depends on"**, and only an import
+edge licenses the stronger word. Engram parses no code beyond import statements and will not
+pretend otherwise, for the same reason attribution carries a confidence instead of asserting
 authorship. The MCP payload field is `coupled_left_behind` with an explicit `"basis":
 "co-change"`, so an agent cannot mistake it for an import graph.
 

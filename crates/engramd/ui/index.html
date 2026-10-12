@@ -256,7 +256,10 @@ function blastSvg(scope, coupled) {
 
   left.forEach((p, i) => svg.append(label(p, COL_L, i, "#1d3350")));
   right.forEach((c, j) => svg.append(
-    label(c.path + " " + c.confidence + "%", COL_R, j, c.risk === "high" ? "#4a1f26" : "#3d3119")));
+    // An import is something the code states; co-change is something the history suggests.
+    // The label says which, because they are not the same claim.
+    label(c.path + (c.imports && c.imports.length ? "  imports" : "  " + c.confidence + "%"),
+          COL_R, j, c.risk === "high" ? "#4a1f26" : "#3d3119")));
 
   const caption = el("p", { class: "note" },
     "left: being restored" + tail(left, scope.length) +
@@ -491,9 +494,16 @@ async function planRestore(id, before, title) {
       coupled.length + " file(s) outside this set usually change along with it and will be left as they are. " +
       "Reverting only part of the set may leave them inconsistent."));
     body.push(blastSvg(plan.paths || [], coupled));
-    body.push(el("p", { class: "note" },
-      "Correlation from your own edit history, not static analysis: these files were written together, " +
-      "which does not prove one depends on the other."));
+    const importers = coupled.filter((c) => c.imports && c.imports.length).length;
+    const notes = [];
+    if (importers) {
+      notes.push(importers + " of those import a file being reverted, which is what the source says.");
+    }
+    if (importers < coupled.length) {
+      notes.push("The rest is edit history, not static analysis: those files were written together, " +
+                 "which does not prove one depends on the other.");
+    }
+    body.push(el("p", { class: "note" }, notes.join(" ")));
   }
   $("confirm-body").replaceChildren(...body);
 

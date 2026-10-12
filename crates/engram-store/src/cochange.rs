@@ -178,11 +178,14 @@ impl Neighbourhood {
 
 /// Ensure the scratch table used to pass a path set into SQL exists and is empty.
 ///
+/// Shared with [`crate::imports`], which asks the same shape of question against a different
+/// table. Both are called under the store mutex, so the single scratch table is safe.
+///
 /// A temp table rather than generated placeholders: a restore scope can be thousands of paths,
 /// and building a SQL string with thousands of `?` is both near SQLite's parameter ceiling and
 /// a statement the query planner cannot reuse. The daemon owns exactly one writer connection,
 /// so there is no interleaving to worry about.
-fn load_scope(conn: &Connection, scope: &[String]) -> Result<()> {
+pub(crate) fn load_scope(conn: &Connection, scope: &[String]) -> Result<()> {
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS blast_scope(path TEXT PRIMARY KEY) WITHOUT ROWID;
          DELETE FROM blast_scope;",

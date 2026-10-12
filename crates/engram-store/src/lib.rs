@@ -12,6 +12,7 @@
 
 pub mod cochange;
 pub mod error;
+pub mod imports;
 pub mod migrate;
 pub mod notices;
 pub mod open;
@@ -21,6 +22,7 @@ pub mod retention;
 
 pub use cochange::{Coupling, Neighbourhood, Options as CoChangeOptions, Risk};
 pub use error::{Error, Result};
+pub use imports::{Coverage, ImportEdge};
 pub use migrate::{MIGRATIONS, SCHEMA_VERSION, applied_version, migrate};
 pub use notices::{MAX_DELIVERIES, Notice};
 pub use open::{Store, StoreMode};

@@ -28,10 +28,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "notices",
         sql: include_str!("../../../schema/0002_notices.sql"),
     },
+    Migration {
+        version: 3,
+        name: "imports",
+        sql: include_str!("../../../schema/0003_imports.sql"),
+    },
 ];
 
 /// Schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Version recorded in the database, or 0 if the schema has never been applied.
 pub fn applied_version(conn: &Connection) -> Result<u32> {

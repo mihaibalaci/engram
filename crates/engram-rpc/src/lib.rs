@@ -338,6 +338,26 @@ pub struct Coupled {
     pub confidence: u8,
     /// `high` | `medium` | `low`.
     pub risk: String,
+    /// Paths inside the change set that this file imports, when any.
+    ///
+    /// The causal half. Non-empty means the coupling is not merely historical: this file
+    /// references something being reverted, and that is the only basis on which the word
+    /// "imports" is ever used in the output.
+    #[serde(default)]
+    pub imports: Vec<String>,
+    /// How the strongest import was resolved — `relative`, `module_decl`, `rooted`, `package` —
+    /// so a precise match and a package-directory one are distinguishable.
+    #[serde(default)]
+    pub import_how: Option<String>,
+}
+
+impl Coupled {
+    /// Whether this file demonstrably references the change set, rather than merely having
+    /// moved with it.
+    #[must_use]
+    pub fn is_dependency(&self) -> bool {
+        !self.imports.is_empty()
+    }
 }
 
 impl BlastResult {

@@ -183,6 +183,44 @@ impl Budget {
     }
 }
 
+/// Every file in a tree, as repo-relative path and blob id.
+///
+/// Walked recursively by hand rather than through `gix`'s traversal helpers, to stay inside the
+/// feature set this crate already compiles — the same reason `plan` uses the diff API directly.
+///
+/// This is the authoritative file list for anything that needs to know what Engram captured: a
+/// snapshot tree already has omitted paths excluded, so a caller reading from it cannot
+/// accidentally see a secret the capture policy refused. It also means source can be read from
+/// the object database instead of the working tree, which removes a whole class of race.
+pub fn tree_files(worktree: &Worktree, tree: ObjectId) -> Result<Vec<(String, ObjectId)>> {
+    let repo = worktree.gix();
+    let mut out = Vec::new();
+    let mut stack = vec![(String::new(), tree)];
+
+    while let Some((prefix, oid)) = stack.pop() {
+        let found = repo
+            .find_tree(oid)
+            .map_err(|e| Error::Other(format!("find tree {oid}: {e}")))?;
+        for entry in found.iter() {
+            let entry = entry.map_err(|e| Error::Other(format!("tree entry: {e}")))?;
+            let name = entry.filename().to_string();
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let id = entry.oid().to_owned();
+            if entry.mode().is_tree() {
+                stack.push((path, id));
+            } else {
+                out.push((path, id));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Read a blob's bytes.
 ///
 /// Public because the diff path needs the *old* side, which no existing entry point

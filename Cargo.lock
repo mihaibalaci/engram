@@ -569,6 +569,7 @@ dependencies = [
  "directories",
  "engram-core",
  "engram-git",
+ "engram-graph",
  "engram-intent",
  "engram-rpc",
  "engram-store",

@@ -916,10 +916,12 @@ fn a_bulk_edit_does_not_make_everything_look_coupled() {
         "the bulk bursts have to be reported as ignored, or silence looks like a finding: {b}"
     );
 
-    // And the rendering distinguishes "no coupling" from "no usable evidence".
+    // And the rendering distinguishes "no coupling" from "no usable evidence". Matched on a
+    // phrase short enough not to straddle a line wrap — an earlier version checked for
+    // "too many files at once", which broke purely because the wording rewrapped.
     let text = h.ok(&["blast-radius", "--paths", "src/f0.rs"]);
     assert!(
-        text.contains("too many files at once") || text.contains("No usable history"),
+        text.contains("too many files") || text.contains("no usable edit history"),
         "{text}"
     );
 }
@@ -1075,4 +1077,208 @@ fn snapshot_count_for(h: &Harness, repo: &str) -> usize {
         .as_array()
         .map(Vec::len)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Import edges (tier 2).
+//
+// Co-change can only say two files moved together. An import says one references the other,
+// which is a stronger claim and the only basis on which the output says "imports". These tests
+// exist to check that the stronger claim is made only when it is true, and that a file with no
+// shared edit history still shows up when the code points at the change set.
+// ---------------------------------------------------------------------------
+
+/// How many files import `target`, according to the daemon.
+fn importers_of(h: &Harness, repo: &str, target: &str) -> usize {
+    h.json(&["--repo", repo, "blast-radius", "--paths", target])
+        .get("blast")
+        .and_then(|b| b["neighbours"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|c| c["imports"].as_array().is_some_and(|i| !i.is_empty()))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Wait until the daemon's background import scan has found importers of `target`.
+///
+/// The target matters: an earlier version polled `src/lib.rs`, and nothing imports a crate
+/// root, so the condition could never become true however long it waited.
+fn wait_for_importers(h: &Harness, repo: &str, target: &str, n: usize) -> bool {
+    h.poll(|h| importers_of(h, repo, target) >= n)
+}
+
+#[test]
+fn a_file_that_imports_the_change_set_is_found_without_any_shared_history() {
+    // The point of tier 2. `consumer.rs` is never edited alongside `target.rs`, so co-change
+    // sees nothing at all — but it imports it, so a restore of `target.rs` leaves it referring
+    // to code that just changed underneath it.
+    let h = Harness::new();
+    h.write("src/lib.rs", "pub mod target;\npub mod consumer;\n");
+    h.write("src/target.rs", "pub fn thing() -> u32 { 1 }\n");
+    h.write(
+        "src/consumer.rs",
+        "use crate::target::thing;\npub fn use_it() -> u32 { thing() }\n",
+    );
+    h.write("src/unrelated.rs", "pub fn nothing() {}\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    assert!(
+        wait_for_importers(&h, &repo_s, "src/target.rs", 1),
+        "the daemon should scan imports after attaching"
+    );
+
+    let b = &h.json(&["--repo", &repo_s, "blast-radius", "--paths", "src/target.rs"])["blast"];
+    let neighbours = b["neighbours"].as_array().unwrap();
+
+    let consumer = neighbours
+        .iter()
+        .find(|c| c["path"] == "src/consumer.rs")
+        .unwrap_or_else(|| panic!("consumer.rs imports target.rs: {b}"));
+    assert_eq!(
+        consumer["imports"][0], "src/target.rs",
+        "the edge must name what is imported"
+    );
+    assert_eq!(
+        consumer["support"], 0,
+        "they have never been edited together; a fabricated count would be worse than zero"
+    );
+    assert_eq!(consumer["risk"], "high", "a resolved import is strong evidence");
+
+    assert!(
+        !neighbours.iter().any(|c| c["path"] == "src/unrelated.rs"),
+        "a file that neither imports nor co-changes must not appear: {neighbours:?}"
+    );
+
+    // The rendering separates the two claims rather than blending them.
+    let text = h.ok(&["--repo", &repo_s, "blast-radius", "--paths", "src/target.rs"]);
+    assert!(text.contains("Files that import it:"), "{text}");
+    assert!(text.contains("src/consumer.rs"), "{text}");
+}
+
+#[test]
+fn a_scoped_restore_says_which_files_import_what_it_reverts() {
+    let h = Harness::new();
+    h.write("src/lib.rs", "pub mod api;\npub mod client;\n");
+    h.write("src/api.rs", "pub const V: u32 = 1;\n");
+    h.write("src/client.rs", "use crate::api::V;\npub fn v() -> u32 { V }\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    assert!(
+        wait_for_importers(&h, &repo_s, "src/api.rs", 1),
+        "imports never scanned"
+    );
+
+    let snap = h.json(&["--repo", &repo_s, "checkpoint", "-m", "pre"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = snapshot_count_for(&h, &repo_s);
+    h.write("src/api.rs", "pub const V: u32 = 2;\n");
+    assert!(h.poll(|h| snapshot_count_for(h, &repo_s) > before));
+
+    let plan = &h.json(&[
+        "--repo", &repo_s, "restore", &snap, "--paths", "src/api.rs", "--dry-run",
+    ])["plan"];
+    let coupled = plan["coupled"].as_array().unwrap();
+    let client = coupled
+        .iter()
+        .find(|c| c["path"] == "src/client.rs")
+        .unwrap_or_else(|| panic!("client.rs imports api.rs: {plan}"));
+    assert_eq!(client["imports"][0], "src/api.rs");
+
+    let text = h.ok(&[
+        "--repo", &repo_s, "restore", &snap, "--paths", "src/api.rs", "--dry-run",
+    ]);
+    assert!(text.contains("src/client.rs"), "{text}");
+    assert!(
+        text.contains("imports"),
+        "the basis has to be stated, not left as a bare warning: {text}"
+    );
+    assert!(
+        text.contains("what the code says"),
+        "an import is a different claim from a correlation and must read as one: {text}"
+    );
+}
+
+#[test]
+fn a_deleted_import_stops_being_reported() {
+    // Edges are replaced per file on rescan, not accumulated. A stale "imports" would be the
+    // one claim this feature must never make.
+    let h = Harness::new();
+    h.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+    h.write("src/a.rs", "pub const X: u32 = 1;\n");
+    h.write("src/b.rs", "use crate::a::X;\npub fn x() -> u32 { X }\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    // Two importers, not one: `src/lib.rs` declares `pub mod a;`, which is a real edge. Only
+    // b.rs's `use` is the one under test here.
+    assert!(
+        wait_for_importers(&h, &repo_s, "src/a.rs", 2),
+        "imports never scanned"
+    );
+    let names = |h: &Harness| -> Vec<String> {
+        h.json(&["--repo", &repo_s, "blast-radius", "--paths", "src/a.rs"])["blast"]["neighbours"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|c| c["imports"].as_array().is_some_and(|i| !i.is_empty()))
+                    .map(|c| c["path"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert!(names(&h).contains(&"src/b.rs".to_owned()));
+
+    // Remove the import.
+    h.write("src/b.rs", "pub fn x() -> u32 { 7 }\n");
+    assert!(
+        h.poll(|h| !names(h).contains(&"src/b.rs".to_owned())),
+        "the edge should disappear once the import is gone"
+    );
+    assert!(
+        names(&h).contains(&"src/lib.rs".to_owned()),
+        "the surviving `pub mod a;` edge must not be collateral damage"
+    );
+}
+
+#[test]
+fn an_unresolvable_import_never_becomes_an_edge() {
+    // The safety property the whole scanner rests on. None of these name a file in the tree,
+    // so none may produce an edge however they are spelled.
+    let h = Harness::new();
+    h.write("src/lib.rs", "pub mod only;\n");
+    h.write(
+        "src/only.rs",
+        "use std::collections::HashMap;\nuse serde::Serialize;\n// use crate::ghost::Thing;\nconst S: &str = \"use crate::fake::Thing;\";\npub fn f(_: HashMap<u8, u8>) {}\n",
+    );
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    assert!(h.wait_for_snapshot_count(1));
+
+    for target in ["src/ghost.rs", "src/fake.rs"] {
+        let (_, _, ok) = h.engram(&["--repo", &repo_s, "blast-radius", "--paths", target]);
+        // Either it refuses (no such change set) or it finds nothing; inventing an importer is
+        // the only unacceptable outcome.
+        let b = h.json(&["--repo", &repo_s, "blast-radius", "--paths", "src/only.rs"]);
+        let found = b["blast"]["neighbours"]
+            .as_array()
+            .map(|a| a.iter().any(|c| c["path"] == target))
+            .unwrap_or(false);
+        assert!(!found, "{target} does not exist and must not appear");
+        let _ = ok;
+    }
 }

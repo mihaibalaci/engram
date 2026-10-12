@@ -266,23 +266,54 @@ fn warn_coupled(coupled: &[Coupled]) {
     }
     println!();
     println!(
-        "{} file(s) outside this restore usually change along with the ones inside it,",
+        "{} file(s) outside this restore are connected to the ones inside it, so reverting",
         notable.len()
     );
-    println!("so reverting only part of the set may leave them inconsistent:");
+    println!("only part of the set may leave them inconsistent:");
     for c in notable.iter().take(10) {
-        println!(
-            "  {:<6} {}  (together in {} of its {} edit bursts)",
-            c.risk, c.path, c.support, c.own_bursts
-        );
+        // The basis is stated per file, because the two are different claims. An import is
+        // something the code says; co-change is something the history suggests.
+        let basis = if c.is_dependency() {
+            let what = c.imports.first().map_or("", String::as_str);
+            let more = if c.imports.len() > 1 {
+                format!(" +{}", c.imports.len() - 1)
+            } else {
+                String::new()
+            };
+            format!("imports {}{more}", short_path(what))
+        } else {
+            format!("changed together {} of {} times", c.support, c.own_bursts)
+        };
+        println!("  {:<6} {:<42} {basis}", c.risk, c.path);
     }
     if notable.len() > 10 {
         println!("  ... and {} more", notable.len() - 10);
     }
+
+    let imports = notable.iter().filter(|c| c.is_dependency()).count();
     println!();
-    println!("This is history, not static analysis: these files were written together, which");
-    println!("does not prove one depends on the other. Add them with --paths if they should go");
-    println!("back too.");
+    if imports > 0 {
+        println!(
+            "{imports} of those import a file being reverted — that is what the code says, not a \
+             guess."
+        );
+    }
+    if imports < notable.len() {
+        println!("The rest is edit history, not static analysis: those files were written");
+        println!("together, which does not prove one depends on the other.");
+    }
+    println!("Add any of them with --paths if they should go back too.");
+}
+
+/// The last two path segments, which is usually enough to recognise a file.
+#[must_use]
+pub fn short_path(p: &str) -> &str {
+    // Find the second-to-last separator and slice from just after it.
+    let Some(last) = p.rfind('/') else { return p };
+    match p[..last].rfind('/') {
+        Some(prev) => &p[prev + 1..],
+        None => p,
+    }
 }
 
 pub fn blast(b: &BlastResult) {
@@ -298,43 +329,74 @@ pub fn blast(b: &BlastResult) {
     println!();
 
     if b.neighbours.is_empty() {
+        println!("Nothing in this repository imports these files.");
         if b.bursts_considered == 0 {
-            // The distinction matters: "no coupling" is a finding, "no evidence" is not.
-            println!("No usable history yet. Co-change needs edit bursts of a workable size,");
+            // Three different facts, and collapsing them would be a lie in two of the cases:
+            // nothing depends on it, nothing has moved with it, and we have no basis to say.
+            println!();
+            println!("There is also no usable edit history yet — co-change needs bursts of a");
             if b.bursts_ignored_as_bulk > 0 {
                 println!(
-                    "and all {} recorded burst(s) touched too many files at once to imply",
+                    "workable size, and all {} recorded burst(s) touched too many files at",
                     b.bursts_ignored_as_bulk
                 );
-                println!("any coupling — a formatter or codegen run looks like that.");
+                println!("once to imply coupling. A formatter or codegen run looks like that.");
             } else {
-                println!("and none have been recorded for these paths yet.");
+                println!("workable size and none have been recorded for these paths.");
             }
         } else {
             println!(
-                "Nothing else moves with these files, across {} edit burst(s).",
+                "Nothing has moved with them either, across {} edit burst(s).",
                 b.bursts_considered
             );
         }
         return;
     }
 
-    println!("Files that historically change alongside it:");
-    println!();
-    for n in &b.neighbours {
-        println!(
-            "  {:<6} {:<48} {}%  ({} of {} bursts)",
-            n.risk, n.path, n.confidence, n.support, n.own_bursts
-        );
+    let (deps, history): (Vec<&Coupled>, Vec<&Coupled>) =
+        b.neighbours.iter().partition(|n| n.is_dependency());
+
+    if !deps.is_empty() {
+        println!("Files that import it:");
+        println!();
+        for n in &deps {
+            let how = n.import_how.as_deref().unwrap_or("resolved");
+            let also = if n.support > 0 {
+                format!("  also co-changes {}%", n.confidence)
+            } else {
+                String::new()
+            };
+            println!("  {:<6} {:<44} {how}{also}", n.risk, n.path);
+        }
+        println!();
     }
-    println!();
+
+    if !history.is_empty() {
+        println!("Files that historically change alongside it:");
+        println!();
+        for n in &history {
+            println!(
+                "  {:<6} {:<44} {}%  ({} of {} bursts)",
+                n.risk, n.path, n.confidence, n.support, n.own_bursts
+            );
+        }
+        println!();
+    }
+
     println!(
         "From {} edit burst(s); {} ignored as bulk edits.",
         b.bursts_considered, b.bursts_ignored_as_bulk
     );
     println!();
-    println!("Correlation from your own edit history, not static analysis. A high percentage");
-    println!("means that file rarely changes without these — not that it imports them.");
+    if !deps.is_empty() {
+        println!("Import edges come from the source: a file listed above references one of");
+        println!("these. Resolution never guesses — an import that does not land on a file in");
+        println!("this tree is dropped rather than approximated.");
+    }
+    if !history.is_empty() {
+        println!("Co-change is correlation from your own edit history. A high percentage means");
+        println!("that file rarely changes without these — not that it imports them.");
+    }
 }
 
 pub fn gc(g: &GcResult) {
@@ -555,5 +617,28 @@ mod tests {
         assert_eq!(ago(now - 172_800_000_000), "2d ago");
         // A clock that moved backwards must not print a negative age.
         assert_eq!(ago(now + 60_000_000), "just now");
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn short_path_keeps_enough_to_recognise_a_file() {
+        assert_eq!(short_path("crates/engramd/src/engine.rs"), "src/engine.rs");
+        assert_eq!(short_path("src/engine.rs"), "src/engine.rs");
+        assert_eq!(short_path("engine.rs"), "engine.rs");
+        assert_eq!(short_path(""), "");
+        assert_eq!(short_path("/"), "/");
+        assert_eq!(short_path("a/b/c/d.rs"), "c/d.rs");
+    }
+
+    #[test]
+    fn short_path_is_safe_on_multi_byte_paths() {
+        // Slicing a path by byte index panics on a character boundary if done carelessly, and
+        // paths are arbitrary user text.
+        assert_eq!(short_path("日本/語/file.rs"), "語/file.rs");
+        assert_eq!(short_path("héllo/wörld.rs"), "héllo/wörld.rs");
     }
 }

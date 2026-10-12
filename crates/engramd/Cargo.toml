@@ -16,6 +16,7 @@ path = "src/main.rs"
 engram-core.workspace = true
 engram-store.workspace = true
 engram-git.workspace = true
+engram-graph.workspace = true
 engram-watch.workspace = true
 engram-intent.workspace = true
 engram-rpc.workspace = true
