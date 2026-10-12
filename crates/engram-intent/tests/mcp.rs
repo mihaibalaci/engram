@@ -45,6 +45,7 @@ impl Fake {
                 summary: "3 write".into(),
                 filtered_out: 0,
                 omissions: vec![],
+                coupled: vec![],
             })),
             notices: Rc::new(RefCell::new(Vec::new())),
         }
@@ -464,6 +465,7 @@ fn an_approval_for_one_restore_does_not_authorise_a_different_one() {
         summary: "400 write".into(),
         filtered_out: 0,
         omissions: vec![],
+        coupled: vec![],
     };
 
     let second = s
@@ -566,6 +568,7 @@ fn a_no_op_restore_does_not_prompt() {
         summary: String::new(),
         filtered_out: 0,
         omissions: vec![],
+        coupled: vec![],
     };
 
     let r = s
@@ -589,6 +592,7 @@ fn omissions_are_surfaced_to_the_human_before_they_approve() {
         summary: "2 write".into(),
         filtered_out: 5,
         omissions: vec![".env.local".into()],
+        coupled: vec![],
     };
 
     let r = s
@@ -851,4 +855,92 @@ fn a_notice_does_not_make_a_failed_call_look_successful() {
         .unwrap();
     assert_eq!(r["error"]["code"], codes::INVALID_PARAMS);
     assert!(r.get("result").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Blast radius on the approval prompt.
+//
+// A path-scoped restore leaves everything outside the scope alone, which is what makes it
+// safe — and also means a tightly coupled file outside the scope ends up disagreeing with what
+// was just reverted. A human deciding whether to approve needs that before they answer, not
+// after.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn coupled_files_left_behind_are_named_on_the_approval_prompt() {
+    let (mut s, fake) = server();
+    *fake.preview.borrow_mut() = RestorePreview {
+        target_snapshot: "01JSNAP".into(),
+        op_count: 2,
+        paths: vec!["src/auth.rs".into(), "src/session.rs".into()],
+        summary: "2 write".into(),
+        filtered_out: 0,
+        omissions: vec![],
+        coupled: vec![
+            ("src/token.rs".into(), "high".into()),
+            ("src/middleware.rs".into(), "medium".into()),
+        ],
+    };
+
+    let r = s
+        .handle(&call("engram_restore", json!({ "id": "01JSNAP" }), true))
+        .unwrap();
+    let message = r["result"]["inputRequests"]["confirm_restore"]["params"]["message"]
+        .as_str()
+        .unwrap();
+
+    assert!(
+        message.contains("src/token.rs") && message.contains("src/middleware.rs"),
+        "a user cannot give informed consent to a partial restore without knowing what is \
+         being left behind:\n{message}"
+    );
+    assert!(
+        message.contains("left as they are"),
+        "the wording has to say these files are *not* being restored:\n{message}"
+    );
+}
+
+#[test]
+fn the_preview_labels_coupling_as_co_change_rather_than_dependency() {
+    // Engram parses no code. An agent that reads this as an import graph will draw conclusions
+    // the data cannot support, so the basis is stated in the payload itself.
+    let (mut s, fake) = server();
+    *fake.preview.borrow_mut() = RestorePreview {
+        target_snapshot: "01JSNAP".into(),
+        op_count: 1,
+        paths: vec!["src/a.rs".into()],
+        summary: "1 write".into(),
+        filtered_out: 0,
+        omissions: vec![],
+        coupled: vec![("src/b.rs".into(), "high".into())],
+    };
+
+    let r = s
+        .handle(&call(
+            "engram_restore_plan",
+            json!({ "id": "01JSNAP" }),
+            true,
+        ))
+        .unwrap();
+    let left = &r["result"]["structuredContent"]["coupled_left_behind"][0];
+    assert_eq!(left["path"], "src/b.rs");
+    assert_eq!(left["risk"], "high");
+    assert_eq!(
+        left["basis"], "co-change",
+        "the field has to carry its own epistemic status, or it reads as a call graph"
+    );
+}
+
+#[test]
+fn a_restore_with_nothing_coupled_does_not_mention_coupling() {
+    // The common case. A prompt that always carries the same clause is a prompt people stop
+    // reading, and this one sits in front of a data-affecting operation.
+    let (mut s, _) = server();
+    let r = s
+        .handle(&call("engram_restore", json!({ "id": "01JSNAP" }), true))
+        .unwrap();
+    let message = r["result"]["inputRequests"]["confirm_restore"]["params"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(!message.contains("usually change with"), "{message}");
 }

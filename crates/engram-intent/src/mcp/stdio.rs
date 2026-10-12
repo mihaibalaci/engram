@@ -93,6 +93,7 @@ mod tests {
                 target_snapshot: "01JS".into(),
                 op_count: 1,
                 paths: vec!["a.rs".into()],
+                coupled: vec![],
                 summary: "1 write".into(),
                 filtered_out: 0,
                 omissions: vec![],

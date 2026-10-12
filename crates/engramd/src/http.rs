@@ -651,12 +651,25 @@ mod tests {
     fn the_embedded_page_is_self_contained() {
         // The CSP forbids every external source, so an external reference would simply be blocked
         // and the page would break in a confusing way.
+        //
+        // The SVG namespace URI is exempt, and only that one. `createElementNS` requires it
+        // verbatim, it is an identifier rather than an address, and nothing fetches it — but it
+        // is spelled like a URL, so a blanket substring check trips over it. Stripping exactly
+        // this string keeps the check strict about everything else rather than loosening the
+        // pattern and letting a real CDN reference through.
+        const SVG_NS: &str = "http://www.w3.org/2000/svg";
+        let page = UI_HTML.replace(SVG_NS, "");
+
         for external in ["http://", "https://", "//cdn", "src=\"/"] {
             assert!(
-                !UI_HTML.contains(external),
+                !page.contains(external),
                 "the UI references something external ({external}), which the CSP will block"
             );
         }
+        assert!(
+            UI_HTML.matches(SVG_NS).count() <= 1,
+            "only the one createElementNS call should need the SVG namespace"
+        );
         assert!(UI_HTML.contains("<!doctype html>") || UI_HTML.contains("<!DOCTYPE html>"));
     }
 }

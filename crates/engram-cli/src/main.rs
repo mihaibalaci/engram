@@ -119,6 +119,19 @@ enum Command {
         #[arg(long)]
         max: Option<u32>,
     },
+    /// Files outside a change set that historically moved with it.
+    BlastRadius {
+        /// An intent or snapshot id. Omit when using --paths.
+        id: Option<String>,
+        /// Compute the radius around these paths instead.
+        #[arg(long = "paths")]
+        paths: Vec<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        /// `text` (default), `dot`, or `mermaid`.
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
     /// Read agent session logs and ingest what they describe.
     Adapters,
     /// Restores an agent has not been told about yet.
@@ -432,6 +445,38 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                     render::gc(g);
                 }
             });
+        }
+        Command::BlastRadius {
+            id,
+            paths,
+            limit,
+            format,
+        } => {
+            let r = c.call(Call::BlastRadius {
+                path: repo,
+                id: id.clone(),
+                paths: paths.clone(),
+                limit: *limit,
+            })?;
+            let Response::Blast(b) = &r else {
+                return Err(ClientError::Config("unexpected reply".into()));
+            };
+            // The graph formats are the whole point of `--format`, so they bypass `--json`
+            // rather than being nested inside it.
+            match format.as_str() {
+                "dot" => print!("{}", b.to_dot()),
+                "mermaid" => print!("{}", b.to_mermaid()),
+                "text" => emit(cli, &r, |r| {
+                    if let Response::Blast(b) = r {
+                        render::blast(b);
+                    }
+                }),
+                other => {
+                    return Err(ClientError::Config(format!(
+                        "unknown --format {other}; expected text, dot or mermaid"
+                    )));
+                }
+            }
         }
         Command::Adapters => {
             let r = c.call(Call::AdapterSync { path: repo })?;

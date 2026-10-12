@@ -208,6 +208,14 @@ impl Backend for DaemonBackend {
                 summary: p.summary,
                 filtered_out: p.filtered_out as usize,
                 omissions: p.omissions,
+                // Only the ones worth acting on reach the approval prompt. A weak correlation
+                // on a confirmation dialog is noise that teaches people to stop reading it.
+                coupled: p
+                    .coupled
+                    .into_iter()
+                    .filter(|c| c.risk == "high" || c.risk == "medium")
+                    .map(|c| (c.path, c.risk))
+                    .collect(),
             }),
             other => Err(unexpected(&other)),
         }

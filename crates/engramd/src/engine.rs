@@ -223,6 +223,15 @@ impl Engine {
                 self.adapter_sync(path.as_deref()).map(Response::Adapters)
             }
 
+            Call::BlastRadius {
+                path,
+                id,
+                paths,
+                limit,
+            } => self
+                .blast_radius(path.as_deref(), id.as_deref(), &paths, limit)
+                .map(Response::Blast),
+
             Call::NoticeList { path, consume } => self
                 .notice_list(path.as_deref(), consume)
                 .map(Response::Notices),
@@ -1188,16 +1197,138 @@ impl Engine {
         let filter = self.effective_filter(id, before, paths)?;
         let plan = engram_git::plan(&worktree, pre.tree, target, &filter).map_err(internal)?;
 
+        let touched: Vec<String> = plan.ops.iter().map(|o| o.path.to_string()).collect();
+
+        // Only meaningful when the restore is scoped. A whole-worktree restore has no outside,
+        // so every coupling is already inside the change set and reporting them would be
+        // noise on the one operation where the user has least need of it.
+        let coupled = if filter.is_partial() {
+            self.coupled_outside(&w, &touched, None)?
+        } else {
+            Vec::new()
+        };
+
         let omissions = self.omissions_for(&target_id)?;
         Ok(PlanResult {
             target_snapshot: target_id.to_string(),
             pre_image_tree: pre.tree.to_string(),
             ops: u32::try_from(plan.len()).unwrap_or(u32::MAX),
             summary: plan.summary().to_string(),
-            paths: plan.ops.iter().map(|o| o.path.to_string()).collect(),
+            paths: touched,
             filtered_out: u32::try_from(plan.filtered_out).unwrap_or(u32::MAX),
             omissions,
             needs_confirmation: plan.needs_confirmation(),
+            coupled,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // blast radius
+    // -----------------------------------------------------------------------
+
+    /// Paths outside `scope` that historically moved with it.
+    ///
+    /// Returns an empty list rather than failing if the query cannot run. A restore plan that
+    /// refuses to render because an advisory signal was unavailable would be a worse outcome
+    /// than a plan without the advice.
+    fn coupled_outside(
+        &self,
+        w: &Arc<Watched>,
+        scope: &[String],
+        limit: Option<u32>,
+    ) -> RpcResult<Vec<engram_rpc::Coupled>> {
+        if scope.is_empty() {
+            return Ok(Vec::new());
+        }
+        let opts = engram_store::CoChangeOptions {
+            limit: limit.unwrap_or(engram_store::CoChangeOptions::default().limit),
+            ..Default::default()
+        };
+        let found = self.with_store(|s| {
+            Ok(
+                engram_store::cochange::neighbours(s.conn(), w.repo_id, scope, opts)
+                    .unwrap_or_default(),
+            )
+        })?;
+        Ok(found.couplings.into_iter().map(coupled_from).collect())
+    }
+
+    fn blast_radius(
+        &self,
+        path: Option<&str>,
+        id: Option<&str>,
+        paths: &[String],
+        limit: Option<u32>,
+    ) -> RpcResult<engram_rpc::BlastResult> {
+        let w = self.resolve(path)?;
+
+        // An explicit path list wins, then an intent's touched set, then a snapshot's diff
+        // against the one before it. Same precedence as a restore's scoping, so the radius
+        // describes the change set a restore would actually act on.
+        let scope: Vec<String> = if !paths.is_empty() {
+            paths.to_vec()
+        } else if let Some(id) = id {
+            self.scope_of(&w, id)?
+        } else {
+            return Err(invalid(
+                "name an intent or snapshot, or pass --paths: a blast radius needs a change \
+                 set to be about",
+            ));
+        };
+
+        if scope.is_empty() {
+            return Err(not_found(
+                "that change set has no recorded file changes, so there is nothing to compute a \
+                 radius around",
+            ));
+        }
+
+        let opts = engram_store::CoChangeOptions {
+            limit: limit.unwrap_or(engram_store::CoChangeOptions::default().limit),
+            ..Default::default()
+        };
+        let found = self.with_store(|s| {
+            engram_store::cochange::neighbours(s.conn(), w.repo_id, &scope, opts).map_err(internal)
+        })?;
+
+        Ok(engram_rpc::BlastResult {
+            scope,
+            bursts_considered: found.bursts_considered,
+            bursts_ignored_as_bulk: found.bursts_ignored_as_bulk,
+            neighbours: found.couplings.into_iter().map(coupled_from).collect(),
+        })
+    }
+
+    /// The file set an id stands for: an intent's touched paths, or a snapshot's own changes.
+    fn scope_of(&self, w: &Arc<Watched>, id: &str) -> RpcResult<Vec<String>> {
+        if let Ok(intent) = id.parse::<IntentId>()
+            && self.intent_exists(intent)?
+        {
+            return self.intent_touched_paths(intent);
+        }
+
+        // A snapshot stands for the files the burst that produced it wrote. Derived from
+        // `file_change` rather than a tree diff, because the co-change signal is burst-shaped
+        // and mixing a tree diff into it would compare two different notions of "changed".
+        let sid: SnapshotId = id
+            .parse()
+            .map_err(|_| invalid(format!("malformed id {id}")))?;
+        self.with_store(|s| {
+            let mut stmt = s
+                .conn()
+                .prepare(
+                    "SELECT DISTINCT fc.path
+                       FROM burst b JOIN file_change fc ON fc.burst_id = b.id
+                      WHERE b.snapshot_id = ?1 AND b.repo_id = ?2
+                      ORDER BY fc.path",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(rusqlite::params![sid, w.repo_id], |r| r.get::<_, String>(0))
+                .map_err(internal)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(internal)?;
+            Ok(rows)
         })
     }
 
@@ -1878,6 +2009,21 @@ impl Engine {
             })
             .to_string(),
         )
+    }
+}
+
+/// Store coupling to wire coupling.
+///
+/// The risk tier is computed before the path is moved out, which is the only subtlety: it is
+/// derived from the other fields rather than stored, so it has to be read first.
+fn coupled_from(c: engram_store::Coupling) -> engram_rpc::Coupled {
+    let risk = c.risk().as_str().to_owned();
+    engram_rpc::Coupled {
+        path: c.path,
+        support: c.support,
+        own_bursts: c.own_bursts,
+        confidence: c.confidence,
+        risk,
     }
 }
 

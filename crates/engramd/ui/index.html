@@ -83,6 +83,7 @@
   }
   #notices { padding: 0 20px; }
   #notices .banner { margin: 14px 0 0; }
+  svg.blast { width: 100%; max-height: 260px; display: block; margin: 10px 0 2px; }
   .empty { color: var(--dim); padding: 28px 20px; }
   .empty code { font-family: var(--mono); color: var(--text); }
   .banner {
@@ -190,6 +191,77 @@ const el = (tag, props = {}, ...kids) => {
 
 function banner(kind, text) {
   return el("div", { class: "banner " + kind }, text);
+}
+
+const svgEl = (tag, props = {}, ...kids) => {
+  const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(props)) n.setAttribute(k, v);
+  // Text nodes only, same rule as the HTML builder: paths come from the daemon and are never
+  // parsed as markup.
+  for (const kid of kids.flat()) {
+    if (kid == null) continue;
+    n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
+};
+
+// Two columns and straight edges, hand-drawn rather than pulled from a graph library.
+//
+// This graph is always small — the files one restore touches against the handful of coupled
+// files it leaves behind — so a layout engine would be megabytes of dependency for a picture
+// that fits in two sorted columns. Keeping it here is what keeps the UI a single file with no
+// build step. Anything larger is `engram blast-radius --format dot`, which is also why that
+// exists.
+function blastSvg(scope, coupled) {
+  const ROW = 26, PAD = 14, COL_L = 20, COL_R = 330, BOX = 190;
+  const left = scope.slice(0, 8);
+  const right = coupled.slice(0, 8);
+  const rows = Math.max(left.length, right.length);
+  const height = rows * ROW + PAD * 2;
+  const svg = svgEl("svg", {
+    class: "blast",
+    viewBox: `0 0 ${COL_R + BOX + 20} ${height}`,
+    role: "img",
+    "aria-label": `${left.length} restored file(s) and ${right.length} coupled file(s) left unchanged`,
+  });
+
+  const y = (i) => PAD + i * ROW + ROW / 2;
+  const tail = (list, total) => (total > list.length ? ` +${total - list.length} more` : "");
+
+  // Edges first so the boxes paint over them.
+  for (let i = 0; i < left.length; i++) {
+    for (let j = 0; j < right.length; j++) {
+      svg.append(svgEl("line", {
+        x1: COL_L + BOX, y1: y(i), x2: COL_R, y2: y(j),
+        stroke: right[j].risk === "high" ? "#b4404f" : "#8a6d3b",
+        "stroke-width": right[j].risk === "high" ? 1.2 : 0.6,
+        opacity: 0.45,
+      }));
+    }
+  }
+  const label = (text, x, i, fill) => {
+    const g = svgEl("g", {});
+    g.append(svgEl("rect", {
+      x, y: y(i) - 9, width: BOX, height: 18, rx: 3,
+      fill, stroke: "#2a2a2a",
+    }));
+    // Truncated from the left: the distinguishing part of a path is its end.
+    const shown = text.length > 30 ? "…" + text.slice(-29) : text;
+    g.append(svgEl("text", {
+      x: x + 6, y: y(i) + 4, "font-size": "11", fill: "#e8e8e8",
+      "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+    }, shown));
+    return g;
+  };
+
+  left.forEach((p, i) => svg.append(label(p, COL_L, i, "#1d3350")));
+  right.forEach((c, j) => svg.append(
+    label(c.path + " " + c.confidence + "%", COL_R, j, c.risk === "high" ? "#4a1f26" : "#3d3119")));
+
+  const caption = el("p", { class: "note" },
+    "left: being restored" + tail(left, scope.length) +
+    "  ·  right: left unchanged" + tail(right, coupled.length));
+  return el("div", {}, svg, caption);
 }
 
 async function loadStatus() {
@@ -409,6 +481,19 @@ async function planRestore(id, before, title) {
     // Never let someone believe a restore was complete when it was not.
     body.push(banner("danger",
       plan.omissions.length + " path(s) were never captured and cannot be restored: " + plan.omissions.join(", ")));
+  }
+  // What this restore leaves behind. On the dialog rather than after it, because it can change
+  // the answer: a user who sees three tightly coupled files being stranded may widen the
+  // restore or decline it.
+  const coupled = (plan.coupled || []).filter((c) => c.risk === "high" || c.risk === "medium");
+  if (coupled.length) {
+    body.push(banner("warn",
+      coupled.length + " file(s) outside this set usually change along with it and will be left as they are. " +
+      "Reverting only part of the set may leave them inconsistent."));
+    body.push(blastSvg(plan.paths || [], coupled));
+    body.push(el("p", { class: "note" },
+      "Correlation from your own edit history, not static analysis: these files were written together, " +
+      "which does not prove one depends on the other."));
   }
   $("confirm-body").replaceChildren(...body);
 

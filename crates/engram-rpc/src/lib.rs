@@ -84,6 +84,15 @@ pub enum Call {
         path_filter: Option<String>,
         stat: bool,
     },
+    /// Files outside an intent or snapshot that historically move with it.
+    BlastRadius {
+        path: Option<String>,
+        /// An intent id, a snapshot id, or omitted with `paths` given directly.
+        id: Option<String>,
+        paths: Vec<String>,
+        limit: Option<u32>,
+    },
+
     /// Exempt a snapshot from retention, or return it to the policy.
     SnapshotPin {
         path: Option<String>,
@@ -166,6 +175,7 @@ impl Call {
             Self::SnapshotCheckpoint { .. } => "snapshot.checkpoint",
             Self::SnapshotList { .. } => "snapshot.list",
             Self::SnapshotDiff { .. } => "snapshot.diff",
+            Self::BlastRadius { .. } => "blast.radius",
             Self::SnapshotPin { .. } => "snapshot.pin",
             Self::RestorePlan { .. } => "restore.plan",
             Self::RestoreApply { .. } => "restore.apply",
@@ -200,6 +210,7 @@ impl Call {
             | Self::SnapshotList { .. }
             | Self::SnapshotDiff { .. }
             | Self::SnapshotPin { .. }
+            | Self::BlastRadius { .. }
             | Self::RestorePlan { .. }
             | Self::GcRun { .. }
             | Self::AdapterSync { .. }
@@ -288,7 +299,131 @@ pub enum Response {
     Gc(GcResult),
     Adapters(AdapterResult),
     Notices(NoticeList),
+    Blast(BlastResult),
     Done,
+}
+
+/// Files outside a change set that historically moved with it.
+///
+/// Correlational, and every field name is chosen to keep that visible. These are paths that
+/// *changed alongside* the scope, not paths that depend on it — Engram parses no code and
+/// makes no claim about imports or calls.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlastResult {
+    /// The paths the radius was computed around.
+    pub scope: Vec<String>,
+    pub neighbours: Vec<Coupled>,
+    /// Bursts the answer drew on.
+    pub bursts_considered: u32,
+    /// Bursts skipped for touching too many files at once. A repository whose history is
+    /// mostly bulk edits has no usable signal, and that is different from having no coupling.
+    pub bursts_ignored_as_bulk: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Coupled {
+    pub path: String,
+    /// Bursts in which this path was written alongside the scope.
+    pub support: u32,
+    /// Bursts in which this path was written at all.
+    pub own_bursts: u32,
+    /// `support / own_bursts`, as a percentage. Directional: how often this file moves *with*
+    /// the scope when it moves at all.
+    pub confidence: u8,
+    /// `high` | `medium` | `low`.
+    pub risk: String,
+}
+
+impl BlastResult {
+    /// Whether anything here is worth interrupting someone with.
+    #[must_use]
+    pub fn has_warnings(&self) -> bool {
+        self.neighbours
+            .iter()
+            .any(|n| n.risk == "high" || n.risk == "medium")
+    }
+
+    /// Graphviz DOT, for the big picture outside the terminal.
+    ///
+    /// Emitted as text rather than rendered: the web UI is one self-contained HTML file with no
+    /// build step, and a graph library would be megabytes of dependency for a picture most
+    /// people want in their own tooling anyway.
+    #[must_use]
+    pub fn to_dot(&self) -> String {
+        let mut s = String::from("digraph blast_radius {\n  rankdir=LR;\n  node [shape=box];\n");
+        for p in &self.scope {
+            s.push_str(&format!(
+                "  {} [label={}, style=filled, fillcolor=\"#cfe8ff\"];\n",
+                quote(p),
+                quote(p)
+            ));
+        }
+        for n in &self.neighbours {
+            let colour = match n.risk.as_str() {
+                "high" => "#ffc9c9",
+                "medium" => "#ffe9b8",
+                _ => "#eeeeee",
+            };
+            s.push_str(&format!(
+                "  {} [label={}, style=filled, fillcolor=\"{colour}\"];\n",
+                quote(&n.path),
+                quote(&n.path)
+            ));
+        }
+        for p in &self.scope {
+            for n in &self.neighbours {
+                s.push_str(&format!(
+                    "  {} -> {} [label=\"{}%\", dir=none];\n",
+                    quote(p),
+                    quote(&n.path),
+                    n.confidence
+                ));
+            }
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    /// Mermaid `flowchart`, for pasting into a document or a PR.
+    #[must_use]
+    pub fn to_mermaid(&self) -> String {
+        let mut s = String::from("flowchart LR\n");
+        let id = |i: usize, prefix: char| format!("{prefix}{i}");
+        for (i, p) in self.scope.iter().enumerate() {
+            s.push_str(&format!("  {}[\"{}\"]\n", id(i, 's'), escape(p)));
+        }
+        for (j, n) in self.neighbours.iter().enumerate() {
+            s.push_str(&format!("  {}[\"{}\"]\n", id(j, 'n'), escape(&n.path)));
+        }
+        for i in 0..self.scope.len() {
+            for (j, n) in self.neighbours.iter().enumerate() {
+                s.push_str(&format!(
+                    "  {} --- |{}%| {}\n",
+                    id(i, 's'),
+                    n.confidence,
+                    id(j, 'n')
+                ));
+            }
+        }
+        for (j, n) in self.neighbours.iter().enumerate() {
+            if n.risk == "high" {
+                s.push_str(&format!("  style {} fill:#ffc9c9\n", id(j, 'n')));
+            } else if n.risk == "medium" {
+                s.push_str(&format!("  style {} fill:#ffe9b8\n", id(j, 'n')));
+            }
+        }
+        s
+    }
+}
+
+/// A DOT-safe quoted identifier. Paths can contain quotes and backslashes.
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Mermaid label text. Quotes would close the label early and break the diagram.
+fn escape(s: &str) -> String {
+    s.replace('"', "&quot;")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +529,12 @@ pub struct PlanResult {
     pub filtered_out: u32,
     pub omissions: Vec<String>,
     pub needs_confirmation: bool,
+    /// Files this restore will **not** touch that historically moved with the ones it will.
+    ///
+    /// Only populated for a path-scoped restore, which is the only case where it means
+    /// anything: a whole-worktree restore has no outside. These are the paths most likely to
+    /// be left disagreeing with what was just reverted.
+    pub coupled: Vec<Coupled>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

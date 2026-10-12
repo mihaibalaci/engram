@@ -11,8 +11,8 @@
 //!   refusing to capture in the first place.
 
 use engram_rpc::{
-    AdapterResult, DiffResult, DoctorResult, GcResult, IntentDetail, IntentPage, NoticeList,
-    PlanResult, PolicyResult, RepoInfo, RestoreResult, SnapshotInfo,
+    AdapterResult, BlastResult, Coupled, DiffResult, DoctorResult, GcResult, IntentDetail,
+    IntentPage, NoticeList, PlanResult, PolicyResult, RepoInfo, RestoreResult, SnapshotInfo,
 };
 
 /// Short form of a ULID: enough to identify, short enough to retype.
@@ -250,6 +250,93 @@ pub fn diff(d: &DiffResult) {
     }
 }
 
+/// Warn about files a scoped restore will leave behind that usually move with it.
+///
+/// Phrased as history, never as dependency. Engram parses no code: it knows these files were
+/// *written together*, which is suggestive and not the same as knowing one imports the other.
+/// Claiming otherwise would be the kind of overreach that makes every other number in the
+/// output suspect.
+fn warn_coupled(coupled: &[Coupled]) {
+    let notable: Vec<&Coupled> = coupled
+        .iter()
+        .filter(|c| c.risk == "high" || c.risk == "medium")
+        .collect();
+    if notable.is_empty() {
+        return;
+    }
+    println!();
+    println!(
+        "{} file(s) outside this restore usually change along with the ones inside it,",
+        notable.len()
+    );
+    println!("so reverting only part of the set may leave them inconsistent:");
+    for c in notable.iter().take(10) {
+        println!(
+            "  {:<6} {}  (together in {} of its {} edit bursts)",
+            c.risk, c.path, c.support, c.own_bursts
+        );
+    }
+    if notable.len() > 10 {
+        println!("  ... and {} more", notable.len() - 10);
+    }
+    println!();
+    println!("This is history, not static analysis: these files were written together, which");
+    println!("does not prove one depends on the other. Add them with --paths if they should go");
+    println!("back too.");
+}
+
+pub fn blast(b: &BlastResult) {
+    println!(
+        "Change set: {} file(s){}",
+        b.scope.len(),
+        if b.scope.len() <= 6 {
+            format!(" — {}", b.scope.join(", "))
+        } else {
+            String::new()
+        }
+    );
+    println!();
+
+    if b.neighbours.is_empty() {
+        if b.bursts_considered == 0 {
+            // The distinction matters: "no coupling" is a finding, "no evidence" is not.
+            println!("No usable history yet. Co-change needs edit bursts of a workable size,");
+            if b.bursts_ignored_as_bulk > 0 {
+                println!(
+                    "and all {} recorded burst(s) touched too many files at once to imply",
+                    b.bursts_ignored_as_bulk
+                );
+                println!("any coupling — a formatter or codegen run looks like that.");
+            } else {
+                println!("and none have been recorded for these paths yet.");
+            }
+        } else {
+            println!(
+                "Nothing else moves with these files, across {} edit burst(s).",
+                b.bursts_considered
+            );
+        }
+        return;
+    }
+
+    println!("Files that historically change alongside it:");
+    println!();
+    for n in &b.neighbours {
+        println!(
+            "  {:<6} {:<48} {}%  ({} of {} bursts)",
+            n.risk, n.path, n.confidence, n.support, n.own_bursts
+        );
+    }
+    println!();
+    println!(
+        "From {} edit burst(s); {} ignored as bulk edits.",
+        b.bursts_considered, b.bursts_ignored_as_bulk
+    );
+    println!();
+    println!("Correlation from your own edit history, not static analysis. A high percentage");
+    println!("means that file rarely changes without these — not that it imports them.");
+}
+
 pub fn gc(g: &GcResult) {
     if g.dry_run {
         println!("Retention preview — nothing has been deleted.");
@@ -384,6 +471,7 @@ pub fn plan(p: &PlanResult) {
         );
     }
     warn_omissions(&p.omissions);
+    warn_coupled(&p.coupled);
     println!();
     println!("Your branch, HEAD and staged changes are not touched. This is undoable.");
 }

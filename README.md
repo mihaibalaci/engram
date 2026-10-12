@@ -34,6 +34,7 @@ engram list                          # what has been recorded
 engram restore --before <intent>     # undo a session
 engram undo                          # and undo that
 
+engram blast-radius <intent>         # what else usually moves with these files
 engram adapters                      # pull in Claude Code / Cursor sessions
 engram gc --dry-run                  # what retention would drop, and why
 engram pin <snapshot>                # keep one regardless
@@ -105,6 +106,9 @@ This tool writes to your working tree, so the contract is the product:
   running agent believes about the filesystem, and MCP has no way for a server to interrupt
   one. So the news rides along on the agent's next tool call, and repeats until it is
   acknowledged. Without this, restore fights the agent whose damage it was undoing.
+- **A scoped restore says what it is leaving behind.** Reverting one session's files can
+  strand a file outside the scope that always changes with them. The restore plan names those
+  files from your own edit history — correlation, not static analysis, and labelled as such.
 - **Retention never deletes anything undo depends on.** `engram gc` will not drop a restore's
   pre-image, an intent's restore point, a pinned snapshot, or the newest snapshot. Automatic
   sweeping is off unless you set `ENGRAM_GC_INTERVAL_SECS`; deleting history in the

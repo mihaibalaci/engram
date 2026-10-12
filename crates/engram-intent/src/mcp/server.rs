@@ -100,6 +100,9 @@ pub struct RestorePreview {
     /// Paths the snapshot could not capture, so a user is never told a restore was complete
     /// when it was not.
     pub omissions: Vec<String>,
+    /// Files the restore will not touch that historically moved with the ones it will, as
+    /// `(path, risk)`. Advisory and correlational; see `engram_store::cochange`.
+    pub coupled: Vec<(String, String)>,
 }
 
 impl RestorePreview {
@@ -119,6 +122,22 @@ impl RestorePreview {
             s.push_str(&format!(
                 " {} other change(s) will be left alone.",
                 self.filtered_out
+            ));
+        }
+        if !self.coupled.is_empty() {
+            // On the approval prompt because it changes the answer: a user who knows three
+            // coupled files are being left behind may well decide to widen the restore or
+            // decline it. Hiding it until afterwards would make the confirmation less than
+            // informed.
+            s.push_str(&format!(
+                " {} file(s) outside this set usually change with it and will be left as they \
+                 are: {}.",
+                self.coupled.len(),
+                self.coupled
+                    .iter()
+                    .map(|(p, _)| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         if !self.omissions.is_empty() {
@@ -612,6 +631,12 @@ fn preview_content(p: &RestorePreview) -> Value {
         "paths": p.paths,
         "filtered_out": p.filtered_out,
         "omissions": p.omissions,
+        // Named `coupled_left_behind` rather than anything suggesting dependency: this is
+        // co-change from the user's own edit history, and an agent that reads it as an import
+        // graph will draw conclusions the data does not support.
+        "coupled_left_behind": p.coupled.iter()
+            .map(|(path, risk)| json!({ "path": path, "risk": risk, "basis": "co-change" }))
+            .collect::<Vec<_>>(),
         "applied": false,
         "note": "Nothing was changed. Call engram_restore to apply; a human will be asked to confirm."
     })

@@ -732,3 +732,210 @@ fn require<'a>(v: &'a Value, key: &str) -> &'a Value {
     v.get(key)
         .unwrap_or_else(|| panic!("missing `{key}` in {v}"))
 }
+
+// ---------------------------------------------------------------------------
+// Blast radius: what a scoped restore leaves behind.
+//
+// `restore --before <intent>` reverts one session's paths and leaves the rest alone, which is
+// what keeps it safe. The consequence nobody was being told about is that a file outside the
+// scope which always moves with one inside it ends up disagreeing with what was just reverted.
+// ---------------------------------------------------------------------------
+
+/// Edit `paths` together as one burst and wait for it to settle.
+fn edit_together(h: &Harness, paths: &[(&str, &str)]) {
+    let before = snapshot_count(h);
+    for (p, body) in paths {
+        h.write(p, body);
+    }
+    assert!(
+        h.poll(|h| snapshot_count(h) > before),
+        "burst for {:?} never settled",
+        paths.iter().map(|(p, _)| *p).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_scoped_restore_warns_about_the_files_it_leaves_behind() {
+    let h = Harness::new();
+    h.write("src/auth.rs", "v0\n");
+    h.write("src/token.rs", "v0\n");
+    h.write("README.md", "docs\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    // auth.rs and token.rs are written together, repeatedly. That is the coupling.
+    for i in 1..=4 {
+        edit_together(
+            &h,
+            &[
+                ("src/auth.rs", &format!("v{i}\n")),
+                ("src/token.rs", &format!("v{i}\n")),
+            ],
+        );
+    }
+
+    // Now a session touches only auth.rs.
+    let intent = h.mcp_intent_begin("tweak auth only");
+    let id = intent["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.write("src/auth.rs", "session change\n");
+    assert!(h.wait_for_intent_files(1));
+    h.mcp_intent_end(&id);
+
+    let plan = &h.json(&["restore", &id, "--before", "--dry-run"])["plan"];
+    let coupled = plan["coupled"].as_array().expect("coupled list");
+    let token = coupled
+        .iter()
+        .find(|c| c["path"] == "src/token.rs")
+        .unwrap_or_else(|| panic!("token.rs should be flagged: {plan}"));
+
+    assert_eq!(token["risk"], "high", "{token}");
+    assert!(token["confidence"].as_u64().unwrap() >= 50);
+    assert!(
+        !coupled.iter().any(|c| c["path"] == "README.md"),
+        "an unrelated file must not be flagged: {coupled:?}"
+    );
+    assert!(
+        !coupled.iter().any(|c| c["path"] == "src/auth.rs"),
+        "a file inside the scope is being restored and is not collateral"
+    );
+
+    // And the human rendering says it, with the right epistemic hedge.
+    let text = h.ok(&["restore", &id, "--before", "--dry-run"]);
+    assert!(text.contains("src/token.rs"), "{text}");
+    assert!(
+        text.contains("not static analysis"),
+        "co-change must never be presented as a dependency: {text}"
+    );
+}
+
+#[test]
+fn a_whole_worktree_restore_reports_no_coupling_because_it_has_no_outside() {
+    let h = Harness::new();
+    h.write("a.txt", "v0\n");
+    h.write("b.txt", "v0\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let snap = h.json(&["checkpoint", "-m", "before"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for i in 1..=3 {
+        edit_together(
+            &h,
+            &[("a.txt", &format!("v{i}\n")), ("b.txt", &format!("v{i}\n"))],
+        );
+    }
+
+    let plan = &h.json(&["restore", &snap, "--dry-run"])["plan"];
+    assert!(
+        plan["coupled"].as_array().unwrap().is_empty(),
+        "every file is already in the change set, so there is nothing outside to warn about: {plan}"
+    );
+}
+
+#[test]
+fn blast_radius_is_available_as_its_own_command_and_as_diagrams() {
+    let h = Harness::new();
+    h.write("src/core.rs", "v0\n");
+    h.write("src/helper.rs", "v0\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    for i in 1..=3 {
+        edit_together(
+            &h,
+            &[
+                ("src/core.rs", &format!("v{i}\n")),
+                ("src/helper.rs", &format!("v{i}\n")),
+            ],
+        );
+    }
+
+    let b = &h.json(&["blast-radius", "--paths", "src/core.rs"])["blast"];
+    assert_eq!(b["scope"][0], "src/core.rs");
+    assert_eq!(b["neighbours"][0]["path"], "src/helper.rs");
+    assert!(b["bursts_considered"].as_u64().unwrap() >= 3);
+
+    // Graphviz, for anything bigger than the dialog can show.
+    let dot = h.ok(&["blast-radius", "--paths", "src/core.rs", "--format", "dot"]);
+    assert!(dot.starts_with("digraph blast_radius {"), "{dot}");
+    assert!(dot.contains("\"src/core.rs\""), "{dot}");
+    assert!(dot.contains("\"src/helper.rs\""), "{dot}");
+    assert!(dot.trim_end().ends_with('}'), "{dot}");
+
+    let mermaid = h.ok(&[
+        "blast-radius",
+        "--paths",
+        "src/core.rs",
+        "--format",
+        "mermaid",
+    ]);
+    assert!(mermaid.starts_with("flowchart LR"), "{mermaid}");
+    assert!(mermaid.contains("src/helper.rs"), "{mermaid}");
+
+    let (_, stderr, ok) = h.engram(&["blast-radius", "--paths", "src/core.rs", "--format", "png"]);
+    assert!(!ok && stderr.contains("unknown --format"), "{stderr}");
+}
+
+#[test]
+fn a_bulk_edit_does_not_make_everything_look_coupled() {
+    // The quality control the whole signal depends on. One formatter run across the tree
+    // would otherwise connect every file to every other and bury any real edge.
+    let h = Harness::new();
+    let names: Vec<String> = (0..60).map(|i| format!("src/f{i}.rs")).collect();
+    for n in &names {
+        h.write(n, "v0\n");
+    }
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    for round in 1..=3 {
+        let before = snapshot_count(&h);
+        for n in &names {
+            h.write(n, &format!("v{round}\n"));
+        }
+        assert!(h.poll(|h| snapshot_count(h) > before), "bulk burst {round}");
+    }
+
+    let b = &h.json(&["blast-radius", "--paths", "src/f0.rs"])["blast"];
+    assert!(
+        b["neighbours"].as_array().unwrap().is_empty(),
+        "a tree-wide reformat implies no coupling, but produced {} edges",
+        b["neighbours"].as_array().unwrap().len()
+    );
+    assert!(
+        b["bursts_ignored_as_bulk"].as_u64().unwrap() >= 1,
+        "the bulk bursts have to be reported as ignored, or silence looks like a finding: {b}"
+    );
+
+    // And the rendering distinguishes "no coupling" from "no usable evidence".
+    let text = h.ok(&["blast-radius", "--paths", "src/f0.rs"]);
+    assert!(
+        text.contains("too many files at once") || text.contains("No usable history"),
+        "{text}"
+    );
+}
+
+#[test]
+fn blast_radius_needs_something_to_be_about() {
+    let h = Harness::new();
+    h.write("a.txt", "x\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let (_, stderr, ok) = h.engram(&["blast-radius"]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("name an intent or snapshot"),
+        "the error has to say what is missing: {stderr}"
+    );
+}

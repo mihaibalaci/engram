@@ -376,6 +376,52 @@ alternating the two composes indefinitely rather than walking off the end of a s
 `--paths` is not a nicety. Whole-worktree rollback is a blunt instrument and the common real case
 is "the refactor was 80% right".
 
+#### The cost of scoping, and what the plan now says about it
+
+Scoping is what makes an intent restore safe — it is why an unrelated notes file survives — but
+it has a consequence that went unreported for too long. If a file *outside* the scope is tightly
+coupled to one inside it, the restore leaves the two halves disagreeing. Reverting `auth.rs`
+while leaving the `token.rs` written against it is locally correct and globally wrong, and it is
+the same shape of defect as the whole-worktree `undo` bug: an operation doing exactly what it
+was told and still leaving the tree in a state nobody wanted.
+
+So the plan now carries a `coupled` list: paths the restore will not touch that historically
+moved with the ones it will. It appears in `--dry-run`, on the web UI's confirmation dialog and
+on the MCP approval prompt — before the answer, because it can change the answer.
+
+**From co-change, not static analysis, and that is a deliberate ceiling.** A call graph is the
+obvious source and the wrong first move: getting one right across real languages is an enormous
+amount of work, it would be several new parser dependencies, and it introduces a new category of
+confident wrongness. `file_change` already records which paths were written in which burst, and
+a burst is a *tighter* signal than the commit-level co-change other tools use — it is the files
+an agent wrote inside one debounce window, attributed to one declared intent. That data already
+exists and nobody else has it at this granularity.
+
+Two filters carry the whole signal, and both are correctness rather than tuning:
+
+- **Bursts above a fan-out ceiling are discarded.** A `cargo fmt` or codegen run touches
+  hundreds of files and implies no coupling at all. Left in, one such burst makes every file in
+  the repository appear coupled to every other — not a weak signal but a wrong one that drowns
+  the real edges.
+- **A single co-occurrence is coincidence.** Support is a count of distinct bursts and the floor
+  is 2; the risk tiers additionally require 3 before anything is called `high`. This warning
+  sits on a confirmation dialog in front of a data-affecting operation, and a warning that fires
+  on thin evidence is one people learn to click through.
+
+Restore-origin and scan-origin rows are excluded, or a restore manufactures the coupling that
+justifies the next one and the signal feeds on itself.
+
+**Every rendering says "changed together", never "depends on".** Engram parses no code and will
+not pretend otherwise, for the same reason attribution carries a confidence instead of asserting
+authorship. The MCP payload field is `coupled_left_behind` with an explicit `"basis":
+"co-change"`, so an agent cannot mistake it for an import graph.
+
+`engram blast-radius <id> --format dot|mermaid` emits the graph as text. The web UI draws the
+small case — one restore's scope against the handful of files it strands — as hand-written SVG
+in two columns, which keeps the single-file, no-build-step decision in §13a intact. Anything
+larger belongs in the user's own tooling, and a layout library would be megabytes of dependency
+for a picture that fits in two sorted columns.
+
 ---
 
 ## 7. Burst detection and intent attribution
@@ -1163,5 +1209,22 @@ test suite.
   derived from a restore plan, which describes the inverse transformation; and an `engram-rpc`
   test was flaky one run in forty because a server thread could drop its listener before the
   client connected.
+- [x] **6b. Restore-scoped blast radius.** Prompted by looking at what Repowise ships. Their
+  blast radius is symbol-level, from a compiler-validated call graph across 26 languages, and
+  answers "what breaks if I change this" before an edit — competing with that directly would be
+  a bad trade and this does not try to. The question here is the one Engram alone can ask:
+  *what does a path-scoped restore leave stranded*, answered from burst-level co-change in data
+  the tool already stores. See §6. 408 tests.
+
+  Found while building it: `Risk` derived `Ord` with its variants declared worst-first, so
+  ranking "descending by risk" sorted the **weakest** couplings to the top of a warning list.
+  The enum no longer derives `Ord` and severity is an explicit `rank()`. Also, the result cap
+  was applied in SQL ordered by support while the real ranking is by confidence, so a
+  100%-confidence coupling could be discarded before it was ever ranked; the query now
+  over-fetches and truncates after sorting.
+
+  **Not built, deliberately:** symbol-level or import-level static edges. The co-change signal
+  should be used in anger first — it is already strong enough to find the test file that moves
+  with a handler — and the evidence for adding a parser should come from it falling short.
 - [ ] **7. Use it for a week** before writing a single line of UI. This is the step the whole
   phase exists to reach.
