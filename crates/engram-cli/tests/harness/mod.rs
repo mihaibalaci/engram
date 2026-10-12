@@ -329,67 +329,30 @@ fn is_release_profile() -> bool {
         .is_some_and(|n| n == "release" || n.to_string_lossy().starts_with("release"))
 }
 
-/// Fail loudly if the daemon binary is missing or predates the code it should be running.
+/// Fail loudly if the daemon binary is missing.
+///
+/// # The mtime check that used to be here
+///
+/// This also compared the binary's mtime against the newest file under any `crates/*/src/`, to
+/// catch a stale daemon. That guard existed because the harness did not build the daemon, and a
+/// stale binary produced acceptance failures that looked like product bugs. It now does build
+/// it, via `ensure_daemon_built`, so cargo's own dependency tracking is both authoritative and
+/// strictly better informed than an mtime comparison.
+///
+/// Keeping both made the weaker one actively harmful. Adding a workspace crate the daemon does
+/// not yet depend on gave it a source file newer than the binary, so cargo correctly declined to
+/// rebuild and the guard failed all eight acceptance tests over code that compiles into nothing.
+/// That is the failure its own doc comment warned about — firing on changes it is not guarding
+/// against — one level further out, and the fix is to stop second-guessing the build system
+/// rather than to refine the heuristic a third time.
 pub fn assert_daemon_is_current() {
     ensure_daemon_built();
-
     let daemon = daemon_binary();
     assert!(
         daemon.is_file(),
         "{} is missing even after building it.",
         daemon.display()
     );
-
-    let age = |p: &Path| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    };
-
-    // Compared against the newest *source* file, not against this test binary: cargo always builds
-    // the test binary after the daemon, so that comparison could never pass.
-    if let Some((newest, when)) = newest_source() {
-        assert!(
-            age(&daemon) >= when,
-            "{} was built before {}, which should be impossible now that the harness builds it.",
-            daemon.display(),
-            newest.display()
-        );
-    }
-}
-
-/// Newest file that actually compiles into the daemon, with its mtime.
-///
-/// Only `src/` counts. An earlier version walked all of `crates/`, which meant editing a test file
-/// made the daemon look stale — a guard that fires on changes it is not guarding against is worse
-/// than no guard, because you learn to ignore it.
-fn newest_source() -> Option<(PathBuf, std::time::SystemTime)> {
-    let crates = workspace_root()?.join("crates");
-    let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
-    let mut stack = vec![crates];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
-            let p = entry.path();
-            let Ok(md) = entry.metadata() else { continue };
-            if md.is_dir() {
-                let name = entry.file_name();
-                if name == "tests" || name == "benches" || name == "target" {
-                    continue;
-                }
-                stack.push(p);
-                continue;
-            }
-            let in_src = p.components().any(|c| c.as_os_str() == "src");
-            if !in_src && !p.file_name().is_some_and(|n| n == "Cargo.toml") {
-                continue;
-            }
-            let Ok(when) = md.modified() else { continue };
-            if newest.as_ref().is_none_or(|(_, best)| when > *best) {
-                newest = Some((p, when));
-            }
-        }
-    }
-    newest
 }
 
 pub fn workspace_root() -> Option<PathBuf> {

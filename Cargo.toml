@@ -4,6 +4,7 @@ members = [
     "crates/engram-core",
     "crates/engram-store",
     "crates/engram-git",
+    "crates/engram-graph",
     "crates/engram-watch",
     "crates/engram-intent",
     "crates/engram-rpc",
@@ -23,6 +24,7 @@ authors = ["Mihai Balaci"]
 engram-core = { path = "crates/engram-core", version = "0.1.0" }
 engram-store = { path = "crates/engram-store", version = "0.1.0" }
 engram-git = { path = "crates/engram-git", version = "0.1.0" }
+engram-graph = { path = "crates/engram-graph", version = "0.1.0" }
 engram-watch = { path = "crates/engram-watch", version = "0.1.0" }
 engram-intent = { path = "crates/engram-intent", version = "0.1.0" }
 engram-rpc = { path = "crates/engram-rpc", version = "0.1.0" }

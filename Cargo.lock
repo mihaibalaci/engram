@@ -506,6 +506,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-graph"
+version = "0.1.0"
+dependencies = [
+ "engram-core",
+ "tempfile",
+]
+
+[[package]]
 name = "engram-intent"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,20 @@
+[package]
+name = "engram-graph"
+description = "File-level import edges, scanned from source and resolved against the worktree."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# No parser dependency, deliberately. See the module docs: finding an import statement is the
+# easy half and a scanner does it adequately; resolving one to a file is the hard half and no
+# grammar helps with it. The safety property that makes this trade acceptable is that an import
+# is only ever emitted as an edge when it resolves to a path that exists in the tree, so a
+# mis-scanned line produces nothing rather than a wrong edge.
+[dependencies]
+engram-core.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
