@@ -939,3 +939,140 @@ fn blast_radius_needs_something_to_be_about() {
         "the error has to say what is missing: {stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Multi-repository addressing.
+//
+// Found by deploying: the host was watching two repositories, and `engram restore` refused
+// with "say which one with --repo" while *silently ignoring* the --repo that was passed. The
+// flag was accepted by the argument parser and then dropped, because `SnapshotDiff`,
+// `RestorePlan` and `RestoreApply` carried no repo field at all and the daemon resolved them
+// against "the only attached repo". A dead end on the tool's headline operation for anyone
+// watching more than one project.
+// ---------------------------------------------------------------------------
+
+/// A second attached repository, which is what makes the ambiguity real.
+///
+/// Returns the `TempDir` so the caller keeps it alive. It must be its own temporary directory:
+/// an earlier version used `harness.path().parent()`, which is the *shared* system temp root,
+/// so every test running in parallel built its second repo at the same path and they trampled
+/// each other. Passed in isolation, failed in the full run.
+fn second_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("second repo dir");
+    let other = dir.path().canonicalize().expect("canonicalize");
+    for args in [
+        vec!["init", "--quiet", "--initial-branch=main"],
+        vec!["config", "user.name", "other"],
+        vec!["config", "user.email", "other@example.invalid"],
+    ] {
+        std::process::Command::new("git")
+            .current_dir(&other)
+            .args(&args)
+            .output()
+            .unwrap();
+    }
+    std::fs::write(other.join("elsewhere.txt"), "not ours\n").unwrap();
+    std::process::Command::new("git")
+        .current_dir(&other)
+        .args(["add", "-A"])
+        .output()
+        .unwrap();
+    std::process::Command::new("git")
+        .current_dir(&other)
+        .args(["commit", "--quiet", "-m", "base"])
+        .output()
+        .unwrap();
+    (dir, other)
+}
+
+#[test]
+fn repo_can_be_named_when_more_than_one_is_attached() {
+    let h = Harness::new();
+    h.write("src/app.rs", "original\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let (_other_dir, other) = second_repo();
+    let other_s = other.display().to_string();
+    h.ok(&["--repo", &other_s, "init"]);
+
+    // Both attached: an unqualified call is genuinely ambiguous and should say so.
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    let snap = h.json(&["--repo", &repo_s, "checkpoint", "-m", "pre"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Waiting via `status[0]` is wrong here: with two repositories attached, which one lands
+    // first is map-iteration order, so the wait could poll the other repo's count forever.
+    let before = snapshot_count_for(&h, &repo_s);
+    h.write("src/app.rs", "changed\n");
+    assert!(
+        h.poll(|h| snapshot_count_for(h, &repo_s) > before),
+        "the edit was never captured in the repository under test"
+    );
+
+    let (_, stderr, ok) = h.engram(&["diff", &snap]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("--repo"),
+        "an ambiguous call must name the way out: {stderr}"
+    );
+
+    // And naming the repository must actually work, rather than hitting the same error.
+    let d = &h.json(&["--repo", &repo_s, "diff", &snap])["diff"];
+    assert_eq!(
+        d["files"][0]["path"], "src/app.rs",
+        "--repo was accepted and then ignored: {d}"
+    );
+
+    let plan = &h.json(&["--repo", &repo_s, "restore", &snap, "--dry-run"])["plan"];
+    assert_eq!(plan["ops"], 1, "{plan}");
+
+    // Including the write path, which is the one that matters.
+    h.ok(&["--repo", &repo_s, "restore", &snap, "--yes"]);
+    assert_eq!(h.read("src/app.rs"), "original\n");
+
+    // The other repository is untouched by any of it.
+    assert_eq!(
+        std::fs::read_to_string(other.join("elsewhere.txt")).unwrap(),
+        "not ours\n"
+    );
+
+    h.ok(&["--repo", &other_s, "detach"]);
+}
+
+#[test]
+fn blast_radius_accepts_a_named_repository_too() {
+    let h = Harness::new();
+    h.write("src/a.rs", "v0\n");
+    h.write("src/b.rs", "v0\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let (_other_dir, other) = second_repo();
+    let other_s = other.display().to_string();
+    h.ok(&["--repo", &other_s, "init"]);
+
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    for i in 1..=3 {
+        let before = snapshot_count_for(&h, &repo_s);
+        h.write("src/a.rs", &format!("v{i}\n"));
+        h.write("src/b.rs", &format!("v{i}\n"));
+        assert!(h.poll(|h| snapshot_count_for(h, &repo_s) > before), "burst {i}");
+    }
+
+    let b = &h.json(&["--repo", &repo_s, "blast-radius", "--paths", "src/a.rs"])["blast"];
+    assert_eq!(b["neighbours"][0]["path"], "src/b.rs", "{b}");
+
+    h.ok(&["--repo", &other_s, "detach"]);
+}
+
+fn snapshot_count_for(h: &Harness, repo: &str) -> usize {
+    h.json(&["--repo", repo, "snapshots", "--limit", "200"])["snapshots"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0)
+}

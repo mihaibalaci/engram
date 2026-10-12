@@ -166,6 +166,7 @@ impl Backend for DaemonBackend {
 
     fn diff(&mut self, id: &str, path: Option<&str>, stat: bool) -> Result<Value, BackendError> {
         let r = self.call(Call::SnapshotDiff {
+            path: Self::repo(None),
             id: id.to_owned(),
             vs: None,
             path_filter: path.map(str::to_owned),
@@ -196,6 +197,7 @@ impl Backend for DaemonBackend {
 
     fn plan_restore(&mut self, req: &RestoreRequest) -> Result<RestorePreview, BackendError> {
         let r = self.call(Call::RestorePlan {
+            path: Self::repo(req.repo.as_deref()),
             id: req.id.clone(),
             before: req.before,
             paths: req.paths.clone(),
@@ -223,6 +225,7 @@ impl Backend for DaemonBackend {
 
     fn apply_restore(&mut self, req: &RestoreRequest) -> Result<Value, BackendError> {
         let r = self.call(Call::RestoreApply {
+            path: Self::repo(req.repo.as_deref()),
             id: req.id.clone(),
             before: req.before,
             paths: req.paths.clone(),

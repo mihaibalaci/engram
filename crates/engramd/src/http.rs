@@ -232,6 +232,7 @@ fn route(engine: &Arc<Engine>, request: &Request) -> (u16, String) {
             id: path.trim_start_matches("/api/intent/").to_owned(),
         },
         ("GET", path) if path.starts_with("/api/diff/") => Call::SnapshotDiff {
+            path: repo,
             id: path.trim_start_matches("/api/diff/").to_owned(),
             vs: request.query.get("vs").cloned(),
             path_filter: request.query.get("path").cloned(),
@@ -268,7 +269,12 @@ fn route(engine: &Arc<Engine>, request: &Request) -> (u16, String) {
             Err(e) => return (400, error_json(&e)),
         },
         ("POST", "/api/plan") => match restore_args(&request.body) {
-            Ok((id, before, paths, _)) => Call::RestorePlan { id, before, paths },
+            Ok((id, before, paths, _)) => Call::RestorePlan {
+                path: repo,
+                id,
+                before,
+                paths,
+            },
             Err(e) => return (400, error_json(&e)),
         },
         ("POST", "/api/restore") => match restore_args(&request.body) {
@@ -281,6 +287,7 @@ fn route(engine: &Arc<Engine>, request: &Request) -> (u16, String) {
                 );
             }
             Ok((id, before, paths, true)) => Call::RestoreApply {
+                path: repo,
                 id,
                 before,
                 paths,

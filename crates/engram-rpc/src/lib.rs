@@ -79,6 +79,8 @@ pub enum Call {
         limit: Option<u32>,
     },
     SnapshotDiff {
+        /// Repository to act on. Required when more than one is attached.
+        path: Option<String>,
         id: String,
         vs: Option<String>,
         path_filter: Option<String>,
@@ -102,12 +104,16 @@ pub enum Call {
 
     /// Compute a restore plan. Changes nothing.
     RestorePlan {
+        /// Repository to act on. Required when more than one is attached.
+        path: Option<String>,
         id: String,
         before: bool,
         paths: Vec<String>,
     },
     /// Apply a restore. The only call that rewrites the working tree.
     RestoreApply {
+        /// Repository to act on. Required when more than one is attached.
+        path: Option<String>,
         id: String,
         before: bool,
         paths: Vec<String>,
@@ -668,6 +674,7 @@ mod tests {
     fn only_restore_calls_are_mutating() {
         let mutating = [
             Call::RestoreApply {
+                path: None,
                 id: "x".into(),
                 before: false,
                 paths: vec![],
@@ -684,6 +691,7 @@ mod tests {
         // operation or, worse, imply the unsafe one was gated.
         let reads = [
             Call::RestorePlan {
+                path: None,
                 id: "x".into(),
                 before: false,
                 paths: vec![],
@@ -754,6 +762,7 @@ mod tests {
                 source: Some("mcp".into()),
             },
             Call::RestoreApply {
+                path: None,
                 id: "01JI".into(),
                 before: true,
                 paths: vec!["src/a.rs".into()],
@@ -842,17 +851,20 @@ mod tests {
                 limit: None,
             },
             Call::SnapshotDiff {
+                path: None,
                 id: String::new(),
                 vs: None,
                 path_filter: None,
                 stat: false,
             },
             Call::RestorePlan {
+                path: None,
                 id: String::new(),
                 before: false,
                 paths: vec![],
             },
             Call::RestoreApply {
+                path: None,
                 id: String::new(),
                 before: false,
                 paths: vec![],

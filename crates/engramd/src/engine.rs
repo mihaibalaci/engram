@@ -178,27 +178,40 @@ impl Engine {
                 .snapshot_list(path.as_deref(), limit)
                 .map(Response::Snapshots),
             Call::SnapshotDiff {
+                path,
                 id,
                 vs,
                 path_filter,
                 stat,
             } => self
-                .diff(&id, vs.as_deref(), path_filter.as_deref(), stat)
+                .diff(
+                    path.as_deref(),
+                    &id,
+                    vs.as_deref(),
+                    path_filter.as_deref(),
+                    stat,
+                )
                 .map(Response::Diff),
             Call::SnapshotPin { path, id, pinned } => self
                 .pin(path.as_deref(), &id, pinned)
                 .map(Response::Snapshot),
 
-            Call::RestorePlan { id, before, paths } => {
-                self.restore_plan(&id, before, &paths).map(Response::Plan)
-            }
+            Call::RestorePlan {
+                path,
+                id,
+                before,
+                paths,
+            } => self
+                .restore_plan(path.as_deref(), &id, before, &paths)
+                .map(Response::Plan),
             Call::RestoreApply {
+                path,
                 id,
                 before,
                 paths,
                 force,
             } => self
-                .restore_apply(&id, before, &paths, force)
+                .restore_apply(path.as_deref(), &id, before, &paths, force)
                 .map(Response::Restored),
             Call::RestoreUndo { path } => self.undo(path.as_deref()).map(Response::Restored),
             Call::RestoreRedo { path } => self.redo(path.as_deref()).map(Response::Restored),
@@ -1052,12 +1065,13 @@ impl Engine {
     /// `engram_git::textdiff`.
     fn diff(
         &self,
+        repo: Option<&str>,
         id: &str,
         vs: Option<&str>,
         path_filter: Option<&str>,
         stat: bool,
     ) -> RpcResult<DiffResult> {
-        let w = self.resolve(None)?;
+        let w = self.resolve(repo)?;
         let (from_id, from) = self.resolve_tree(&w, id, true)?;
         let (to_id, to) = match vs {
             Some(v) => self.snapshot_tree(&w, v)?,
@@ -1180,8 +1194,14 @@ impl Engine {
         Ok(engram_git::PathFilter::All)
     }
 
-    fn restore_plan(&self, id: &str, before: bool, paths: &[String]) -> RpcResult<PlanResult> {
-        let w = self.resolve(None)?;
+    fn restore_plan(
+        &self,
+        repo: Option<&str>,
+        id: &str,
+        before: bool,
+        paths: &[String],
+    ) -> RpcResult<PlanResult> {
+        let w = self.resolve(repo)?;
         let (target_id, target) = self.resolve_tree(&w, id, before)?;
         let worktree = w.open_worktree()?;
 
@@ -1334,12 +1354,13 @@ impl Engine {
 
     fn restore_apply(
         &self,
+        repo: Option<&str>,
         id: &str,
         before: bool,
         paths: &[String],
         force: bool,
     ) -> RpcResult<RestoreResult> {
-        let w = self.resolve(None)?;
+        let w = self.resolve(repo)?;
         let (target_id, target) = self.resolve_tree(&w, id, before)?;
         // The same scoping rule the plan used. Applying something wider than what was previewed
         // would make `--dry-run` a lie.

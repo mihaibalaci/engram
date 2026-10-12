@@ -291,6 +291,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
         }
         Command::Diff { id, vs, path, stat } => {
             let r = c.call(Call::SnapshotDiff {
+                path: repo,
                 id: id.clone(),
                 vs: vs.clone(),
                 path_filter: path.clone(),
@@ -311,6 +312,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
             force,
         } => {
             let plan = c.call(Call::RestorePlan {
+                path: repo.clone(),
                 id: id.clone(),
                 before: *before,
                 paths: paths.clone(),
@@ -349,6 +351,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
             }
 
             let r = c.call(Call::RestoreApply {
+                path: repo.clone(),
                 id: id.clone(),
                 before: *before,
                 paths: paths.clone(),
