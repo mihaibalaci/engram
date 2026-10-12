@@ -687,7 +687,8 @@ Three decisions worth recording:
   statements in this workspace resolve, because most coupling in a workspace is *between*
   members and `crate::` never reaches it. With them, 184, and files holding unresolvable
   imports drop from 276 to 73 (the remainder being `std`, `gix`, `serde` and friends, correctly
-  absent).
+  absent). That 184 is the tier 2 number; symbol narrowing later fixed bare in-crate paths and
+  took the same workspace to 194, which is the figure quoted below.
 
 #### Symbol-level narrowing
 
@@ -1764,9 +1765,10 @@ read as closed:
 
   Measured on this workspace rather than asserted: Cargo crate names and `go.mod`'s `module`
   line take resolved edges from 94 to 184, and files holding unresolvable imports from 276 to 73
-  (the rest being `std`, `gix`, `serde` and friends, correctly absent). Of 194 resolved edges,
-  178 carry symbol names, so 92% are narrowable; Go stays file-level because narrowing a package
-  import needs call sites.
+  (the rest being `std`, `gix`, `serde` and friends, correctly absent). The 184 is a tier 2
+  measurement; this step's resolver fix for bare in-crate paths such as `use ids::SnapshotId`
+  added ten more, so the figure to quote now is 194. Of those 194, 178 carry symbol names, so
+  92% are narrowable; Go stays file-level because narrowing a package import needs call sites.
 
   Found while building it: a line-oriented declaration matcher credits a method body edit to the
   *method* rather than to the type its `impl` block describes, so an importer of the type is told

@@ -402,12 +402,15 @@ Four properties are load-bearing, and each is a correctness measure rather than 
 
 Exactly two manifest facts are read, and the reason is measurement rather than completeness:
 `go.mod`'s `module` line and Cargo crate names. Without them 94 of this workspace's import
-statements resolve; with them, 184.
+statements resolve; with them, 184 — measured when tier 2 landed, before the tier 3 resolver work
+below took the same workspace to 194.
 
 Symbol change is detected as a **hashed block per symbol**, not a name-set diff, because editing
 the body of `fn thing()` leaves the name exactly where it was while changing everything an
-importer depends on. `impl T` blocks attribute to `T`. Measured on this workspace: 194 edges
-resolve and 178 carry symbol names, so 92% are narrowable. Go edges stay file-level — narrowing a
+importer depends on. `impl T` blocks attribute to `T`. Measured on this workspace after tier 3:
+194 edges resolve — the ten above tier 2's 184 come from fixing bare in-crate paths such as
+`use ids::SnapshotId`, which had been silently dropped — and 178 of them carry symbol names, so
+92% are narrowable. Go edges stay file-level — narrowing a
 package import needs call sites, which is out of scope.
 
 **Not built, and not planned:** a general call graph, call-site analysis, type resolution, C4
@@ -563,13 +566,19 @@ in DESIGN-PHASE1 §13.
 
 | Operation | Target | Measured |
 |---|---|---|
-| edit burst → snapshot recorded | sub-second | **1.38 s**, of which 1.2 s is the deliberate debounce |
+| edit burst → snapshot recorded | sub-second | **1.38 s wall clock — over the stated target**; 1.2 s of it is the deliberate debounce, leaving ≈180 ms of work |
 | `engram checkpoint` | — | 55 ms |
 | restore of 30 files | < 1 s | 304 ms |
 | attach, cold full scan | minutes, once | 10.5 s (≈52 s extrapolated to 100k files) |
 | capture of a 500-file burst | < 1 s | **≈1.7 s — over budget** |
 
-The 500-file figure is stated rather than smoothed over. Capture costs roughly one blob plus its
+Two rows miss the sub-second target and both are marked. The burst row misses it on wall clock
+only: subtract the 1.2 s debounce that exists to avoid snapshotting a half-written tree and the
+work itself is ≈180 ms, comfortably inside budget. Whether the budget should have been written
+against wall clock or against work is a question the original table did not ask; the measurement
+is reported both ways rather than picking the flattering one.
+
+The 500-file figure is a real miss, and is stated rather than smoothed over. Capture costs roughly one blob plus its
 tree path as loose objects per changed file, so a large burst is linear and expensive; writing
 fewer objects means packing, and gitoxide cannot yet write a pack index. Recorded as a known
 limit, not a plan.
