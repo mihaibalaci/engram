@@ -1,0 +1,42 @@
+---
+title: Engram — restore-scoped blast radius, three tiers
+---
+graph TD
+    SCOPE["restore scope<br/>the paths this restore will rewrite"]
+
+    subgraph t1["tier 1 — co-change (correlation)"]
+        FC["file_change rows<br/>joined within a burst"]
+        FAN["fan-out ceiling: bursts over 40 paths discarded<br/>(a formatter implies no coupling)"]
+        SUP["minimum support: 2 distinct bursts<br/>(one co-occurrence is coincidence)"]
+        OVER["SQL over-fetches to MAX_CANDIDATES = 2000,<br/>then truncates after sorting by confidence"]
+        FC --> FAN --> SUP --> OVER
+    end
+
+    subgraph t2["tier 2 — import edges (causation)"]
+        SCAN["scan the snapshot tree, not the worktree<br/>(capture policy already applied, no races)"]
+        MANI["two manifest facts only:<br/>go.mod module line, Cargo crate names"]
+        RES["resolve-or-drop<br/>no parser, no tree-sitter;<br/>an edge that lands on no tree path is discarded"]
+        EDGE["file_import rows (migration 0003)<br/>rust · python · typescript · go"]
+        SCAN --> MANI --> RES --> EDGE
+    end
+
+    subgraph t3["tier 3 — symbol narrowing"]
+        SYMD["per-symbol hashed block<br/>comments and strings stripped, whitespace ignored<br/>(a body edit keeps the name)"]
+        IMPL["impl T blocks attribute to T"]
+        IMPS["importer symbol list<br/>file_import.symbols (migration 0004)"]
+        MATCH["keep importers using a symbol the restore changed,<br/>and name it"]
+        CANT["no symbols recorded, no symbols extractable,<br/>or unreadable blob → keep the whole-file warning"]
+        SYMD --> IMPL --> MATCH
+        IMPS --> MATCH
+        IMPS --> CANT
+    end
+
+    WARN["risk-ranked warning set<br/>basis stated per file; co-change says<br/>'changed together', only an import edge says 'depends on'"]
+
+    SCOPE --> FC
+    SCOPE --> SCAN
+    OVER --> WARN
+    EDGE --> SYMD
+    EDGE --> IMPS
+    MATCH --> WARN
+    CANT --> WARN

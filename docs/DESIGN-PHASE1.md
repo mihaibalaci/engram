@@ -1,10 +1,15 @@
 # Engram — Phase 1 Engineering Design
 
 **Date:** 2026-09-23
-**Status:** Draft for review
+**Status:** Draft for review. Steps 1–6 of §17 are built; step 7 is not. Later sections append
+corrections rather than rewriting earlier text — the running log of what was believed and then
+corrected is the point.
 **Parent:** [`DESIGN.md`](../DESIGN.md) — problem framing, prior art, phasing
-**Scope:** the phase 1 slice only — daemon, storage, snapshot/restore, burst detection, MCP, CLI.
-No UI, no blast radius, no GitHub. Those get their own documents.
+**Diagrams:** [`diagrams/`](diagrams) — mermaid sources for the four embedded below
+**Scope:** ~~the phase 1 slice only — daemon, storage, snapshot/restore, burst detection, MCP, CLI.
+No UI, no blast radius, no GitHub. Those get their own documents.~~ The scope grew twice without
+the documents splitting: a loopback web UI is §13a and restore-scoped blast radius is §6. GitHub
+is still absent. Both additions were built out of §17's order, which is recorded there.
 
 ---
 
@@ -68,6 +73,16 @@ as ordinary commits, trees and blobs. SQLite holds everything you'd want to quer
 bursts, per-file deltas, the journal — none of which is efficiently answerable by walking trees.
 If Engram is deleted tomorrow, `git log refs/engram/snapshot/*` still works and the data is
 still there.
+
+### What the diagram above leaves out, as built
+
+Three things arrived after it was drawn: the loopback HTTP server and its embedded page (§13a),
+the import-edge refresh that runs off the same burst completion (`engramd::imports`, §6), and a
+ninth crate, `engram-graph`, to hold the scanner (§12). The daemon is still the only writer and
+the actor-per-worktree shape is unchanged.
+
+The crate-level view, including the dependency direction and the three process roles, is in
+§12. Source: [`diagrams/architecture.mmd`](diagrams/architecture.mmd).
 
 ### Process lifecycle
 
@@ -137,6 +152,185 @@ optimisation effort belongs there, not in the database.
 without a `LIMIT`. Its rollups are per-row, so cost is linear in rows returned and unbounded
 selects degrade without bound as history grows. Paginate on `started_at < cursor`, never
 `OFFSET`.
+
+### What migrations 0002 to 0004 added
+
+This section documented migration 0001 only. The schema is now at `SCHEMA_VERSION = 4`, and the
+three later migrations each exist because a feature needed a fact the four original concepts could
+not hold.
+
+| Migration | Adds | Because |
+|---|---|---|
+| `0002_notices.sql` | `agent_notice` | A restore the agent did not request has to survive the process that performed it. Held in memory, the fact dies with the short-lived `engram mcp` child (§9) |
+| `0003_imports.sql` | `file_import`, `file_import_scan` | File-level import edges, and the coverage record that distinguishes "a leaf module" from "a language nobody scanned" (§6) |
+| `0004_import_symbols.sql` | `file_import.symbols` | Which names an importer brings in, so a warning can narrow to the symbols a restore actually changed (§6) |
+
+Three details in those tables are load-bearing rather than incidental:
+
+- **`file_import_scan.blob_sha`** is what makes the per-burst refresh nearly free: an unchanged
+  blob needs no rescan. Without the table at all, a file with no imports would be
+  indistinguishable from a file that was never looked at, and "no dependencies found" would be a
+  claim the data cannot support.
+- **`file_import.symbols` NULL and empty string both mean "could not tell", never "none".** A
+  glob import, a namespace import, a bare module import and every Go package import land here,
+  and a reader must keep the whole-file warning. Being unable to refine must never look like
+  being able to clear.
+- **`agent_notice.delivery_count`** is the enforcement mechanism for at-least-once delivery, and
+  the cap of three lives in the server rather than the schema.
+
+#### Known gap: `worktree_cache` is declared and never written
+
+The table exists in 0001 and nothing inserts into it. `engram-git`'s production cache is in-memory
+(`crates/engram-git/src/cache.rs`), so the stat cache is **lost on every daemon restart** and the
+first capture after a start re-hashes what it touches. §4 describes the cache as the thing that
+makes unchanged files free "forever"; across a restart that is currently false. Recorded here
+rather than in a backlog, because a schema table with no writer is exactly the kind of thing a
+reader would otherwise assume works.
+
+#### Entity relationships at version 4
+
+Source: [`diagrams/schema-er.mmd`](diagrams/schema-er.mmd). `intent.before_snapshot_id` carries no
+foreign key on purpose — §8 explains why retention has to protect it by rule instead.
+
+```mermaid
+erDiagram
+    repo ||--o{ intent : "repo_id"
+    repo ||--o{ snapshot : "repo_id"
+    repo ||--o{ burst : "repo_id"
+    repo ||--o{ file_change : "repo_id"
+    repo ||--o{ restore : "repo_id"
+    repo ||--o{ worktree_cache : "repo_id"
+    repo ||--o{ journal : "repo_id"
+    repo ||--o{ adapter_cursor : "repo_id"
+    repo ||--o{ agent_notice : "repo_id"
+    repo ||--o{ file_import : "repo_id"
+    repo ||--o{ file_import_scan : "repo_id"
+
+    intent ||--o{ burst : "intent_id"
+    intent }o--o| snapshot : "before_snapshot_id (no FK)"
+    burst ||--o{ file_change : "burst_id"
+    burst }o--o| burst : "continues_burst_id"
+    burst }o--o| snapshot : "snapshot_id, before_snapshot_id"
+    snapshot ||--o{ snapshot_omission : "snapshot_id"
+    snapshot ||--o{ restore : "target_snapshot_id, pre_restore_snapshot_id"
+    restore ||--o{ restore_op : "restore_id"
+    restore }o--o| restore : "undoes_restore_id"
+
+    meta {
+        TEXT key PK
+        TEXT value
+    }
+    repo {
+        TEXT id PK
+        TEXT root_path
+        TEXT git_dir
+        TEXT common_dir
+        TEXT policy_json
+        TEXT policy_hash
+    }
+    intent {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT title
+        TEXT attribution
+        INTEGER confidence
+        TEXT before_snapshot_id "restore --before resolves this"
+    }
+    snapshot {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT commit_sha
+        TEXT tree_sha
+        TEXT ref_name "refs/engram/snapshot/ULID"
+        TEXT kind
+        TEXT fidelity
+        INTEGER pinned
+    }
+    snapshot_omission {
+        TEXT snapshot_id PK, FK
+        TEXT path PK
+        TEXT reason
+    }
+    burst {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT intent_id FK
+        TEXT snapshot_id FK
+        TEXT before_snapshot_id FK
+        TEXT continues_burst_id FK
+        TEXT close_reason
+    }
+    file_change {
+        TEXT burst_id PK, FK
+        TEXT path PK
+        TEXT repo_id FK
+        TEXT change
+        TEXT origin "editor_save vs fs_write"
+    }
+    journal {
+        INTEGER seq PK
+        TEXT repo_id FK
+        TEXT event
+    }
+    restore {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT target_snapshot_id FK
+        TEXT pre_restore_snapshot_id FK "NOT NULL: restores are always undoable"
+        TEXT undoes_restore_id FK "what makes redo possible"
+        TEXT state
+        TEXT requester "cli, extension, hook, mcp"
+    }
+    restore_op {
+        TEXT restore_id PK, FK
+        INTEGER seq PK
+        TEXT path "the undo scope"
+        TEXT op
+    }
+    worktree_cache {
+        TEXT repo_id PK, FK
+        TEXT path PK
+        TEXT blob_sha
+        TEXT entry_kind "declared, never written"
+    }
+    adapter_cursor {
+        TEXT adapter PK
+        TEXT source_path PK
+        TEXT repo_id FK
+        INTEGER byte_offset
+        TEXT head_checksum "hash plus its own prefix length"
+    }
+    intent_fts {
+        TEXT title "FTS5; engram search not built"
+        TEXT body
+    }
+    agent_notice {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT kind "restore, undo, redo, gc"
+        TEXT subject_id
+        TEXT message
+        TEXT payload_json
+        INTEGER delivery_count "repeats until acked, capped at 3"
+        INTEGER acknowledged_at
+    }
+    file_import {
+        TEXT repo_id PK, FK
+        TEXT from_path PK
+        TEXT to_path PK
+        TEXT lang "rust, python, typescript, go"
+        TEXT how "relative, module_decl, rooted, package"
+        INTEGER confidence
+        TEXT symbols "migration 0004; NULL means cannot tell"
+    }
+    file_import_scan {
+        TEXT repo_id PK, FK
+        TEXT path PK
+        TEXT lang
+        TEXT blob_sha "unchanged blob needs no rescan"
+        INTEGER edges
+    }
+```
 
 ---
 
@@ -343,6 +537,58 @@ Per-file writes are atomic via `rename(2)` on the same filesystem. Whole-operati
 across files is not achievable on a POSIX filesystem, so the design pursues recoverability
 instead of pretending otherwise.
 
+### The whole lifecycle, capture through undo
+
+Source: [`diagrams/snapshot-restore-lifecycle.mmd`](diagrams/snapshot-restore-lifecycle.mmd). The
+dashed box is the contract: everything in it is untouched by every operation above.
+
+```mermaid
+graph TD
+    FS["filesystem event<br/>(notify, per worktree root)"]
+    IGN["gitignore match<br/>applied before debounce accounting"]
+    BURST["burst detection<br/>1.2 s quiet period, 120 s hard cap"]
+    POL["capture policy<br/>gitignore tier + builtin deny rules<br/>+ secret scan on first sight"]
+    OMIT["snapshot_omission row<br/>+ Omitted: commit trailer"]
+    TREE["incremental tree build<br/>stat cache hit reuses blob_sha;<br/>edit previous tree, upsert changed paths"]
+    COMMIT["snapshot commit<br/>parent = HEAD at capture time<br/>committer Engram &lt;engram@localhost&gt;"]
+    REF["ref refs/engram/snapshot/&lt;ulid&gt;<br/>one ref transaction"]
+    ROWS["snapshot + burst + file_change rows"]
+
+    FS --> IGN
+    IGN --> BURST
+    BURST -->|"burst closes"| POL
+    POL -->|"refused"| OMIT
+    POL -->|"captured"| TREE
+    TREE --> COMMIT
+    COMMIT --> REF
+    REF --> ROWS
+
+    PLAN["restore plan<br/>diff(worktree tree, target tree) ∩ path filter"]
+    PRE["pre-restore snapshot<br/>kind=pre_restore; restore.pre_restore_snapshot_id NOT NULL"]
+    JOURNAL["restore + restore_op rows<br/>state=planned, committed before any write"]
+    APPLY["restore apply<br/>tmp file in .git/engram/tmp, fsync, rename(2)"]
+    APPLIED["state=applied<br/>+ restore_commit journal entry"]
+    UNDO["undo<br/>path-scoped to restore_op paths"]
+    REDO["redo<br/>scope recovered from the undone restore"]
+    NOTICE["agent_notice row<br/>delivered on the agent's next MCP tool call"]
+
+    ROWS --> PLAN
+    PLAN --> PRE
+    PRE --> JOURNAL
+    JOURNAL --> APPLY
+    APPLY --> APPLIED
+    APPLIED --> UNDO
+    UNDO --> REDO
+    REDO --> UNDO
+    APPLIED --> NOTICE
+
+    APPLY -->|"writes files only"| WT["working tree"]
+
+    UNTOUCHED["never touched:<br/>HEAD · the index · the stash · the reflog ·<br/>branches · any ref outside refs/engram/*"]
+    WT -.-> UNTOUCHED
+    COMMIT -.-> UNTOUCHED
+```
+
 ### Surface
 
 | Command | Behaviour |
@@ -484,6 +730,65 @@ small case — one restore's scope against the handful of files it strands — a
 in two columns, which keeps the single-file, no-build-step decision in §13a intact. Anything
 larger belongs in the user's own tooling, and a layout library would be megabytes of dependency
 for a picture that fits in two sorted columns.
+
+#### The three tiers end to end
+
+Source: [`diagrams/blast-radius-tiers.mmd`](diagrams/blast-radius-tiers.mmd). Every box that
+narrows the answer has a counterpart that refuses to, and the refusals are the reason the warning
+is worth reading.
+
+```mermaid
+graph TD
+    SCOPE["restore scope<br/>the paths this restore will rewrite"]
+
+    subgraph t1["tier 1 — co-change (correlation)"]
+        FC["file_change rows<br/>joined within a burst"]
+        FAN["fan-out ceiling: bursts over 40 paths discarded<br/>(a formatter implies no coupling)"]
+        SUP["minimum support: 2 distinct bursts<br/>(one co-occurrence is coincidence)"]
+        OVER["SQL over-fetches to MAX_CANDIDATES = 2000,<br/>then truncates after sorting by confidence"]
+        FC --> FAN --> SUP --> OVER
+    end
+
+    subgraph t2["tier 2 — import edges (causation)"]
+        SCAN["scan the snapshot tree, not the worktree<br/>(capture policy already applied, no races)"]
+        MANI["two manifest facts only:<br/>go.mod module line, Cargo crate names"]
+        RES["resolve-or-drop<br/>no parser, no tree-sitter;<br/>an edge that lands on no tree path is discarded"]
+        EDGE["file_import rows (migration 0003)<br/>rust · python · typescript · go"]
+        SCAN --> MANI --> RES --> EDGE
+    end
+
+    subgraph t3["tier 3 — symbol narrowing"]
+        SYMD["per-symbol hashed block<br/>comments and strings stripped, whitespace ignored<br/>(a body edit keeps the name)"]
+        IMPL["impl T blocks attribute to T"]
+        IMPS["importer symbol list<br/>file_import.symbols (migration 0004)"]
+        MATCH["keep importers using a symbol the restore changed,<br/>and name it"]
+        CANT["no symbols recorded, no symbols extractable,<br/>or unreadable blob → keep the whole-file warning"]
+        SYMD --> IMPL --> MATCH
+        IMPS --> MATCH
+        IMPS --> CANT
+    end
+
+    WARN["risk-ranked warning set<br/>basis stated per file; co-change says<br/>'changed together', only an import edge says 'depends on'"]
+
+    SCOPE --> FC
+    SCOPE --> SCAN
+    OVER --> WARN
+    EDGE --> SYMD
+    EDGE --> IMPS
+    MATCH --> WARN
+    CANT --> WARN
+```
+
+Two numbers from that diagram are worth stating as measured rather than designed. The fan-out
+ceiling is **40** paths and minimum support is **2** bursts
+(`engram_store::cochange::Options::default`), and `MAX_CANDIDATES` is **2000**: the query
+over-fetches to that bound and truncates after sorting, because ranking is by confidence while
+the only cheap SQL ordering is by support. Applying the limit in SQL discarded 100%-confidence
+couplings before they were ranked at all, which is the defect recorded in §17 step 6b.
+
+Go edges stay file-level. Narrowing a Go package import needs call sites to know which exported
+name is used, and call sites are out of scope — so a Go importer keeps the whole-file warning,
+correctly.
 
 ---
 
@@ -770,6 +1075,46 @@ engram stop
 not built: engram extract | forget | search | policy show | watch | gc --repack
 ```
 
+#### What the surface actually is, checked against the clap definitions
+
+The block above predates three subcommands and is wrong in two places. As built
+(`crates/engram-cli/src/main.rs`):
+
+```
+engram init | detach | status | doctor | stop
+engram list | show <id> | snapshots | diff <id> | checkpoint
+engram restore <id> [--before] [--paths G...] [--dry-run] [--yes]
+engram undo | redo
+engram pin <id> | unpin <id> | gc
+engram blast-radius <id>
+engram adapters | notices
+engram policy explain PATH
+engram ui | mcp
+```
+
+`snapshots`, `detach` and `blast-radius` were missing from the list. `policy` has only the
+`explain` subcommand, so `policy show` belongs in the not-built line where it already is, and
+`engram watch` does not exist as a subcommand — `init` attaches and starts watching.
+
+Still not built, and each is a real hole rather than a rounding error:
+
+| Missing | Consequence |
+|---|---|
+| `engram extract` | no way to look at a snapshot without rewriting the worktree (§6) |
+| `engram forget --purge` | a history rewrite cannot remove a secret, because snapshot commits keep the old commits reachable (§8) |
+| `engram search` | the FTS5 table in 0001 has no reader; §3's 7 ms measurement is of a query nothing calls |
+| `engram policy show` | `explain <path>` answers for one path; there is no way to print the effective policy |
+| `engram gc --repack` | GC drops refs and never reclaims disk; every caller says "refs dropped" rather than implying bytes were freed |
+
+**`engram diff` shows content now, which it did not at first.** `DiffResult.unified` was
+hard-coded `None` and the counts hard-coded `0`, so the command printed filenames — on a tool
+whose central question is "what did the agent change". Unified output lives in
+`crates/engram-git/src/textdiff.rs` and does its own tree-to-tree walk rather than reusing the
+restore planner, because a `Plan` keeps only the target blob per path and a diff needs both
+sides. Three limits are deliberate, since the same output goes into an agent's context window:
+binary content is detected and not diffed, per-file and total byte budgets apply, and counts are
+produced even when the text is suppressed so `--stat` never depends on the expensive path.
+
 Human-readable by default, `--json` on everything. The CLI is still where most of the value is
 reached, so its output quality is a feature rather than polish.
 
@@ -810,12 +1155,93 @@ crates/
   engram-core     domain types, ULIDs, policy engine, errors
   engram-store    rusqlite, migrations, queries        (the only module that knows SQL)
   engram-git      gitoxide wrappers: tree build, commit, refs, diff, worktree apply
+  engram-graph    import edges: scan, resolve-or-drop, symbol extraction      (added later)
   engram-watch    notify + ignore + BurstMachine
   engram-intent   MCP server, session adapters, attribution
   engram-rpc      JSON-RPC types (schemars) + UDS transport
   engramd         daemon binary, supervisor, config
   engram-cli      `engram` binary, thin client
 ```
+
+**Nine crates, not eight.** `engram-graph` was added for the import-edge half of the blast radius
+(§6) and holds the whole of it: `src/scan.rs` finds import statements, `src/resolve.rs` turns a
+specifier into a path in a snapshot tree or discards it, `src/symbols.rs` extracts top-level
+declarations and the names an import brings in, and `tests/real_repositories.rs` runs the lot
+against real checkouts. It is a separate crate because it depends on `engram-core` and nothing
+else — no SQL, no gitoxide, no filesystem — which is what keeps the resolve-or-drop rule testable
+without a repository.
+
+The session adapters live in `engramd::adapters`, not `engram-intent` as this list implies:
+reading Cursor's state needs a SQLite driver and `engram-intent` is deliberately
+dependency-light (§7).
+
+### Dependency direction and process roles
+
+Source: [`diagrams/architecture.mmd`](diagrams/architecture.mmd).
+
+```mermaid
+graph TD
+    subgraph roles["process roles"]
+        CLIBIN["engram CLI<br/>thin JSON-RPC client"]
+        MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
+        DAEMON["engramd<br/>single writer"]
+    end
+
+    subgraph crates["library crates"]
+        CORE["engram-core<br/>domain types, ULIDs, policy, errors"]
+        STORE["engram-store<br/>migrations, queries, journal, retention"]
+        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore"]
+        GRAPH["engram-graph<br/>import scan, resolve, symbols"]
+        WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
+        INTENT["engram-intent<br/>MCP tools, approval, attribution"]
+        RPC["engram-rpc<br/>wire types, UDS transport"]
+    end
+
+    subgraph surfaces["external surfaces"]
+        WT["working tree<br/>files only, never HEAD/index/stash"]
+        ODB["git object store<br/>refs/engram/*"]
+        DB["SQLite (WAL)<br/>index + journal"]
+        UI["web UI<br/>127.0.0.1 only, token-authenticated"]
+    end
+
+    CLIBIN --> CORE
+    CLIBIN --> INTENT
+    CLIBIN --> RPC
+
+    MCPBIN --> INTENT
+    MCPBIN -. "JSON-RPC over UDS" .-> DAEMON
+    CLIBIN -. "JSON-RPC over UDS" .-> DAEMON
+
+    DAEMON --> CORE
+    DAEMON --> STORE
+    DAEMON --> GIT
+    DAEMON --> GRAPH
+    DAEMON --> WATCH
+    DAEMON --> INTENT
+    DAEMON --> RPC
+
+    STORE --> CORE
+    STORE --> GIT
+    GIT --> CORE
+    GRAPH --> CORE
+    WATCH --> CORE
+    WATCH --> GIT
+    INTENT --> CORE
+    RPC --> CORE
+
+    GIT --> ODB
+    GIT --> WT
+    WATCH --> WT
+    STORE --> DB
+    DAEMON --> UI
+```
+
+Two edges in there look wrong and are not. **`engram-store` depends on `engram-git`** because the
+restore journal persists a domain object defined there — persistence living beside the rest of the
+persistence beats an adapter layer whose only job is to forward calls. And **`engram-cli` links
+neither `engram-store` nor `engram-git`** (outside dev-dependencies): the CLI and the MCP bridge
+are thin clients by construction, because a second process that could open the index would be a
+second writer.
 
 Verified against gitoxide's current crate status — what we need is supported, with two gaps that
 shape the design:
@@ -1118,6 +1544,13 @@ consideration for a tool whose pitch is that code never leaves the laptop.
 Revisit when the VS Code webview arrives and the surface genuinely grows. The decision is cheap to
 reverse: the HTTP API is the contract, and the page is replaceable without touching it.
 
+*Correction, and the decision survives it.* "There is no graph to render, because blast radius is
+phase 3" stopped being true when §6 was built. The decision held anyway, because what blast radius
+needs to show is one restore's scope against the handful of files it strands — two sorted columns,
+drawn as hand-written SVG. A layout library would be megabytes of dependency for a picture that
+fits in two columns, and anything larger than that belongs in the user's own tooling via
+`engram blast-radius --format dot|mermaid`.
+
 ### Recorded decision: a hand-written HTTP server
 
 Everything beneath this layer is synchronous threads, so `axum` would mean adding Tokio to a process
@@ -1163,6 +1596,20 @@ that way — an external reference would simply be blocked and break confusingly
 | 11 | Per-machine index, not per-repo | Cross-repo queries; survives `git clean -xfd`; repo identity re-attaches after a move |
 | 12 | macOS + Linux only in phase 1 | Windows needs named pipes, different mode/symlink semantics, and path casing work. Real effort, no phase 1 learning |
 
+Added after the original twelve, in the order they were taken:
+
+| # | Decision | Rationale |
+|---|---|---|
+| 13 | Retention horizons 14 d / 30 d, not 48 h / 14 d | The first month of use must never delete something a user could still reach for. 48 hours of complete history does not build trust in a tool whose pitch is getting work back (§8) |
+| 14 | Automatic GC off by default, `Policy::conservative()` when on | Snapshot deletion is irreversible. A background sweep that starts after an upgrade is not a trade to make unasked, and when asked for it may only drop what nobody could plausibly want — strictly weaker than manual GC, with a test asserting it (§8) |
+| 15 | Notices delivered on the agent's next tool call, not pushed | Revision 2026-07-28 has no server-initiated messages and `discover` advertises `tools.listChanged: false`. Push was **rejected as unavailable**, not as undesirable. Repeat until acked, capped at three; no notice for an `mcp` requester, which already had the result (§9) |
+| 16 | `is_mutating` and `is_destructive` are separate predicates | GC touches no file in the worktree and yet deletes history irreversibly. Folding it into `is_mutating` weakens the flag that gates restore; treating it as a read lets a browser click delete history. The same split is why `engram_ack_notices` is non-mutating — it writes Engram's index, not the repository (§10) |
+| 17 | A scanner with resolve-or-drop, not tree-sitter | Finding an import is the easy half; resolving one to a file is the hard half and no grammar helps with it. An edge exists only if it lands on a path in the snapshot tree, so a mis-scan produces nothing. A *wrong* edge would put "depends on" in front of a destructive operation (§6) |
+| 18 | Symbol change as a hashed block per symbol, not a name-set diff | Editing the body of `fn thing()` leaves the name exactly where it was while changing everything an importer depends on. Comments and strings stripped, whitespace ignored; `impl T` attributes to `T` (§6) |
+| 19 | Import edges scanned from the snapshot tree, not the worktree | Capture policy is already applied, so the scanner cannot open a file the policy refused; there are no races against a running agent; and the tree doubles as the existence check resolution needs. Re-deciding the policy question in a second place is how two answers eventually disagree (§6) |
+| 20 | One self-contained HTML file, hand-written HTTP server, loopback only | §13a. The surface is a list, a detail pane and a confirm dialog; the API is a remote file-deletion primitive, so there is no option to bind anything but `127.0.0.1` |
+| 21 | MCP approval token is a random handle, not an HMAC | A 256-bit index into a table this process owns carries no claims, so there is nothing to forge — a tampered token simply fails to resolve. HMAC would add a key to manage for no gain |
+
 ---
 
 ## 15. Open questions from the parent doc
@@ -1186,6 +1633,11 @@ holds and the default has to reflect that.
 as sibling rows sharing an object database. Monorepo project boundaries matter for blast radius,
 which is phase 3; it'll need a `project` table and an `engram.toml` `projects` declaration, and
 that's a migration, not a redesign.
+
+*Correction:* blast radius did not wait for phase 3 and is built (§6), but in a form that does
+not need project boundaries — it answers a question scoped to one restore in one worktree rather
+than a question about the shape of a codebase. The `project` table is still what a monorepo view
+would need, and nothing has been built that presumes its absence.
 
 **Attributing a human edit mid-agent-burst** — answered in §7 via per-path
 `file_change.origin`. Editor saves and bare FS writes are distinguishable, confidence is stored
@@ -1212,11 +1664,23 @@ test suite.
 | Background indexing spins fans | Capped pools, low-priority threads, explicit budgets | Needs continuous measurement to stay true |
 | Nobody wants it | Phase 1 is deliberately UI-free so the painkiller is tested naked, at terminal-speed, before anything is built on top | The parent doc's CodeSee warning stands |
 
+Four more, added as the implementation found them. None is mitigated to zero and none should be
+read as closed:
+
+| Risk | Mitigation | Residual |
+|---|---|---|
+| The session adapters have never run against a live Claude Code or Cursor install | Fixtures built from published format documentation; nothing load-bearing depends on an adapter; `unavailable` is distinguished from `degraded` | **"Works with any agent" is a claim about the MCP path and an untested hope about the rest** (§7) |
+| `worktree_cache` is declared and never written, so the stat cache dies with the daemon | None. The in-memory cache is correct within a run | First capture after every restart re-hashes what it touches; §4's "free forever" is false across a restart (§3) |
+| A large burst is over the latency budget | None available: cost is one blob plus its tree path per file, and packing needs a pack-index writer gitoxide does not have | **≈1.7 s for 500 files, against a sub-second target** (§13) |
+| The web UI was built before step 7 ran | It is a list with no graph, loopback-only, and the HTTP API is the contract so the page is replaceable | The CodeSee risk is deferred rather than retired — nobody has used the CLI for a week (§13a, §17) |
+| Restore semantics differ between two commands that look alike | `--before` is path-scoped, a bare snapshot restore is whole-worktree, `undo` is path-scoped from `restore_op`; plans are printed and large ones require confirmation | A user who reads one as the other. This cost a real file once (§6) |
+
 ---
 
 ## 17. Build order
 
-- [x] **1. Workspace + `engram-store`.** Eight crates, migration 0001 applying to a real
+- [x] **1. Workspace + `engram-store`.** Eight crates at the time — nine now, `engram-graph`
+  arrived in step 6c — migration 0001 applying to a real
   file, and a conformance test that drives every `engram-core` enum through the live
   `CHECK` constraints in both directions — so a variant added without a migration fails
   the build rather than failing on a user's laptop. `engram-watch`'s burst machine and
@@ -1286,8 +1750,29 @@ test suite.
   100%-confidence coupling could be discarded before it was ever ranked; the query now
   over-fetches and truncates after sorting.
 
-  **Not built, deliberately:** symbol-level or import-level static edges. The co-change signal
+  ~~**Not built, deliberately:** symbol-level or import-level static edges. The co-change signal
   should be used in anger first — it is already strong enough to find the test file that moves
-  with a handler — and the evidence for adding a parser should come from it falling short.
+  with a handler — and the evidence for adding a parser should come from it falling short.~~
+  **Superseded by 6c.** The evidence arrived from the same place the deferral expected it to:
+  co-change is correlation and cannot be made into anything else, so it can never say "depends
+  on" in front of a destructive operation. What changed is the cost estimate — a resolver with
+  no parser turned out to be the cheap part, and it is the parser that was never needed.
+- [x] **6c. Import edges, then symbol narrowing.** `engram-graph` (§12), migrations 0003 and
+  0004, wired into the same blast-radius answer as co-change: a file appears for either reason,
+  the basis is stated per file, and appearing for both is the strongest warning available. 503
+  tests, clippy clean at `-D warnings`.
+
+  Measured on this workspace rather than asserted: Cargo crate names and `go.mod`'s `module`
+  line take resolved edges from 94 to 184, and files holding unresolvable imports from 276 to 73
+  (the rest being `std`, `gix`, `serde` and friends, correctly absent). Of 194 resolved edges,
+  178 carry symbol names, so 92% are narrowable; Go stays file-level because narrowing a package
+  import needs call sites.
+
+  Found while building it: a line-oriented declaration matcher credits a method body edit to the
+  *method* rather than to the type its `impl` block describes, so an importer of the type is told
+  nothing it used had changed. Brace-depth tracking is what keeps "top level" meaning top level,
+  and `impl T` folds into `T` for change detection.
 - [ ] **7. Use it for a week** before writing a single line of UI. This is the step the whole
-  phase exists to reach.
+  phase exists to reach. **Still not done**, and two things have now been built ahead of it — the
+  web UI (§13a) and blast radius (§6). Each makes the eventual answer more expensive to act on,
+  which is the cost of building out of order, recorded rather than argued away.

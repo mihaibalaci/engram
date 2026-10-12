@@ -21,9 +21,12 @@ engram redo                      # changed your mind again
 
 ## Status
 
-**Working, unpolished.** All six implementation steps of the
-[build order](docs/DESIGN-PHASE1.md#17-build-order) are done. 383 tests, including acceptance
-tests that drive the real binaries against real git repositories.
+**Working, unpolished.** Implementation steps 1 through 6 of the
+[build order](docs/DESIGN-PHASE1.md#17-build-order) are done, plus the gap-closure and
+blast-radius work that followed them. 503 tests, including acceptance tests that drive the real
+binaries against real git repositories; clippy clean at `-D warnings`. Step 7 — *use it for a
+week before building any UI* — is **not** done, and it is the step the whole phase exists to
+reach.
 
 You can point it at a repository today:
 
@@ -34,11 +37,15 @@ engram list                          # what has been recorded
 engram restore --before <intent>     # undo a session
 engram undo                          # and undo that
 
-engram blast-radius <intent>         # what else usually moves with these files
+engram blast-radius <intent>         # what a scoped restore would strand
 engram adapters                      # pull in Claude Code / Cursor sessions
 engram gc --dry-run                  # what retention would drop, and why
 engram pin <snapshot>                # keep one regardless
 engram notices                       # restores no agent has been told about yet
+engram snapshots                     # every capture, newest first
+engram checkpoint -m "before the risky bit"
+engram policy explain <path>         # which rule decided, at which level
+engram doctor                        # what is degraded, and why
 ```
 
 `undo` and `redo` are scoped to the paths the restore touched, not the whole worktree. That
@@ -55,8 +62,14 @@ There is a web UI, served by the daemon on loopback:
 engram ui        # prints or opens the URL, token included
 ```
 
-It leads with a timeline of intents, not a graph — see the strategic bet below. **There is still no
-code map**; structural blast radius is phase 3.
+It leads with a timeline of intents, not a graph — see the strategic bet below. It binds
+`127.0.0.1` with no option to bind anything else, so remote access is an SSH tunnel; the API is a
+remote file-deletion primitive, and `0.0.0.0` was never going to be a flag.
+
+**There is still no code map.** What exists now is blast radius *scoped to a restore* — "what does
+reverting these paths strand" — in three tiers: burst co-change, resolved import edges, and
+symbol-level narrowing. An explorable architecture view, a call graph and test impact remain
+unbuilt, and deliberately so ([DESIGN.md §4.3](DESIGN.md#43-structural-blast-radius--three-tiers)).
 
 ## Design
 
@@ -64,13 +77,23 @@ code map**; structural blast radius is phase 3.
 |---|---|
 | [`DESIGN.md`](DESIGN.md) | Problem, prior art, strategic bet, phasing |
 | [`docs/DESIGN-PHASE1.md`](docs/DESIGN-PHASE1.md) | Phase 1 engineering design: architecture, snapshot/restore algorithms, capture policy, MCP, recorded decisions |
+| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the four diagrams embedded in these documents |
 | [`schema/0001_init.sql`](schema/0001_init.sql) | The data model, with the measurements that justify its shape |
+| [`schema/0002_notices.sql`](schema/0002_notices.sql) | `agent_notice` — telling an agent the tree moved under it |
+| [`schema/0003_imports.sql`](schema/0003_imports.sql) | `file_import`, `file_import_scan` — import edges |
+| [`schema/0004_import_symbols.sql`](schema/0004_import_symbols.sql) | `file_import.symbols` — what an import brings in |
 | [`schema/smoke_0001.sql`](schema/smoke_0001.sql) | Executable documentation of the write order |
+
+Schema version 4, four migrations.
 
 The strategic bet, stated plainly because it drives every other decision: **the painkiller
 is restore, not visualisation.** CodeSee built the beautiful map, raised ~$10M, and shut
-down in 2024. Phase 1 therefore ships no UI at all — if `restore` isn't compelling from a
-terminal, no amount of graph is going to save it.
+down in 2024. Phase 1 was therefore specified to ship no UI at all — if `restore` isn't
+compelling from a terminal, no amount of graph is going to save it.
+
+The web UI above was built out of that order, on request, before step 7 ran. That does not retire
+the risk the bet names, it defers it: nobody has yet used the CLI for a week. What is honoured is
+the part that matters — the homepage is a list of intents and there is no graph on it.
 
 ## The safety contract
 
@@ -104,11 +127,18 @@ This tool writes to your working tree, so the contract is the product:
 
 - **An agent is told when you restore behind its back.** A restore invalidates everything a
   running agent believes about the filesystem, and MCP has no way for a server to interrupt
-  one. So the news rides along on the agent's next tool call, and repeats until it is
-  acknowledged. Without this, restore fights the agent whose damage it was undoing.
+  one. So the news rides along on the agent's next tool call, durably, and repeats until the
+  agent calls `engram_ack_notices` — bounded at three repeats, because an agent that ignored the
+  warning three times will not read the fourth. A restore the agent itself requested over MCP
+  records no notice: that caller already had the full result in the same response. Without this,
+  restore fights the agent whose damage it was undoing.
 - **A scoped restore says what it is leaving behind.** Reverting one session's files can
-  strand a file outside the scope that always changes with them. The restore plan names those
-  files from your own edit history — correlation, not static analysis, and labelled as such.
+  strand a file outside the scope that moves with them. The restore plan names those files, and
+  states its basis per file: co-change from your own edit history says *changed together*, and
+  only a resolved import edge says *depends on*. Where the importer's symbols are known, the
+  warning is narrowed to the symbols the restore actually changed — and where they are not, the
+  whole-file warning is kept, because being unable to refine must never look like being able to
+  clear.
 - **Retention never deletes anything undo depends on.** `engram gc` will not drop a restore's
   pre-image, an intent's restore point, a pinned snapshot, or the newest snapshot. Automatic
   sweeping is off unless you set `ENGRAM_GC_INTERVAL_SECS`; deleting history in the
@@ -125,20 +155,45 @@ Worth stating, because every major coding agent now ships some form of restore:
 
 - **It does not rewind the conversation.** Claude Code's `/rewind`, Cursor's checkpoints and
   Copilot CLI's `/undo` all roll back chat state alongside files. Engram cannot reach inside
-  an agent host, so it tells the agent instead. That is weaker.
+  an agent host, so it tells the agent instead. That is weaker, and it is unreachable from
+  outside an agent host rather than merely unbuilt.
 - **It does not branch.** The timeline is linear; you can go back, not sideways.
-- **It has no code map.** Structural blast radius is phase 3.
+- **It has no code map.** No call graph, no call-site analysis, no type resolution, no C4 views,
+  no architecture explorer, no test impact. Blast radius answers one question — what a
+  path-scoped restore strands — and nothing wider.
+- **It parses no code beyond import statements.** There is no tree-sitter and no language server
+  in the tree. Symbols are names a file declares at its top level, and the edges are the ones
+  that resolve to a file actually captured in the snapshot.
 
 What it has that in-agent checkpointers structurally cannot: one timeline across every agent,
 work that outlives a single session, coverage of shell commands and untracked files rather
 than just tool-mediated writes, and secret scanning before anything reaches an object.
+
+### Known gaps
+
+Stated rather than hidden, because a reader finding these on their own would be right to
+distrust the rest:
+
+- **The session adapters have never been run against a live installation.** Claude Code and
+  Cursor are implemented and tested against fixtures only; neither has been seen working against
+  a real agent session on a real machine.
+- **The stat cache does not survive a restart.** `worktree_cache` is declared in the schema and
+  never written, so the first capture after a daemon start re-hashes what it touches.
+- **A 500-file burst costs about 1.7 s to capture**, over the sub-second budget. The cost is one
+  blob plus its tree path per file as loose objects; fixing it means packing, and gitoxide cannot
+  yet write a pack index.
+- **Not built:** `engram extract`, `engram forget --purge`, `engram search` (the FTS5 schema
+  exists), `engram policy show`, `engram gc --repack`.
+- **Snapshot commits are parented on HEAD**, so commits you dropped stay reachable through
+  `refs/engram/*` until `engram forget --purge` exists. Rewriting history to remove a secret is
+  not complete without it.
 
 ## Building
 
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 383 tests
+cargo test --workspace        # 503 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin engramd       # creates and migrates the index, then exits
 ```
@@ -148,17 +203,84 @@ semantics, and path-casing work; it buys no phase 1 learning.
 
 ## Layout
 
+Nine crates, three process roles.
+
 ```
 crates/engram-core     domain types; enums mirroring the SQL CHECK constraints
-crates/engram-store    the schema, the restore journal, retention, notices
-crates/engram-git      snapshot and restore against the git object database
+crates/engram-store    the schema, the restore journal, retention, notices, co-change
+crates/engram-git      snapshot and restore against the git object database, unified diff
+crates/engram-graph    import edges: scan, resolve-or-drop, symbol extraction
 crates/engram-watch    watching, burst detection, capture policy, secret scan
 crates/engram-intent   MCP server and attribution
 crates/engram-rpc      wire types and transport shared by daemon, CLI and MCP
-crates/engramd         the daemon: socket server, watch threads, single writer,
+crates/engramd         the daemon: socket server, watch threads, single writer, web UI,
                        session adapters for Claude Code and Cursor
 crates/engram-cli      the `engram` binary, and the MCP server entry point
 ```
+
+Source: [`docs/diagrams/architecture.mmd`](docs/diagrams/architecture.mmd).
+
+```mermaid
+graph TD
+    subgraph roles["process roles"]
+        CLIBIN["engram CLI<br/>thin JSON-RPC client"]
+        MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
+        DAEMON["engramd<br/>single writer"]
+    end
+
+    subgraph crates["library crates"]
+        CORE["engram-core<br/>domain types, ULIDs, policy, errors"]
+        STORE["engram-store<br/>migrations, queries, journal, retention"]
+        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore"]
+        GRAPH["engram-graph<br/>import scan, resolve, symbols"]
+        WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
+        INTENT["engram-intent<br/>MCP tools, approval, attribution"]
+        RPC["engram-rpc<br/>wire types, UDS transport"]
+    end
+
+    subgraph surfaces["external surfaces"]
+        WT["working tree<br/>files only, never HEAD/index/stash"]
+        ODB["git object store<br/>refs/engram/*"]
+        DB["SQLite (WAL)<br/>index + journal"]
+        UI["web UI<br/>127.0.0.1 only, token-authenticated"]
+    end
+
+    CLIBIN --> CORE
+    CLIBIN --> INTENT
+    CLIBIN --> RPC
+
+    MCPBIN --> INTENT
+    MCPBIN -. "JSON-RPC over UDS" .-> DAEMON
+    CLIBIN -. "JSON-RPC over UDS" .-> DAEMON
+
+    DAEMON --> CORE
+    DAEMON --> STORE
+    DAEMON --> GIT
+    DAEMON --> GRAPH
+    DAEMON --> WATCH
+    DAEMON --> INTENT
+    DAEMON --> RPC
+
+    STORE --> CORE
+    STORE --> GIT
+    GIT --> CORE
+    GRAPH --> CORE
+    WATCH --> CORE
+    WATCH --> GIT
+    INTENT --> CORE
+    RPC --> CORE
+
+    GIT --> ODB
+    GIT --> WT
+    WATCH --> WT
+    STORE --> DB
+    DAEMON --> UI
+```
+
+Dependencies point one way: `engram-core` depends on nothing internal, `engramd` depends on
+everything. `engram-store` depends on `engram-git` because the restore journal persists a domain
+object defined there. `engram-cli` links only `engram-core`, `engram-intent` and `engram-rpc` — it
+never opens the index or the object database, because that would make it a second writer.
 
 ## License
 

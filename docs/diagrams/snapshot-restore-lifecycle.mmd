@@ -1,0 +1,47 @@
+---
+title: Engram — snapshot and restore lifecycle
+---
+graph TD
+    FS["filesystem event<br/>(notify, per worktree root)"]
+    IGN["gitignore match<br/>applied before debounce accounting"]
+    BURST["burst detection<br/>1.2 s quiet period, 120 s hard cap"]
+    POL["capture policy<br/>gitignore tier + builtin deny rules<br/>+ secret scan on first sight"]
+    OMIT["snapshot_omission row<br/>+ Omitted: commit trailer"]
+    TREE["incremental tree build<br/>stat cache hit reuses blob_sha;<br/>edit previous tree, upsert changed paths"]
+    COMMIT["snapshot commit<br/>parent = HEAD at capture time<br/>committer Engram &lt;engram@localhost&gt;"]
+    REF["ref refs/engram/snapshot/&lt;ulid&gt;<br/>one ref transaction"]
+    ROWS["snapshot + burst + file_change rows"]
+
+    FS --> IGN
+    IGN --> BURST
+    BURST -->|"burst closes"| POL
+    POL -->|"refused"| OMIT
+    POL -->|"captured"| TREE
+    TREE --> COMMIT
+    COMMIT --> REF
+    REF --> ROWS
+
+    PLAN["restore plan<br/>diff(worktree tree, target tree) ∩ path filter"]
+    PRE["pre-restore snapshot<br/>kind=pre_restore; restore.pre_restore_snapshot_id NOT NULL"]
+    JOURNAL["restore + restore_op rows<br/>state=planned, committed before any write"]
+    APPLY["restore apply<br/>tmp file in .git/engram/tmp, fsync, rename(2)"]
+    APPLIED["state=applied<br/>+ restore_commit journal entry"]
+    UNDO["undo<br/>path-scoped to restore_op paths"]
+    REDO["redo<br/>scope recovered from the undone restore"]
+    NOTICE["agent_notice row<br/>delivered on the agent's next MCP tool call"]
+
+    ROWS --> PLAN
+    PLAN --> PRE
+    PRE --> JOURNAL
+    JOURNAL --> APPLY
+    APPLY --> APPLIED
+    APPLIED --> UNDO
+    UNDO --> REDO
+    REDO --> UNDO
+    APPLIED --> NOTICE
+
+    APPLY -->|"writes files only"| WT["working tree"]
+
+    UNTOUCHED["never touched:<br/>HEAD · the index · the stash · the reflog ·<br/>branches · any ref outside refs/engram/*"]
+    WT -.-> UNTOUCHED
+    COMMIT -.-> UNTOUCHED

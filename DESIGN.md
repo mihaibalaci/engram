@@ -1,7 +1,11 @@
 # Intent-Centric Code Map & Time Machine — Design
 
 **Date:** 2026-09-23
-**Status:** Design proposal, pre-implementation
+**Status:** Design proposal. Phase 1 is built; parts of this document have been superseded by
+what the implementation learned. Superseded text is kept and marked, never deleted — the record
+of what was believed and then corrected is the more useful half.
+**Implementation:** [`docs/DESIGN-PHASE1.md`](docs/DESIGN-PHASE1.md) is the engineering design and
+carries the running log of corrections. **Diagrams:** [`docs/diagrams/`](docs/diagrams).
 
 ---
 
@@ -20,6 +24,13 @@ wall of machine-authored commits with no recoverable intent. Two concrete pains 
 ```
 intent (prompt / PR) → code delta → structural blast radius → restore point
 ```
+
+**As built, all four stages exist, and the third is far narrower than this line implies.** Intent
+comes from MCP declarations and best-effort session adapters, code delta from per-burst snapshot
+commits, restore point from the ref namespace — and "structural blast radius" turned out to be
+worth building only in one direction: *what does a path-scoped restore strand*, asked at the
+moment of the restore. Not "what breaks if I change this", and not an explorable map. See §4.3,
+which is the section this document got most wrong.
 
 ### Requirements
 
@@ -69,12 +80,50 @@ Nothing combines all four stages. The landscape splits into four categories.
 | **GitButler** | Operations history with per-action revert (oplog model) |
 | Jujutsu (jj) | VCS whose core model makes history manipulation safe |
 
+### Restore has been commoditised since this was written
+
+The table above is the state of the world at the time of writing, and it is now wrong in a way
+that matters: it treats agent time-travel as a fringe of small tools. Every major coding agent
+now ships some form of it, and this document did not mention any of them.
+
+| Tool | What it ships |
+|---|---|
+| **Claude Code `/rewind`** | ~100 checkpoints, code *and* conversation. Does not cover changes made by bash commands it ran |
+| **Cursor** | Automatic checkpoints per agent step |
+| **Copilot CLI** | `/undo` |
+| **VS Code** | Per-edit Keep / Undo on agent edits |
+| Windsurf, Cline, aider | Auto-commit each agent change |
+| **GitButler** | `oplog`, `undo`, `redo` |
+| **jujutsu (jj)** | `jj op log`, `jj undo`, `jj op revert` |
+
+**Restore alone is therefore not a differentiator.** What survives the comparison is the part
+none of them do structurally: one timeline across every agent rather than one per host, state
+that outlives a single session, coverage of shell-driven and untracked writes rather than only
+tool-mediated ones, and a secret scan before bytes reach an object. What they do and Engram
+cannot is rewind the conversation — see "What this does not do" in the README, and §8.
+
+### Repowise — a complement, not a competitor
+
+Found after phase 1 was built, and worth recording precisely because the instinct to treat it as
+a rival is the wrong one. [Repowise](https://github.com/repowise-dev/repowise) (AGPL-3.0, v0.55.0,
+roughly 906k lines across 3485 Python files, 19 MCP tools) is read-only codebase intelligence: a
+call graph over 26 languages, 53 health detectors, dead-code detection, blast radius, test impact,
+and decisions mined from agent transcripts.
+
+It has **no restore, no snapshot and no undo at all.** Engram has no call graph and no health
+model. The two do not overlap on a single feature — Repowise occupies almost exactly what this
+document deferred to phase 3, and it does so with compiler-validated precision and two orders of
+magnitude more code on the graph than Engram spends on everything. That is the evidence behind
+§4.3's revision: the graph half is a real product, someone is already building it properly, and
+CodeSee made that bet with better funding.
+
 ### The gap
 
 Nobody joins these stages. CodeScene knows hotspots but nothing about which agent session
 produced them. GitClear knows which model wrote a line but shows no feature graph.
 promptrail tracks prompt→diff but has no architectural view. The undo tools snapshot state
-but have no concept of a *feature*.
+but have no concept of a *feature*. Repowise understands the structure and cannot put anything
+back.
 
 ### Strategic warning
 
@@ -108,6 +157,10 @@ process runs continuously on a laptop, so memory and startup cost matter:
 `gitoxide` (git), `tree-sitter` (parsing), `notify` (file watching), `rusqlite` (storage).
 Ships as a single static binary with no runtime to install.
 
+**As built: three of those four.** There is no `tree-sitter` anywhere in the dependency tree, and
+the reasoning is recorded in §4.3 — finding import statements is the easy half of the problem and
+no grammar helps with the hard half. The choice of Rust stands on the other three.
+
 - **Go** is defensible if hiring matters more, but `go-git` is markedly slower than gitoxide
   for history walks.
 - **Node** for the daemon would be a mistake — memory footprint and FS watching at scale.
@@ -134,6 +187,18 @@ but those formats are undocumented and will break. Ship adapters as best-effort.
 files over 8 seconds is one intent, not 30. This grouping heuristic is most of the product's
 perceived intelligence.
 
+**As built.** The MCP path is complete and is the only guaranteed one. Of the adapters, Claude
+Code (`~/.claude/projects/*.jsonl`) and Cursor (`state.vscdb`) are implemented; aider, Cline and
+Continue are not. Burst detection settled on a 1.2 s quiet period with a 120 s hard cap.
+
+Two honest caveats. **The adapters have only ever been validated against fixtures** — neither has
+been run against a live Claude Code or Cursor installation, so "works with any agent" is a claim
+about the MCP path and a hope about the rest. And the rotation detector specified as "checksum the
+first 4 KiB" was wrong as stated: hashing `min(len, 4096)` bytes means every append to a short
+transcript changes the hashed region, so every append looked like a rotation and re-read the whole
+file. `adapter_cursor.head_checksum` now stores the prefix length alongside the hash so the same
+prefix can be re-hashed later, which is what `head_matches` checks.
+
 ### 4.2 Code delta + 4.4 Restore point (one subsystem)
 
 Store snapshots as **real git objects under a private ref namespace** — `refs/intent/<id>` —
@@ -152,6 +217,78 @@ read the data if the tool dies.
 
 Diffing: git's own diff for text, `similar` crate where control is needed, tree-sitter for
 structural diff later.
+
+**As built.** The namespace is `refs/engram/snapshot/<ulid>`, one ref per snapshot, not
+`refs/intent/<id>` — the reasoning is in DESIGN-PHASE1 §4. All three non-negotiables hold and
+each is tested against real repositories. Unified text diff lives in
+`crates/engram-git/src/textdiff.rs`; there is no structural diff, and nothing in the tree parses
+a language beyond import statements and top-level declaration sites.
+
+Two things the implementation added to this subsystem that the design did not have:
+
+- **`undo` and `redo`, both path-scoped from the `restore_op` journal.** The journal records the
+  exact path set before the first operation runs, which is the inverse of a restore. A
+  whole-worktree reversal to the pre-image deletes anything created after it, and that was a real
+  data-loss bug rather than a hypothetical one.
+- **`pre_restore_snapshot_id NOT NULL`**, so "restores are always undoable" is a storage
+  invariant rather than a convention that a later refactor could quietly drop.
+
+Source: [`docs/diagrams/snapshot-restore-lifecycle.mmd`](docs/diagrams/snapshot-restore-lifecycle.mmd).
+
+```mermaid
+graph TD
+    FS["filesystem event<br/>(notify, per worktree root)"]
+    IGN["gitignore match<br/>applied before debounce accounting"]
+    BURST["burst detection<br/>1.2 s quiet period, 120 s hard cap"]
+    POL["capture policy<br/>gitignore tier + builtin deny rules<br/>+ secret scan on first sight"]
+    OMIT["snapshot_omission row<br/>+ Omitted: commit trailer"]
+    TREE["incremental tree build<br/>stat cache hit reuses blob_sha;<br/>edit previous tree, upsert changed paths"]
+    COMMIT["snapshot commit<br/>parent = HEAD at capture time<br/>committer Engram &lt;engram@localhost&gt;"]
+    REF["ref refs/engram/snapshot/&lt;ulid&gt;<br/>one ref transaction"]
+    ROWS["snapshot + burst + file_change rows"]
+
+    FS --> IGN
+    IGN --> BURST
+    BURST -->|"burst closes"| POL
+    POL -->|"refused"| OMIT
+    POL -->|"captured"| TREE
+    TREE --> COMMIT
+    COMMIT --> REF
+    REF --> ROWS
+
+    PLAN["restore plan<br/>diff(worktree tree, target tree) ∩ path filter"]
+    PRE["pre-restore snapshot<br/>kind=pre_restore; restore.pre_restore_snapshot_id NOT NULL"]
+    JOURNAL["restore + restore_op rows<br/>state=planned, committed before any write"]
+    APPLY["restore apply<br/>tmp file in .git/engram/tmp, fsync, rename(2)"]
+    APPLIED["state=applied<br/>+ restore_commit journal entry"]
+    UNDO["undo<br/>path-scoped to restore_op paths"]
+    REDO["redo<br/>scope recovered from the undone restore"]
+    NOTICE["agent_notice row<br/>delivered on the agent's next MCP tool call"]
+
+    ROWS --> PLAN
+    PLAN --> PRE
+    PRE --> JOURNAL
+    JOURNAL --> APPLY
+    APPLY --> APPLIED
+    APPLIED --> UNDO
+    UNDO --> REDO
+    REDO --> UNDO
+    APPLIED --> NOTICE
+
+    APPLY -->|"writes files only"| WT["working tree"]
+
+    UNTOUCHED["never touched:<br/>HEAD · the index · the stash · the reflog ·<br/>branches · any ref outside refs/engram/*"]
+    WT -.-> UNTOUCHED
+    COMMIT -.-> UNTOUCHED
+```
+
+**Restore semantics, stated precisely, because imprecision here cost a user's file:**
+
+| Command | Scope |
+|---|---|
+| `engram restore --before <intent>` | path-scoped — only the paths that intent touched |
+| `engram restore <snapshot>` | whole worktree |
+| `engram undo` | path-scoped, from the `restore_op` paths of the restore being reversed |
 
 ### 4.3 Structural blast radius — three tiers
 
@@ -174,6 +311,108 @@ Cheap version uses imports and naming conventions; real version consumes per-tes
 
 That is a sentence people act on. A pretty graph is not.
 
+#### Superseded: none of those three tiers was built, and the question changed
+
+Everything above this line is the design that was *not* implemented. It is kept because the
+reasoning behind dropping it only makes sense against it.
+
+**Rejected: tree-sitter, SCIP, LSP, the blob-keyed symbol table, test impact, C4 views and an
+explorable architecture map.** The decisive argument is the one §2 now records about Repowise:
+doing this well means a call graph validated against compiler output, which is roughly 906k lines
+of someone else's product, and CodeSee made exactly this bet with better funding and lost. Test
+impact additionally depends on per-test coverage being cheap across ecosystems, which is still
+unevidenced (§8).
+
+**Tree-sitter specifically.** Finding an import statement is the easy half of the problem;
+resolving one to a file is the hard half, and no grammar helps with Rust's two module layouts,
+Python's package rules, TypeScript's `index` fallbacks or Go's module prefix. A grammar would have
+bought precision on the half that was never in doubt.
+
+What replaced all of it is a narrower question, asked at a single moment: **what does a
+path-scoped restore strand?** That question is answerable from data Engram already holds, it has
+an obvious place to appear — the confirmation dialog in front of a destructive operation — and
+being wrong about it costs a warning rather than a wrong architectural claim.
+
+#### As built: three tiers, none of them the ones above
+
+Source: [`docs/diagrams/blast-radius-tiers.mmd`](docs/diagrams/blast-radius-tiers.mmd).
+
+| Tier | Signal | Claim it licenses |
+|---|---|---|
+| 1 — co-change | `file_change` rows joined within a burst | "changed together" — correlation, labelled as such |
+| 2 — import edges | scanned from the snapshot tree, resolve-or-drop | "depends on" — the only tier allowed that phrase |
+| 3 — symbol narrowing | hashed block per symbol vs. the importer's symbol list | "depends on *this name*, which this restore changes" |
+
+```mermaid
+graph TD
+    SCOPE["restore scope<br/>the paths this restore will rewrite"]
+
+    subgraph t1["tier 1 — co-change (correlation)"]
+        FC["file_change rows<br/>joined within a burst"]
+        FAN["fan-out ceiling: bursts over 40 paths discarded<br/>(a formatter implies no coupling)"]
+        SUP["minimum support: 2 distinct bursts<br/>(one co-occurrence is coincidence)"]
+        OVER["SQL over-fetches to MAX_CANDIDATES = 2000,<br/>then truncates after sorting by confidence"]
+        FC --> FAN --> SUP --> OVER
+    end
+
+    subgraph t2["tier 2 — import edges (causation)"]
+        SCAN["scan the snapshot tree, not the worktree<br/>(capture policy already applied, no races)"]
+        MANI["two manifest facts only:<br/>go.mod module line, Cargo crate names"]
+        RES["resolve-or-drop<br/>no parser, no tree-sitter;<br/>an edge that lands on no tree path is discarded"]
+        EDGE["file_import rows (migration 0003)<br/>rust · python · typescript · go"]
+        SCAN --> MANI --> RES --> EDGE
+    end
+
+    subgraph t3["tier 3 — symbol narrowing"]
+        SYMD["per-symbol hashed block<br/>comments and strings stripped, whitespace ignored<br/>(a body edit keeps the name)"]
+        IMPL["impl T blocks attribute to T"]
+        IMPS["importer symbol list<br/>file_import.symbols (migration 0004)"]
+        MATCH["keep importers using a symbol the restore changed,<br/>and name it"]
+        CANT["no symbols recorded, no symbols extractable,<br/>or unreadable blob → keep the whole-file warning"]
+        SYMD --> IMPL --> MATCH
+        IMPS --> MATCH
+        IMPS --> CANT
+    end
+
+    WARN["risk-ranked warning set<br/>basis stated per file; co-change says<br/>'changed together', only an import edge says 'depends on'"]
+
+    SCOPE --> FC
+    SCOPE --> SCAN
+    OVER --> WARN
+    EDGE --> SYMD
+    EDGE --> IMPS
+    MATCH --> WARN
+    CANT --> WARN
+```
+
+Four properties are load-bearing, and each is a correctness measure rather than a tuning knob:
+
+- **Fan-out ceiling of 40 paths per burst, and minimum support of 2.** A `cargo fmt` or codegen
+  burst implies no coupling at all; left in, one such burst makes every file appear coupled to
+  every other, which is not a weak signal but a wrong one. A single co-occurrence is coincidence.
+- **Ranking is by confidence, so the SQL over-fetches** to `MAX_CANDIDATES = 2000` and truncates
+  after sorting. Applying `LIMIT` in SQL on support order while ranking by confidence discarded
+  100%-confidence couplings before they were ever ranked — a real bug, not a theoretical one.
+- **Resolve-or-drop.** An import that does not land on a path present in the snapshot tree is
+  discarded rather than guessed. A *wrong* edge would put "depends on" in front of a destructive
+  operation; a missing edge costs a warning nobody sees.
+- **Scanned from the snapshot tree, not the worktree.** Capture policy is therefore already
+  applied — a scanner reading tree blobs cannot open a `.env` the policy refused — there are no
+  races against a running agent, and the tree doubles as the existence check resolution needs.
+
+Exactly two manifest facts are read, and the reason is measurement rather than completeness:
+`go.mod`'s `module` line and Cargo crate names. Without them 94 of this workspace's import
+statements resolve; with them, 184.
+
+Symbol change is detected as a **hashed block per symbol**, not a name-set diff, because editing
+the body of `fn thing()` leaves the name exactly where it was while changing everything an
+importer depends on. `impl T` blocks attribute to `T`. Measured on this workspace: 194 edges
+resolve and 178 carry symbol names, so 92% are narrowable. Go edges stay file-level — narrowing a
+package import needs call sites, which is out of scope.
+
+**Not built, and not planned:** a general call graph, call-site analysis, type resolution, C4
+views, an architecture map, test impact.
+
 ### 4.5 Storage — SQLite, and only SQLite at first
 
 WAL mode via `rusqlite`. System of record for journal, intents, symbols, edges. Zero config,
@@ -183,11 +422,29 @@ Add **DuckDB** only when analytical queries (churn over time, aggregations) actu
 attaches directly to SQLite files, so this is a later, cheap migration. Do not run two stores
 on day one. Skip embeddings until users ask "which feature is this?"
 
+**As built: SQLite only, schema version 4.** No DuckDB, no embeddings, no second store. Four
+migrations in [`schema/`](schema): `0001_init.sql`, `0002_notices.sql` (the agent-notice mailbox),
+`0003_imports.sql` (`file_import`, `file_import_scan`) and `0004_import_symbols.sql`
+(`file_import.symbols`). The ER diagram is in
+[`docs/diagrams/schema-er.mmd`](docs/diagrams/schema-er.mmd) and embedded in DESIGN-PHASE1 §3.
+
+The FTS5 table exists and `engram search` does not, so "FTS5 covers search initially" is a
+statement about the schema and not about the product.
+
 ### 4.6 API surface
 
 JSON-RPC over a Unix domain socket for IDE clients (gRPC is fine but adds build complexity for
 marginal gain at this scale), plus a loopback HTTP server for the web UI.
 One schema, three consumers.
+
+**As built**, with one refinement worth recording. A call carries **two independent predicates,
+not one**: `is_mutating` means "can rewrite the user's files" and gates restore confirmation;
+`is_destructive` means "destroys recorded history" and is true only of a non-dry-run `gc.run`.
+They are deliberately separate because GC touches no file in the worktree and yet deletes history
+irreversibly, so folding it into `is_mutating` would weaken the flag that gates restore, and
+treating it as a plain read would let a browser click delete history. `engram_ack_notices` is the
+mirror case: declared non-mutating, because it writes one column of Engram's own index and nothing
+in the repository.
 
 ### 4.7 IDE integration
 
@@ -198,6 +455,9 @@ One schema, three consumers.
 **One React app in a webview**, shared between VS Code and the standalone UI. Native tree views
 only where they must feel native. Do not build the UI three times.
 
+**As built: none of it.** There is no VS Code extension, no JetBrains plugin and no Neovim
+client. The only UI is the loopback web page described under §4.9.
+
 ### 4.8 GitHub / GitLab
 
 - **GitHub App**, not an OAuth app — fine-grained permissions and installation tokens are what
@@ -207,6 +467,9 @@ only where they must feel native. Do not build the UI three times.
   public endpoint; standing up a relay to receive hooks is premature.
 - **Distribution channel: a PR check run** posting blast radius plus a restore-point link.
   This is how the tool reaches people who never install the extension.
+
+**As built: none of it.** No GitHub App, no GitLab integration, nothing that talks to a remote.
+Phase 1 pushes nothing anywhere by design.
 
 ### 4.9 UI — lead with a timeline, not a graph
 
@@ -230,6 +493,26 @@ both roles.
 **Skip 3D.** Every tool that led with a city or solar-system metaphor was admired once and
 then abandoned.
 
+**As built, and the stack is not this one.** The web UI is **one self-contained HTML file**
+embedded in the daemon binary with `include_str!`, served by a hand-written HTTP server — no
+React, no Vite, no npm, no build step, no external requests. The reasoning is in DESIGN-PHASE1
+§13a: the surface is a list, a detail pane and a confirm dialog, and a release that stays at two
+binaries with nothing else to install is worth more than a component library. Revisit when a
+VS Code webview actually arrives; the HTTP API is the contract, so the page is replaceable
+without touching it.
+
+What is honoured from this section is the part that mattered: the homepage is a vertical list of
+intents, newest first, and there is no graph on it. Blast radius appears only as the handful of
+stranded files beside one restore's scope, drawn as hand-written SVG in two columns.
+
+**Security shape of that surface, since it rewrites files.** Bound to `127.0.0.1` with no option
+to bind anything else — `0.0.0.0` was rejected because the API is a remote file-deletion
+primitive, and remote access is an SSH tunnel so authentication stays with sshd. A 256-bit bearer
+token is minted per daemon start and written `0600`; `Origin` and `Host` are validated against
+DNS rebinding; and a restore without `confirm: true` is refused. The MCP approval token is a
+separate thing with the same shape: a 256-bit random in-process handle, **not** an HMAC, so it
+carries no claims and a forged one simply fails to resolve.
+
 ---
 
 ## 5. Phasing
@@ -245,6 +528,21 @@ painkiller works.
 | 4 | GitHub App, PR check runs, SCIP for precision |
 | 5 | Team sync, analytics, GitLab, JetBrains |
 
+**Where this actually stands.** Phase 1 is built — steps 1 through 6 of the
+[build order](docs/DESIGN-PHASE1.md#17-build-order), 503 tests, clippy clean — plus three things
+that were not in the plan:
+
+| | Status |
+|---|---|
+| Phase 1 proper | built; **step 7, "use it for a week", is not done** |
+| Gap closure after the §2 survey | built: retention + GC, agent notices, `redo` and path-scoped `undo`, session adapters, `engram diff` content |
+| Restore-scoped blast radius, three tiers | built — but it is *not* phase 3 as specified above (no tree-sitter, no test impact) |
+| A loopback web UI | built out of order, before step 7 |
+| Phase 2 (VS Code), phase 4 (GitHub), phase 5 (team) | not started |
+
+Phase 3 as written in that table remains unbuilt, and §2's Repowise entry is the argument for
+leaving it that way.
+
 ---
 
 ## 6. Performance budget (set now, measure continuously)
@@ -258,6 +556,23 @@ painkiller works.
 
 Background indexing must be CPU-bounded and niced. A dev tool that spins laptop fans gets
 uninstalled regardless of how good the graphs are.
+
+**Measured, end to end through the running daemon** (20k-file repository, this machine;
+`crates/engram-cli/tests/perf.rs`). Full detail and the two defects the measurements uncovered are
+in DESIGN-PHASE1 §13.
+
+| Operation | Target | Measured |
+|---|---|---|
+| edit burst → snapshot recorded | sub-second | **1.38 s**, of which 1.2 s is the deliberate debounce |
+| `engram checkpoint` | — | 55 ms |
+| restore of 30 files | < 1 s | 304 ms |
+| attach, cold full scan | minutes, once | 10.5 s (≈52 s extrapolated to 100k files) |
+| capture of a 500-file burst | < 1 s | **≈1.7 s — over budget** |
+
+The 500-file figure is stated rather than smoothed over. Capture costs roughly one blob plus its
+tree path as loose objects per changed file, so a large burst is linear and expensive; writing
+fewer objects means packing, and gitoxide cannot yet write a pack index. Recorded as a known
+limit, not a plan.
 
 ---
 
@@ -278,6 +593,15 @@ touch refs.
 Differentiation must stay on the recovery side — "which agent change did this, get me back" —
 not the visualisation side.
 
+**Restore is no longer a differentiator on its own.** Added after §2's survey: every major agent
+now ships a checkpointer. The defensible claims narrowed to the four in §2, and anything written
+about this tool should make those claims rather than "it has undo".
+
+**The adapters are unvalidated.** They have run against fixtures and never against a live Claude
+Code or Cursor install. Mitigated by nothing load-bearing depending on them — an adapter that
+cannot find its product reports `unavailable` with a reason — but "works with any agent" is not
+yet a fact.
+
 ---
 
 ## 8. Open questions
@@ -289,25 +613,59 @@ not the visualisation side.
   `intent.before_snapshot_id` points at (or `restore --before` breaks), pinned snapshots, and
   the newest snapshot (the incremental base). Implemented in `engram-store::retention` and
   exposed as `engram gc`, `engram pin`, `engram unpin`. Automatic sweeping is **off by
-  default** — see the note in that module on why a background process that silently deletes
-  a user's history is not a trade this tool makes unasked.
+  default**, controlled by `ENGRAM_GC_INTERVAL_SECS` (0 = off), and when enabled it runs
+  `Policy::conservative()` — 30 d / 90 d, strictly weaker than what a manual `engram gc` will
+  do, because an unattended process may only delete what nobody could plausibly still want. See
+  the note in that module on why a background process that silently deletes a user's history is
+  not a trade this tool makes unasked.
+
+  The horizons as built are **14 d / 30 d, not the 48 h / 14 d** first specified: the first month
+  of use must never delete something a user could still reach for. "I broke it last Tuesday" has
+  to work; "I broke it in March" is a question for git.
 - **Restore versus a live agent's context.** A restore the agent did not request invalidates
   everything it believes about the filesystem, and MCP revision 2026-07-28 has no
   server-initiated messages to tell it. Answered by a durable notice queue delivered on the
   agent's next tool call (`schema/0002_notices.sql`), which is the only channel available.
+  Delivery is at-least-once, repeats until acknowledged through an `engram_ack_notices` tool, and
+  is bounded at three repeats — an agent that has ignored the same warning three times will not
+  read the fourth, and the noise starts crowding out the answer. **Server-initiated push was
+  rejected** rather than overlooked: revision 2026-07-28 has no such mechanism and the server
+  advertises `tools.listChanged: false`, so the agent's next tool call is the only channel that
+  exists. A restore the agent itself requested over MCP records no notice, because that caller
+  already received the result synchronously.
+
   Still open: the same problem for *conversation* state, which Engram cannot reach at all —
   the agent's own history lives inside the host, and every in-agent checkpointer rewinds it
-  as part of the same operation. That is a real remaining gap, not a solved one.
+  as part of the same operation. That is a real remaining gap, not a solved one, and it is
+  **unreachable from outside an agent host** rather than merely unimplemented.
+- ~~Structural blast radius: how much precision is worth paying for~~ **Answered, by narrowing
+  the question.** Three tiers are built and none is the tier this document specified: burst
+  co-change, resolved import edges, and symbol-level narrowing, all scoped to "what does this
+  restore strand". A call graph, test impact, type resolution and an architecture map are
+  rejected rather than deferred — see §4.3 and the Repowise entry in §2.
 - Whether intent should be a first-class object pushed to the remote (team visibility) or stay
   local-only (privacy, simplicity)
 - Multi-repo / monorepo boundaries for blast radius
 - How to attribute intent when a human edits on top of an agent session mid-burst
 - Whether per-test coverage can be obtained cheaply enough across ecosystems to make test
-  impact a headline feature rather than a heuristic
+  impact a headline feature rather than a heuristic. **Still unevidenced**, and §4.3 no longer
+  depends on the answer.
 
 ---
 
 ## 9. Next step
 
-Write the SQLite schema and the snapshot/restore logic for phase 1 — the piece where design
-details actually bite, and small enough to get concrete quickly.
+~~Write the SQLite schema and the snapshot/restore logic for phase 1 — the piece where design
+details actually bite, and small enough to get concrete quickly.~~ **Done**, and so is the rest of
+phase 1.
+
+The next step is the one that has been skipped twice: **use it for a week.** Not a feature. The
+bet this document opens with — that the painkiller is restore — has not been settled by anything
+built so far, and every additional surface built before it is settled makes the eventual answer
+more expensive to act on. A web UI and three tiers of blast radius exist; a week of daily use
+does not.
+
+Known gaps that should be closed on the way, each stated in DESIGN-PHASE1 rather than hidden:
+`worktree_cache` is declared and never written, so the stat cache dies with the daemon;
+`engram forget --purge` does not exist, so snapshot commits keep dropped commits reachable; and
+`extract`, `search`, `policy show` and `gc --repack` are unbuilt.

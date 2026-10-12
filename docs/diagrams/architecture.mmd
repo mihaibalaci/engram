@@ -1,0 +1,57 @@
+---
+title: Engram — crates, process roles and external surfaces
+---
+graph TD
+    subgraph roles["process roles"]
+        CLIBIN["engram CLI<br/>thin JSON-RPC client"]
+        MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
+        DAEMON["engramd<br/>single writer"]
+    end
+
+    subgraph crates["library crates"]
+        CORE["engram-core<br/>domain types, ULIDs, policy, errors"]
+        STORE["engram-store<br/>migrations, queries, journal, retention"]
+        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore"]
+        GRAPH["engram-graph<br/>import scan, resolve, symbols"]
+        WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
+        INTENT["engram-intent<br/>MCP tools, approval, attribution"]
+        RPC["engram-rpc<br/>wire types, UDS transport"]
+    end
+
+    subgraph surfaces["external surfaces"]
+        WT["working tree<br/>files only, never HEAD/index/stash"]
+        ODB["git object store<br/>refs/engram/*"]
+        DB["SQLite (WAL)<br/>index + journal"]
+        UI["web UI<br/>127.0.0.1 only, token-authenticated"]
+    end
+
+    CLIBIN --> CORE
+    CLIBIN --> INTENT
+    CLIBIN --> RPC
+
+    MCPBIN --> INTENT
+    MCPBIN -. "JSON-RPC over UDS" .-> DAEMON
+    CLIBIN -. "JSON-RPC over UDS" .-> DAEMON
+
+    DAEMON --> CORE
+    DAEMON --> STORE
+    DAEMON --> GIT
+    DAEMON --> GRAPH
+    DAEMON --> WATCH
+    DAEMON --> INTENT
+    DAEMON --> RPC
+
+    STORE --> CORE
+    STORE --> GIT
+    GIT --> CORE
+    GRAPH --> CORE
+    WATCH --> CORE
+    WATCH --> GIT
+    INTENT --> CORE
+    RPC --> CORE
+
+    GIT --> ODB
+    GIT --> WT
+    WATCH --> WT
+    STORE --> DB
+    DAEMON --> UI

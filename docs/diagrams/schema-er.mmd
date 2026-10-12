@@ -1,0 +1,140 @@
+---
+title: Engram — index schema, version 4
+---
+erDiagram
+    repo ||--o{ intent : "repo_id"
+    repo ||--o{ snapshot : "repo_id"
+    repo ||--o{ burst : "repo_id"
+    repo ||--o{ file_change : "repo_id"
+    repo ||--o{ restore : "repo_id"
+    repo ||--o{ worktree_cache : "repo_id"
+    repo ||--o{ journal : "repo_id"
+    repo ||--o{ adapter_cursor : "repo_id"
+    repo ||--o{ agent_notice : "repo_id"
+    repo ||--o{ file_import : "repo_id"
+    repo ||--o{ file_import_scan : "repo_id"
+
+    intent ||--o{ burst : "intent_id"
+    intent }o--o| snapshot : "before_snapshot_id (no FK)"
+    burst ||--o{ file_change : "burst_id"
+    burst }o--o| burst : "continues_burst_id"
+    burst }o--o| snapshot : "snapshot_id, before_snapshot_id"
+    snapshot ||--o{ snapshot_omission : "snapshot_id"
+    snapshot ||--o{ restore : "target_snapshot_id, pre_restore_snapshot_id"
+    restore ||--o{ restore_op : "restore_id"
+    restore }o--o| restore : "undoes_restore_id"
+
+    meta {
+        TEXT key PK
+        TEXT value
+    }
+    repo {
+        TEXT id PK
+        TEXT root_path
+        TEXT git_dir
+        TEXT common_dir
+        TEXT policy_json
+        TEXT policy_hash
+    }
+    intent {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT title
+        TEXT attribution
+        INTEGER confidence
+        TEXT before_snapshot_id "restore --before resolves this"
+    }
+    snapshot {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT commit_sha
+        TEXT tree_sha
+        TEXT ref_name "refs/engram/snapshot/ULID"
+        TEXT kind
+        TEXT fidelity
+        INTEGER pinned
+    }
+    snapshot_omission {
+        TEXT snapshot_id PK, FK
+        TEXT path PK
+        TEXT reason
+    }
+    burst {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT intent_id FK
+        TEXT snapshot_id FK
+        TEXT before_snapshot_id FK
+        TEXT continues_burst_id FK
+        TEXT close_reason
+    }
+    file_change {
+        TEXT burst_id PK, FK
+        TEXT path PK
+        TEXT repo_id FK
+        TEXT change
+        TEXT origin "editor_save vs fs_write"
+    }
+    journal {
+        INTEGER seq PK
+        TEXT repo_id FK
+        TEXT event
+    }
+    restore {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT target_snapshot_id FK
+        TEXT pre_restore_snapshot_id FK "NOT NULL: restores are always undoable"
+        TEXT undoes_restore_id FK "what makes redo possible"
+        TEXT state
+        TEXT requester "cli, extension, hook, mcp"
+    }
+    restore_op {
+        TEXT restore_id PK, FK
+        INTEGER seq PK
+        TEXT path "the undo scope"
+        TEXT op
+    }
+    worktree_cache {
+        TEXT repo_id PK, FK
+        TEXT path PK
+        TEXT blob_sha
+        TEXT entry_kind "declared, never written"
+    }
+    adapter_cursor {
+        TEXT adapter PK
+        TEXT source_path PK
+        TEXT repo_id FK
+        INTEGER byte_offset
+        TEXT head_checksum "hash plus its own prefix length"
+    }
+    intent_fts {
+        TEXT title "FTS5; engram search not built"
+        TEXT body
+    }
+    agent_notice {
+        TEXT id PK
+        TEXT repo_id FK
+        TEXT kind "restore, undo, redo, gc"
+        TEXT subject_id
+        TEXT message
+        TEXT payload_json
+        INTEGER delivery_count "repeats until acked, capped at 3"
+        INTEGER acknowledged_at
+    }
+    file_import {
+        TEXT repo_id PK, FK
+        TEXT from_path PK
+        TEXT to_path PK
+        TEXT lang "rust, python, typescript, go"
+        TEXT how "relative, module_decl, rooted, package"
+        INTEGER confidence
+        TEXT symbols "migration 0004; NULL means cannot tell"
+    }
+    file_import_scan {
+        TEXT repo_id PK, FK
+        TEXT path PK
+        TEXT lang
+        TEXT blob_sha "unchanged blob needs no rescan"
+        INTEGER edges
+    }
