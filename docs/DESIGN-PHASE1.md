@@ -443,6 +443,36 @@ Three decisions worth recording:
   imports drop from 276 to 73 (the remainder being `std`, `gix`, `serde` and friends, correctly
   absent).
 
+#### Symbol-level narrowing
+
+File-level edges over-warn. A restore of `api.rs` flags every file importing it, but an importer
+using `V` is unaffected when the restore only changes `W`. On a confirmation dialog in front of
+a destructive operation that is not cosmetic: it is how people learn to click through the warning
+that matters.
+
+So each edge records the symbol names the importer brings in (migration 0004), each reverted file
+is diffed symbol-by-symbol between the pre-image and the target, and the warning keeps only the
+importers that use something the restore actually changes — naming it.
+
+Change detection hashes a **block** per symbol rather than comparing name sets, because editing
+the body of `fn thing()` leaves the name exactly where it was while changing everything an
+importer depends on. Comments and string contents are stripped first, so churn in either cannot
+register, and hashing ignores whitespace so a reformat is not a semantic change.
+
+Three things it refuses to narrow, and each is a case where an absent symbol set means "cannot
+tell" rather than "nothing used": an edge with no recorded symbols (a glob, a namespace import,
+any Go package import), a reverted file from which no symbols could be extracted (macros,
+generated code), and an unreadable blob. **Being unable to refine must never look like being able
+to clear**, so every one of those keeps the whole-file warning.
+
+Measured on this workspace: 194 edges, 178 of them carrying symbol names, so 92% are narrowable.
+
+**Explicitly not built:** a general call graph, call-site analysis, type resolution, C4 views, or
+an explorable architecture map. The tools that do call graphs well validate against compiler
+output, and competing there from here would be years behind on the part hardest to be right
+about — the CodeSee bet this document already warns against. What is here is the one narrow
+question Engram is uniquely placed to ask: *what does a path-scoped restore strand?*
+
 **Every co-change rendering says "changed together", never "depends on"**, and only an import
 edge licenses the stronger word. Engram parses no code beyond import statements and will not
 pretend otherwise, for the same reason attribution carries a confidence instead of asserting

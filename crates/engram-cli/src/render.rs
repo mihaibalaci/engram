@@ -273,7 +273,22 @@ fn warn_coupled(coupled: &[Coupled]) {
     for c in notable.iter().take(10) {
         // The basis is stated per file, because the two are different claims. An import is
         // something the code says; co-change is something the history suggests.
-        let basis = if c.is_dependency() {
+        let basis = if !c.changed_symbols.is_empty() {
+            // The sharpest claim available: this file uses a symbol the restore changes.
+            let first = c.changed_symbols.first().map_or("", String::as_str);
+            let more = if c.changed_symbols.len() > 1 {
+                format!(" +{}", c.changed_symbols.len() - 1)
+            } else {
+                String::new()
+            };
+            // A `path:symbol` hit names the symbol. A bare path means the importer's own names
+            // could not be determined — a glob, or a `mod` declaration — so the honest
+            // phrasing is about the file, not an invented symbol name.
+            match first.split_once(':') {
+                Some((_, symbol)) => format!("uses {symbol}{more}, which this changes"),
+                None => format!("includes {}{more}, which this changes", short_path(first)),
+            }
+        } else if c.is_dependency() {
             let what = c.imports.first().map_or("", String::as_str);
             let more = if c.imports.len() > 1 {
                 format!(" +{}", c.imports.len() - 1)
@@ -291,8 +306,18 @@ fn warn_coupled(coupled: &[Coupled]) {
     }
 
     let imports = notable.iter().filter(|c| c.is_dependency()).count();
+    let narrowed = notable
+        .iter()
+        .filter(|c| !c.changed_symbols.is_empty())
+        .count();
     println!();
-    if imports > 0 {
+    if narrowed > 0 {
+        println!(
+            "{narrowed} of those use a symbol this restore changes. Files that import the same \
+             file"
+        );
+        println!("but only use symbols it leaves alone have already been left out.");
+    } else if imports > 0 {
         println!(
             "{imports} of those import a file being reverted — that is what the code says, not a \
              guess."

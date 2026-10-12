@@ -146,6 +146,7 @@ pub fn scan_tree(
                 lang: e.lang.as_str().to_owned(),
                 how: e.how.as_str().to_owned(),
                 confidence: e.how.confidence(),
+                symbols: e.symbols.into_iter().collect(),
             })
             .collect();
 

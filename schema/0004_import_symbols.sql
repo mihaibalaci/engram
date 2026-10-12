@@ -1,0 +1,21 @@
+-- ---------------------------------------------------------------------------
+-- 0004 — the symbols an import brings in.
+--
+-- File-level edges over-warn. A restore of `api.rs` flags every file that
+-- imports it, but an importer that uses `V` is unaffected when the restore only
+-- changes `W`. Noise on a confirmation dialog in front of a destructive
+-- operation is not cosmetic: it is how people learn to click through the
+-- warning that matters.
+--
+-- So each edge records which names the importing file actually brings in.
+-- Intersected with the symbols a restore changes, the warning narrows to the
+-- files genuinely affected.
+--
+-- NULL and the empty string both mean **"could not tell"**, never "none". A
+-- glob import, a namespace import, a bare module import and every Go package
+-- import land here, and a reader must keep the whole-file warning rather than
+-- concluding that no symbol is used. Being unable to refine must never look like
+-- being able to clear.
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE file_import ADD COLUMN symbols TEXT;

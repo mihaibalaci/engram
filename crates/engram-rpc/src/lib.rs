@@ -349,6 +349,18 @@ pub struct Coupled {
     /// so a precise match and a package-directory one are distinguishable.
     #[serde(default)]
     pub import_how: Option<String>,
+    /// Symbol names this file brings in from the change set.
+    ///
+    /// Empty means **"could not tell"** — a glob or namespace import — not "none".
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    /// The specific `path:symbol` pairs this restore would change that this file uses.
+    ///
+    /// Populated only when symbol narrowing succeeded. Empty alongside a non-empty `imports`
+    /// means the warning is file-level, either because nothing could be determined or because
+    /// the restore predates the scan.
+    #[serde(default)]
+    pub changed_symbols: Vec<String>,
 }
 
 impl Coupled {

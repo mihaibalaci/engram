@@ -1222,11 +1222,14 @@ impl Engine {
         // Only meaningful when the restore is scoped. A whole-worktree restore has no outside,
         // so every coupling is already inside the change set and reporting them would be
         // noise on the one operation where the user has least need of it.
-        let coupled = if filter.is_partial() {
+        let mut coupled = if filter.is_partial() {
             self.coupled_outside(&w, &touched, None)?
         } else {
             Vec::new()
         };
+        if !coupled.is_empty() {
+            self.narrow_by_symbol(&w, pre.tree, target, &touched, &mut coupled);
+        }
 
         let omissions = self.omissions_for(&target_id)?;
         Ok(PlanResult {
@@ -1302,26 +1305,32 @@ impl Engine {
 
         // Grouped by importing file: one file may reference several paths in the change set,
         // and naming them all is what makes the warning actionable.
-        let mut by_file: std::collections::BTreeMap<String, (Vec<String>, String, u8)> =
-            std::collections::BTreeMap::new();
+        let mut by_file: std::collections::BTreeMap<
+            String,
+            (Vec<String>, String, u8, Vec<String>),
+        > = std::collections::BTreeMap::new();
         for e in edges {
-            let slot = by_file
-                .entry(e.from)
-                .or_insert_with(|| (Vec::new(), e.how.clone(), e.confidence));
+            let slot = by_file.entry(e.from).or_insert_with(|| {
+                (Vec::new(), e.how.clone(), e.confidence, Vec::new())
+            });
             slot.0.push(e.to);
             if e.confidence > slot.2 {
                 slot.1 = e.how;
                 slot.2 = e.confidence;
             }
+            slot.3.extend(e.symbols);
         }
 
-        for (path, (mut targets, how, confidence)) in by_file {
+        for (path, (mut targets, how, confidence, mut symbols)) in by_file {
             targets.sort();
             targets.dedup();
+            symbols.sort();
+            symbols.dedup();
             match out.iter_mut().find(|c| c.path == path) {
                 Some(existing) => {
                     existing.imports = targets;
                     existing.import_how = Some(how);
+                    existing.symbols = symbols;
                     // An import is evidence the co-change numbers cannot supply, so a file
                     // that was only weakly correlated is promoted once it turns out to
                     // actually reference the change set.
@@ -1342,6 +1351,8 @@ impl Engine {
                     risk: if confidence >= 85 { "high" } else { "medium" }.to_owned(),
                     imports: targets,
                     import_how: Some(how),
+                    symbols,
+                    changed_symbols: Vec::new(),
                 }),
             }
         }
@@ -1356,6 +1367,130 @@ impl Engine {
         });
         out.truncate(limit as usize);
         Ok(())
+    }
+
+    /// Drop importers that use none of the symbols this restore would change.
+    ///
+    /// # What this is for
+    ///
+    /// File-level edges over-warn. A restore of `api.rs` flags every file importing it, but an
+    /// importer that uses `V` is unaffected when the restore only changes `W`. On a
+    /// confirmation dialog in front of a destructive operation that noise is not cosmetic — it
+    /// is how people learn to click through the warning that matters.
+    ///
+    /// # Where it refuses to narrow
+    ///
+    /// Three cases keep the whole-file warning, and each is a case where an absent symbol set
+    /// means "cannot tell" rather than "nothing used":
+    ///
+    /// - the edge records no symbols (a glob, a namespace import, a Go package import);
+    /// - symbol extraction found nothing in the reverted file (macros, generated code, a
+    ///   language construct this does not model);
+    /// - either side's blob could not be read.
+    ///
+    /// Being unable to refine must never look like being able to clear, so every failure here
+    /// leaves the warning exactly as the file-level pass raised it. Co-change-only entries are
+    /// untouched: they never claimed a symbol relationship to narrow.
+    fn narrow_by_symbol(
+        &self,
+        w: &Arc<Watched>,
+        from_tree: gix::ObjectId,
+        to_tree: gix::ObjectId,
+        reverted: &[String],
+        coupled: &mut Vec<engram_rpc::Coupled>,
+    ) {
+        let Ok(worktree) = w.open_worktree() else {
+            return;
+        };
+        let Ok(before) = engram_git::tree_files(&worktree, from_tree) else {
+            return;
+        };
+        let Ok(after) = engram_git::tree_files(&worktree, to_tree) else {
+            return;
+        };
+        let find = |files: &[(String, gix::ObjectId)], p: &str| {
+            files.iter().find(|(q, _)| q == p).map(|(_, o)| *o)
+        };
+
+        // Which symbols the restore disturbs, per reverted file.
+        //
+        // A **present key means the file could be analysed**, and its set may legitimately be
+        // empty — that is "nothing changed", which clears the warning. An **absent key means we
+        // could not tell**, which keeps it. Collapsing those two into one empty map was a bug:
+        // a whitespace-only reformat changes no symbol, and treating that as "cannot tell"
+        // warned about every importer in the repository after a `cargo fmt`.
+        let mut changed: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        for path in reverted {
+            let Some(lang) = engram_graph::Lang::of(path) else {
+                continue;
+            };
+            let read = |oid: Option<gix::ObjectId>| -> Option<String> {
+                let oid = oid?;
+                let bytes = engram_git::read_blob(&worktree, oid).ok()?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            };
+            // A file added or deleted by the restore has one side missing, and an empty string
+            // is the right stand-in: every symbol on the other side reads as changed.
+            let old = read(find(&before, path)).unwrap_or_default();
+            let new = read(find(&after, path)).unwrap_or_default();
+
+            // Analysable only if at least one side yielded symbols. Neither side yielding any
+            // means macros, generated code or a construct this does not model, and refusing to
+            // narrow is the honest outcome.
+            if engram_graph::symbol_blocks(lang, &old).is_empty()
+                && engram_graph::symbol_blocks(lang, &new).is_empty()
+            {
+                continue;
+            }
+            changed.insert(path.clone(), engram_graph::changed_symbols(lang, &old, &new));
+        }
+        if changed.is_empty() {
+            return;
+        }
+
+        coupled.retain_mut(|c| {
+            if c.imports.is_empty() {
+                // Co-change only. It never claimed a symbol relationship, so there is nothing
+                // to narrow and nothing to drop.
+                return true;
+            }
+            // Only the targets whose symbols we could actually determine take part. One
+            // unanalysable target keeps the whole edge.
+            let mut analysable = false;
+            let mut hit: Vec<String> = Vec::new();
+            for target in &c.imports {
+                match changed.get(target) {
+                    Some(names) => {
+                        analysable = true;
+                        if c.symbols.is_empty() {
+                            // The importer's own names are unknown — a glob, or a `mod`
+                            // declaration that includes the whole file. Any *actual* change
+                            // counts, but no change still clears: pushing unconditionally here
+                            // meant a reformat kept warning about every module declaration.
+                            if !names.is_empty() {
+                                hit.push(target.clone());
+                            }
+                        } else {
+                            for s in &c.symbols {
+                                if names.contains(s) {
+                                    hit.push(format!("{target}:{s}"));
+                                }
+                            }
+                        }
+                    }
+                    None => return true,
+                }
+            }
+            if !analysable {
+                return true;
+            }
+            if hit.is_empty() {
+                return false;
+            }
+            c.changed_symbols = hit;
+            true
+        });
     }
 
     fn blast_radius(
@@ -2140,6 +2275,8 @@ fn coupled_from(c: engram_store::Coupling) -> engram_rpc::Coupled {
         risk,
         imports: Vec::new(),
         import_how: None,
+        symbols: Vec::new(),
+        changed_symbols: Vec::new(),
     }
 }
 

@@ -41,11 +41,13 @@
 
 pub mod resolve;
 pub mod scan;
+pub mod symbols;
 
 use std::collections::BTreeSet;
 
 pub use resolve::{FileSet, resolve};
 pub use scan::{Import, imports};
+pub use symbols::{changed_symbols, defined, imported_names, symbol_blocks};
 
 /// Languages with an import scanner.
 ///
@@ -152,6 +154,12 @@ pub struct Edge {
     pub to: String,
     pub lang: Lang,
     pub how: How,
+    /// Symbol names the importing file brings in from `to`, when they can be told.
+    ///
+    /// **Empty means "cannot tell".** See [`scan::Import::names`]: a glob or namespace import
+    /// reaches everything, so a caller must keep the whole-file warning rather than concluding
+    /// that no symbol is used.
+    pub symbols: BTreeSet<String>,
 }
 
 /// Every edge out of one file.
@@ -164,7 +172,15 @@ pub fn edges_from(path: &str, source: &str, files: &FileSet) -> Vec<Edge> {
     let Some(lang) = Lang::of(path) else {
         return Vec::new();
     };
-    let mut out = BTreeSet::new();
+
+    // Keyed on the path pair, not on the whole edge. A file may import the same target from
+    // several statements — `import { a } from './x'` and `import { b } from './x'` — and those
+    // are one dependency whose symbol set is the union. Deduplicating on the full edge instead
+    // left near-duplicates differing only in `symbols`, which is both wrong and would store two
+    // rows for one relationship.
+    let mut merged: std::collections::BTreeMap<(String, String), (How, BTreeSet<String>)> =
+        std::collections::BTreeMap::new();
+
     for import in imports(lang, source) {
         for (to, how) in resolve(lang, path, &import, files) {
             // Self-edges are noise: a file re-exporting from itself, or a resolver landing back
@@ -172,15 +188,28 @@ pub fn edges_from(path: &str, source: &str, files: &FileSet) -> Vec<Edge> {
             if to == path {
                 continue;
             }
-            out.insert(Edge {
-                from: path.to_owned(),
-                to,
-                lang,
-                how,
-            });
+            let slot = merged
+                .entry((path.to_owned(), to))
+                .or_insert_with(|| (how, BTreeSet::new()));
+            // The strongest resolution wins: one statement resolving relatively is better
+            // evidence than another reaching the same file through a package directory.
+            if how.confidence() > slot.0.confidence() {
+                slot.0 = how;
+            }
+            slot.1.extend(import.names.iter().cloned());
         }
     }
-    out.into_iter().collect()
+
+    merged
+        .into_iter()
+        .map(|((from, to), (how, symbols))| Edge {
+            from,
+            to,
+            lang,
+            how,
+            symbols,
+        })
+        .collect()
 }
 
 #[cfg(test)]

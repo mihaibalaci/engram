@@ -1198,13 +1198,16 @@ fn a_scoped_restore_says_which_files_import_what_it_reverts() {
         "--repo", &repo_s, "restore", &snap, "--paths", "src/api.rs", "--dry-run",
     ]);
     assert!(text.contains("src/client.rs"), "{text}");
+    // The basis has to be stated rather than left as a bare warning. Either phrasing is
+    // correct depending on whether symbol narrowing could refine it — here `V` changes and
+    // client.rs uses `V`, so the sharper message is the expected one.
     assert!(
-        text.contains("imports"),
-        "the basis has to be stated, not left as a bare warning: {text}"
+        text.contains("uses V") || text.contains("imports"),
+        "the basis has to be stated: {text}"
     );
     assert!(
-        text.contains("what the code says"),
-        "an import is a different claim from a correlation and must read as one: {text}"
+        text.contains("what the code says") || text.contains("symbol this restore changes"),
+        "a code-derived claim must read as one, not as a correlation: {text}"
     );
 }
 
@@ -1281,4 +1284,217 @@ fn an_unresolvable_import_never_becomes_an_edge() {
         assert!(!found, "{target} does not exist and must not appear");
         let _ = ok;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Symbol-level narrowing (phase 3, scoped).
+//
+// File-level edges over-warn: a restore of `api.rs` flags every file importing it, even one
+// that uses a symbol the restore leaves alone. These tests check that the warning narrows to
+// the files genuinely affected, and — more importantly — that it refuses to narrow whenever
+// the symbols cannot be determined. Being unable to refine must never look like being able to
+// clear.
+// ---------------------------------------------------------------------------
+
+/// A crate with two independent symbols and one importer of each.
+fn two_symbol_repo(h: &Harness) {
+    h.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("src/lib.rs", "pub mod api;\npub mod uses_v;\npub mod uses_w;\n");
+    h.write(
+        "src/api.rs",
+        "pub fn v() -> u32 {\n    1\n}\n\npub fn w() -> u32 {\n    2\n}\n",
+    );
+    h.write("src/uses_v.rs", "use crate::api::v;\npub fn go() -> u32 { v() }\n");
+    h.write("src/uses_w.rs", "use crate::api::w;\npub fn go() -> u32 { w() }\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+}
+
+#[test]
+fn an_importer_that_uses_an_unchanged_symbol_is_left_out() {
+    // The whole point of the narrowing. Both files import api.rs, but the restore only touches
+    // `v`, so only `uses_v.rs` is affected.
+    let h = Harness::new();
+    two_symbol_repo(&h);
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    assert!(
+        wait_for_importers(&h, &repo_s, "src/api.rs", 3),
+        "lib.rs plus both importers should resolve"
+    );
+
+    let snap = h.json(&["--repo", &repo_s, "checkpoint", "-m", "pre"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Change only `v`. `w` is left byte-identical.
+    let before = snapshot_count_for(&h, &repo_s);
+    h.write(
+        "src/api.rs",
+        "pub fn v() -> u32 {\n    999\n}\n\npub fn w() -> u32 {\n    2\n}\n",
+    );
+    assert!(h.poll(|h| snapshot_count_for(h, &repo_s) > before));
+
+    let plan = &h.json(&[
+        "--repo", &repo_s, "restore", &snap, "--paths", "src/api.rs", "--dry-run",
+    ])["plan"];
+    let coupled = plan["coupled"].as_array().unwrap();
+    let named: Vec<&str> = coupled
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+
+    assert!(
+        named.contains(&"src/uses_v.rs"),
+        "uses_v.rs uses the symbol this restore changes: {plan}"
+    );
+    assert!(
+        !named.contains(&"src/uses_w.rs"),
+        "uses_w.rs only uses `w`, which this restore leaves alone: {named:?}"
+    );
+
+    // And the narrowing is reported as such, naming the symbol.
+    let v = coupled
+        .iter()
+        .find(|c| c["path"] == "src/uses_v.rs")
+        .unwrap();
+    let changed = v["changed_symbols"].as_array().unwrap();
+    assert!(
+        changed.iter().any(|s| s.as_str().is_some_and(|s| s.ends_with(":v"))),
+        "the specific symbol should be named: {changed:?}"
+    );
+
+    let text = h.ok(&[
+        "--repo", &repo_s, "restore", &snap, "--paths", "src/api.rs", "--dry-run",
+    ]);
+    assert!(text.contains("uses v"), "{text}");
+    assert!(
+        text.contains("have already been left out"),
+        "the user should know the list was narrowed: {text}"
+    );
+}
+
+#[test]
+fn a_glob_import_is_never_narrowed_away() {
+    // A glob reaches every symbol, so nothing can be ruled out. This is the case where an
+    // absent symbol set means "cannot tell" and the warning must survive intact.
+    let h = Harness::new();
+    h.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("src/lib.rs", "pub mod api;\npub mod globbed;\n");
+    h.write(
+        "src/api.rs",
+        "pub fn v() -> u32 {\n    1\n}\n\npub fn w() -> u32 {\n    2\n}\n",
+    );
+    h.write("src/globbed.rs", "use crate::api::*;\npub fn go() -> u32 { w() }\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    assert!(wait_for_importers(&h, &repo_s, "src/api.rs", 2), "imports never scanned");
+
+    let snap = h.json(&["--repo", &repo_s, "checkpoint", "-m", "pre"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = snapshot_count_for(&h, &repo_s);
+    h.write(
+        "src/api.rs",
+        "pub fn v() -> u32 {\n    999\n}\n\npub fn w() -> u32 {\n    2\n}\n",
+    );
+    assert!(h.poll(|h| snapshot_count_for(h, &repo_s) > before));
+
+    let plan = &h.json(&[
+        "--repo", &repo_s, "restore", &snap, "--paths", "src/api.rs", "--dry-run",
+    ])["plan"];
+    let named: Vec<&str> = plan["coupled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert!(
+        named.contains(&"src/globbed.rs"),
+        "a glob import reaches everything and must not be cleared: {plan}"
+    );
+}
+
+#[test]
+fn a_file_with_no_extractable_symbols_keeps_its_whole_file_warning() {
+    // Generated code, macro-heavy files, constructs this does not model. Finding no symbols
+    // means "cannot refine", and the file-level warning has to survive.
+    let h = Harness::new();
+    h.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("src/lib.rs", "pub mod generated;\npub mod user;\n");
+    h.write("src/generated.rs", "macro_rules_output! { alpha }\n");
+    h.write("src/user.rs", "use crate::generated::Thing;\npub fn go() {}\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    assert!(
+        wait_for_importers(&h, &repo_s, "src/generated.rs", 1),
+        "imports never scanned"
+    );
+
+    let snap = h.json(&["--repo", &repo_s, "checkpoint", "-m", "pre"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = snapshot_count_for(&h, &repo_s);
+    h.write("src/generated.rs", "macro_rules_output! { beta }\n");
+    assert!(h.poll(|h| snapshot_count_for(h, &repo_s) > before));
+
+    let plan = &h.json(&[
+        "--repo", &repo_s, "restore", &snap, "--paths", "src/generated.rs", "--dry-run",
+    ])["plan"];
+    let named: Vec<&str> = plan["coupled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert!(
+        named.contains(&"src/user.rs") || named.contains(&"src/lib.rs"),
+        "no extractable symbols means no narrowing, so the warning stands: {plan}"
+    );
+}
+
+#[test]
+fn a_whitespace_only_change_narrows_everything_away() {
+    // Reformatting changes no symbol, so no importer is affected. If this reported warnings,
+    // one `cargo fmt` would make the feature cry wolf across the whole repository.
+    let h = Harness::new();
+    two_symbol_repo(&h);
+    let repo_s = h.path().to_str().unwrap().to_owned();
+    assert!(wait_for_importers(&h, &repo_s, "src/api.rs", 3), "imports never scanned");
+
+    let snap = h.json(&["--repo", &repo_s, "checkpoint", "-m", "pre"])["snapshot"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = snapshot_count_for(&h, &repo_s);
+    // Same symbols, different layout.
+    h.write(
+        "src/api.rs",
+        "pub fn v() -> u32 { 1 }\n\n\npub fn w() -> u32 { 2 }\n",
+    );
+    assert!(h.poll(|h| snapshot_count_for(h, &repo_s) > before));
+
+    let plan = &h.json(&[
+        "--repo", &repo_s, "restore", &snap, "--paths", "src/api.rs", "--dry-run",
+    ])["plan"];
+    let importers: Vec<&str> = plan["coupled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["imports"].as_array().is_some_and(|i| !i.is_empty()))
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert!(
+        importers.is_empty(),
+        "a reformat changes no symbol, so no importer is affected: {importers:?}"
+    );
 }

@@ -23,6 +23,11 @@ pub struct ImportEdge {
     pub lang: String,
     pub how: String,
     pub confidence: u8,
+    /// Symbol names the importing file brings in from `to`.
+    ///
+    /// Empty means **"could not tell"**, never "none": a glob or namespace import reaches
+    /// everything, so a caller narrowing by symbol must keep the whole-file warning.
+    pub symbols: Vec<String>,
 }
 
 /// How much of a repository has been scanned.
@@ -56,10 +61,17 @@ pub fn replace_for_file(
     {
         let mut stmt = tx.prepare(
             "INSERT OR REPLACE INTO file_import(repo_id, from_path, to_path, lang, how,
-                                                confidence, scanned_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                                confidence, symbols, scanned_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for e in edges {
+            // NULL rather than an empty string when nothing could be told, so the two cases
+            // are distinguishable in the database as well as in the type.
+            let symbols = if e.symbols.is_empty() {
+                None
+            } else {
+                Some(e.symbols.join(","))
+            };
             stmt.execute(params![
                 repo,
                 e.from,
@@ -67,6 +79,7 @@ pub fn replace_for_file(
                 e.lang,
                 e.how,
                 i64::from(e.confidence),
+                symbols,
                 now
             ])?;
         }
@@ -141,7 +154,7 @@ pub fn importers_of(
     crate::cochange::load_scope(conn, targets)?;
 
     let mut stmt = conn.prepare(
-        "SELECT from_path, to_path, lang, how, confidence
+        "SELECT from_path, to_path, lang, how, confidence, symbols
            FROM file_import
           WHERE repo_id = ?1
             AND to_path IN (SELECT path FROM blast_scope)
@@ -157,6 +170,10 @@ pub fn importers_of(
                 lang: r.get(2)?,
                 how: r.get(3)?,
                 confidence: u8::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                symbols: r
+                    .get::<_, Option<String>>(5)?
+                    .map(|s| s.split(',').map(str::to_owned).collect())
+                    .unwrap_or_default(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -208,6 +225,7 @@ mod tests {
             lang: "rust".to_owned(),
             how: how.to_owned(),
             confidence,
+            symbols: vec![],
         }
     }
 

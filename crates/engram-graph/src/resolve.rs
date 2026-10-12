@@ -322,10 +322,27 @@ fn rust(from: &str, import: &Import, files: &FileSet) -> Vec<(String, How)> {
         }
         // A sibling crate in the same workspace. This is where most of a Rust workspace's real
         // coupling lives, and it is only resolvable because the caller read the manifests —
-        // same standing as Go's module line. An external crate has no entry and is dropped.
+        // same standing as Go's module line.
         name => match files.crate_root_of(name) {
             Some(root) => (root.to_owned(), &segments[1..]),
-            None => return Vec::new(),
+            // Otherwise a bare path may still name a *local* module: `use ids::SnapshotId` is
+            // valid at a crate root and is the idiomatic form there, so skipping it lost the
+            // symbol names on exactly the edges most worth narrowing. An external crate falls
+            // through the same branch and resolves to nothing, because no file matches it.
+            None => {
+                for base in [module_dir(from), crate_root(from, files).unwrap_or_default()] {
+                    for take in (1..=segments.len()).rev() {
+                        let candidate = format!("{base}/{}", segments[..take].join("/"));
+                        let Some(candidate) = normalise(&candidate) else {
+                            continue;
+                        };
+                        if let Some(hit) = try_file(&candidate, Lang::Rust, files, &["mod"]) {
+                            return vec![(hit, How::Rooted)];
+                        }
+                    }
+                }
+                return Vec::new();
+            }
         },
     };
 
@@ -457,6 +474,7 @@ mod tests {
         Import {
             spec: spec.to_owned(),
             module_decl: false,
+            names: BTreeSet::new(),
         }
     }
 
@@ -464,6 +482,7 @@ mod tests {
         Import {
             spec: spec.to_owned(),
             module_decl: true,
+            names: BTreeSet::new(),
         }
     }
 

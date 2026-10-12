@@ -29,6 +29,12 @@ pub struct Import {
     /// True for a Rust `mod` declaration, which names a file directly rather than a path to
     /// resolve. Kept separate because it is the highest-confidence form in the language.
     pub module_decl: bool,
+    /// Symbol names this statement brings into scope, when they can be told.
+    ///
+    /// **Empty means "cannot tell", never "none".** A glob, a namespace import, a bare module
+    /// import and a Go package import all leave this empty, and a caller narrowing a warning by
+    /// symbol must treat empty as "keep the warning" rather than "nothing is used".
+    pub names: std::collections::BTreeSet<String>,
 }
 
 impl Import {
@@ -36,6 +42,7 @@ impl Import {
         Self {
             spec: s.into(),
             module_decl: false,
+            names: std::collections::BTreeSet::new(),
         }
     }
 
@@ -43,8 +50,38 @@ impl Import {
         Self {
             spec: s.into(),
             module_decl: true,
+            names: std::collections::BTreeSet::new(),
         }
     }
+
+    /// Attach the symbol names this statement brings in.
+    fn naming(mut self, names: std::collections::BTreeSet<String>) -> Self {
+        self.names = names;
+        self
+    }
+}
+
+/// Comments and string contents removed, line structure preserved.
+///
+/// Shared with [`crate::symbols`]: a commented-out declaration must not read as defined, for
+/// exactly the reason a commented-out import must not read as imported. One stripper, so the
+/// two cannot drift apart.
+#[must_use]
+pub fn strip_for_symbols(lang: Lang, source: &str) -> String {
+    strip_noise(lang, source)
+}
+
+/// The leaf paths of a Rust `use`, with braced groups expanded.
+///
+/// Exposed so symbol extraction can take the last segment of each leaf without re-implementing
+/// brace expansion, which is the fiddly part.
+#[must_use]
+pub fn rust_use_leaves(line: &str) -> Vec<String> {
+    let l = line.trim();
+    let Some(rest) = strip_vis(l).strip_prefix("use ") else {
+        return Vec::new();
+    };
+    expand_braces(rest.trim().trim_end_matches(';').trim())
 }
 
 /// Every import specifier in `source`.
@@ -282,9 +319,13 @@ fn rust(lines: &[String]) -> Vec<Import> {
         // `crate::a::b` and `crate::c` rather than one unresolvable blob.
         for path in expand_braces(body) {
             let path = path.trim();
-            if !path.is_empty() {
-                out.push(Import::spec(path));
+            if path.is_empty() {
+                continue;
             }
+            // The leaf's own last segment, not the whole statement's: `use crate::{a::X, b::Y}`
+            // must not tell the edge into `a` that it uses `Y`.
+            let names = crate::symbols::imported_names(Lang::Rust, &format!("use {path};"));
+            out.push(Import::spec(path).naming(names));
         }
     }
     out
@@ -388,7 +429,8 @@ fn python(lines: &[String]) -> Vec<Import> {
             if module.is_empty() {
                 continue;
             }
-            out.push(Import::spec(module));
+            let names = crate::symbols::imported_names(Lang::Python, l);
+            out.push(Import::spec(module).naming(names.clone()));
 
             // Each imported *name* may itself be a submodule: `from . import models` depends on
             // `models.py`, not merely on the package's `__init__.py`. Both candidates are
@@ -414,6 +456,8 @@ fn python(lines: &[String]) -> Vec<Import> {
                 } else {
                     format!("{module}.{name}")
                 };
+                // A submodule candidate: the dependency is the module file itself, so no
+                // symbol narrowing applies to it.
                 out.push(Import::spec(joined));
             }
             continue;
@@ -452,7 +496,8 @@ fn typescript(lines: &[String]) -> Vec<Import> {
                 l.strip_prefix("import").and_then(first_quoted)
             })
         {
-            out.push(Import::spec(spec));
+            let names = crate::symbols::imported_names(Lang::TypeScript, l);
+            out.push(Import::spec(spec).naming(names));
         }
         // `require('x')` and dynamic `import('x')`, anywhere in the line.
         let mut hay = l;
