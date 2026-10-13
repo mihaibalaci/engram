@@ -252,6 +252,144 @@ fn a_database_from_an_earlier_version_upgrades_in_place() {
         .unwrap();
 }
 
+/// One column of a table, as SQLite reports it.
+struct ColumnInfo {
+    ty: String,
+    notnull: bool,
+    default: Option<String>,
+}
+
+fn column_info(conn: &Connection, table: &str, column: &str) -> ColumnInfo {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap();
+    let rows: Vec<(String, ColumnInfo)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                ColumnInfo {
+                    ty: r.get(2)?,
+                    notnull: r.get::<_, i64>(3)? == 1,
+                    default: r.get(4)?,
+                },
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    rows.into_iter()
+        .find(|(name, _)| name == column)
+        .unwrap_or_else(|| panic!("{table} has no column {column}"))
+        .1
+}
+
+/// The memo's provenance columns, asserted as declared rather than as used.
+///
+/// Both carry their meaning in the declaration. `scanner NOT NULL DEFAULT 0` is what makes every
+/// row an upgrade inherits older than any `SCANNER_VERSION` this build ships, so the first full
+/// scan after the upgrade re-derives all of them exactly once; a nullable column or a different
+/// default would silently skip them, which is the defect migration 0005 exists to fix.
+/// `derived_seq NOT NULL DEFAULT 0` is the fence between the burst path and the spawned full
+/// pass: 0 predates every pass, which is exactly right for back-filled rows.
+#[test]
+fn the_scan_provenance_columns_are_declared_as_the_memo_and_the_fence_need_them() {
+    let store = Store::open_in_memory().unwrap();
+
+    for column in ["scanner", "derived_seq"] {
+        let info = column_info(store.conn(), "file_import_scan", column);
+        assert_eq!(info.ty, "INTEGER", "{column} must be INTEGER");
+        assert!(info.notnull, "{column} must be NOT NULL");
+        assert_eq!(
+            info.default.as_deref(),
+            Some("0"),
+            "{column} must default to 0, so a row from before migration 0005 reads as older \
+             than anything this build writes"
+        );
+    }
+}
+
+/// A database at version 4 — the shape every current deployment is in — upgrades in place, and
+/// its existing derivations are back-filled as *older* rather than as current.
+///
+/// This is the one fixture NIT 9 asked for and §6.3's upgrade test: the rows must survive, and
+/// they must come out of the migration stale, because a row claiming the current scanner version
+/// without having been derived by it is stale-but-confident data, the one state the design makes
+/// unrepresentable.
+#[test]
+fn a_database_at_version_four_upgrades_in_place_and_back_fills_the_scanner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engram.db");
+
+    let repo = RepoId::new();
+    {
+        let conn = Connection::open(&path).unwrap();
+        for m in engram_store::MIGRATIONS
+            .iter()
+            .take_while(|m| m.version <= 4)
+        {
+            conn.execute_batch(m.sql).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version','4')
+             ON CONFLICT(key) DO UPDATE SET value='4'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO repo(id, root_path, git_dir, common_dir, policy_json, policy_hash,
+                              needs_full_scan, created_at, updated_at)
+             VALUES (?1,'/w','/w/.git','/w/.git','{}','p',0,0,0)",
+            rusqlite::params![repo],
+        )
+        .unwrap();
+        // Real derived history: one edge and the scan row that produced it.
+        conn.execute(
+            "INSERT INTO file_import(repo_id, from_path, to_path, lang, how, confidence,
+                                     scanned_at)
+             VALUES (?1,'src/a.rs','src/b.rs','rust','rooted',85,1)",
+            rusqlite::params![repo],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_import_scan(repo_id, path, lang, blob_sha, edges, scanned_at)
+             VALUES (?1,'src/a.rs','rust','blob1',1,1)",
+            rusqlite::params![repo],
+        )
+        .unwrap();
+    }
+
+    let s = Store::open_writer(&path).unwrap();
+    assert_eq!(engram_store::applied_version(s.conn()).unwrap(), 5);
+    assert_eq!(engram_store::SCHEMA_VERSION, 5);
+
+    let (scanner, seq, blob): (u32, i64, String) = s
+        .conn()
+        .query_row(
+            "SELECT scanner, derived_seq, blob_sha FROM file_import_scan WHERE path = 'src/a.rs'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(scanner, 0, "a pre-existing row must read as scanner 0");
+    assert_eq!(seq, 0, "and as predating every pass");
+    assert_eq!(blob, "blob1", "the upgrade must not lose what it had");
+
+    let edges: i64 = s
+        .conn()
+        .query_row("SELECT COUNT(*) FROM file_import", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(edges, 1, "an upgrade must not lose existing edges");
+
+    // And the work the next scan has to do is visible rather than implied: the back-filled row
+    // is exactly what `stale_scans` counts, which is what makes a view able to say "still being
+    // re-derived" instead of publishing a confident partial graph.
+    assert_eq!(
+        engram_store::imports::stale_scans(s.conn(), repo, 1).unwrap(),
+        1,
+        "the upgrade must leave the re-derivation countable"
+    );
+}
+
 #[test]
 fn refuses_a_database_from_a_newer_build() {
     let dir = tempfile::tempdir().unwrap();

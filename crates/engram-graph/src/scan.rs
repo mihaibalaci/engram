@@ -21,6 +21,17 @@
 
 use crate::Lang;
 
+/// Version of the import-extraction logic in this crate.
+///
+/// **Bump this in the same commit as any change to `scan`, `resolve` or `Lang` that can change
+/// the edges extracted from unchanged source** — a new language, a new specifier form, a fixed
+/// resolution rule, a changed confidence. A bump is what makes existing `file_import_scan` rows
+/// stale, which is what makes the next scan re-derive them. Forgetting it reintroduces the
+/// defect this constant exists for: the memo used to key on the blob SHA alone, so an upgrade
+/// that improved extraction never revisited a file whose content had not changed, and the only
+/// way to fix a user's import graph was to edit every file in it.
+pub const SCANNER_VERSION: u32 = 1;
+
 /// One import specifier, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {

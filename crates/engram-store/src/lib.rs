@@ -22,7 +22,7 @@ pub mod retention;
 
 pub use cochange::{Coupling, Neighbourhood, Options as CoChangeOptions, Risk};
 pub use error::{Error, Result};
-pub use imports::{Coverage, ImportEdge};
+pub use imports::{Coverage, ImportEdge, ScanRow, ScanState};
 pub use migrate::{MIGRATIONS, SCHEMA_VERSION, applied_version, migrate};
 pub use notices::{MAX_DELIVERIES, Notice};
 pub use open::{Store, StoreMode};

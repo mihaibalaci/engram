@@ -32,7 +32,79 @@ use std::process::ExitCode;
 
 use engram_store::Store;
 
+/// What the command line asked for.
+///
+/// `engramd` takes no options: it is spawned by the CLI and configured by `ENGRAM_STATE_DIR` and
+/// `ENGRAM_LOG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Invocation {
+    Serve,
+    Version,
+    Help,
+}
+
+const USAGE: &str = "\
+engramd — the Engram daemon. Normally started by the `engram` CLI, not by hand.
+
+Usage: engramd [--version | --help]
+
+Options:
+  -V, --version  Print version and exit
+  -h, --help     Print this message and exit
+
+Environment:
+  ENGRAM_STATE_DIR  Directory holding engram.db, the socket and the lock
+  ENGRAM_LOG        Tracing filter (default: info)
+";
+
+/// Parse argv strictly. **The program name is not included**: the one call site is
+/// `parse_args(std::env::args().skip(1))`, the first statement in `main()`, so an empty iterator
+/// is the normal invocation.
+///
+/// Strict because the alternative is what shipped: `main()` never looked at `std::env::args()` at
+/// all, so unknown arguments were ignored and the daemon booted against the default state
+/// directory — which once meant `engramd --version` opened a live index and applied a migration to
+/// it. An argument we do not understand means the caller wanted something we are not doing, and
+/// the only safe answer is to do nothing at all.
+fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Invocation, String> {
+    let mut found = Invocation::Serve;
+    for (n, arg) in args.enumerate() {
+        if n > 0 {
+            return Err("engramd: expected at most one argument".to_owned());
+        }
+        found = match arg.as_str() {
+            "--version" | "-V" => Invocation::Version,
+            "--help" | "-h" => Invocation::Help,
+            other => return Err(format!("engramd: unrecognised argument: {other}")),
+        };
+    }
+    Ok(found)
+}
+
 fn main() -> ExitCode {
+    // First, before the tracing subscriber and before `Paths::resolve()`. The invariant this
+    // ordering carries: no database, state directory, socket or lock is created on any path that
+    // does not return `Invocation::Serve`. `Paths::resolve()` calls `create_dir_all`, so even
+    // `--help` would otherwise leave a mark on a machine that has never run Engram.
+    match parse_args(std::env::args().skip(1)) {
+        // Version and help are the user's requested output, so stdout. Diagnostics go to stderr,
+        // which is also where tracing goes, because a parent process may be reading stdout.
+        Ok(Invocation::Version) => {
+            println!("engramd {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(Invocation::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            eprint!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+        Ok(Invocation::Serve) => {}
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("ENGRAM_LOG")
@@ -113,5 +185,64 @@ impl Paths {
             lock: root.join(engram_rpc::LOCK_NAME),
             root,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Invocation, USAGE, parse_args};
+
+    fn parse(args: &[&str]) -> Result<Invocation, String> {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn no_arguments_is_the_normal_invocation() {
+        // The program name is skipped by the caller, so empty is what serving looks like.
+        assert_eq!(parse(&[]), Ok(Invocation::Serve));
+    }
+
+    #[test]
+    fn version_and_help_are_accepted_in_both_spellings() {
+        assert_eq!(parse(&["--version"]), Ok(Invocation::Version));
+        assert_eq!(parse(&["-V"]), Ok(Invocation::Version));
+        assert_eq!(parse(&["--help"]), Ok(Invocation::Help));
+        assert_eq!(parse(&["-h"]), Ok(Invocation::Help));
+    }
+
+    #[test]
+    fn anything_else_is_refused_rather_than_ignored() {
+        // Each of these booted a daemon against the live state directory before this parse
+        // existed. `-v` is the one that matters most: it is the typo for `-V`, and the recorded
+        // incident is the near-miss of it.
+        for arg in ["--versions", "-v", "serve", "--state-dir=/tmp", "-"] {
+            let err = parse(&[arg]).expect_err("must not be accepted");
+            assert!(
+                err.contains(arg),
+                "the diagnostic must name the argument, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_argument_is_refused_whatever_it_is() {
+        // Including when both halves are individually valid: two requests are not one.
+        for pair in [
+            ["--version", "--help"],
+            ["--help", "--help"],
+            ["--version", "extra"],
+        ] {
+            let err = parse(&pair).expect_err("must not be accepted");
+            assert!(err.contains("at most one argument"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn the_usage_text_names_the_environment_the_daemon_is_configured_by() {
+        // There are no options to document, so the usage text's whole job is pointing at the
+        // two environment variables and at the CLI that normally starts this process.
+        assert!(USAGE.contains("ENGRAM_STATE_DIR"));
+        assert!(USAGE.contains("ENGRAM_LOG"));
+        assert!(USAGE.contains("engram` CLI"));
     }
 }

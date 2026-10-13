@@ -46,7 +46,7 @@ pub mod symbols;
 use std::collections::BTreeSet;
 
 pub use resolve::{FileSet, resolve};
-pub use scan::{Import, imports};
+pub use scan::{Import, SCANNER_VERSION, imports};
 pub use symbols::{changed_symbols, defined, imported_names, symbol_blocks};
 
 /// Languages with an import scanner.

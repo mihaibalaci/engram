@@ -38,10 +38,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "import_symbols",
         sql: include_str!("../../../schema/0004_import_symbols.sql"),
     },
+    Migration {
+        version: 5,
+        name: "scan_version",
+        sql: include_str!("../../../schema/0005_scan_version.sql"),
+    },
 ];
 
 /// Schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Version recorded in the database, or 0 if the schema has never been applied.
 pub fn applied_version(conn: &Connection) -> Result<u32> {

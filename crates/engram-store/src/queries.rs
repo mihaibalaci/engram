@@ -165,6 +165,45 @@ pub fn restore_before_target(conn: &Connection, intent: IntentId) -> Result<Opti
         .flatten())
 }
 
+/// The newest snapshot recorded for a repository: the tree derived data is read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRef {
+    pub id: SnapshotId,
+    pub tree_sha: String,
+    pub commit_sha: String,
+    pub created_at: Micros,
+    pub file_count: u32,
+}
+
+/// The newest snapshot for a repository, or `None` if it has never captured one.
+///
+/// One named read instead of the same `SELECT` inline per caller, and the key comes from durable
+/// state: the latest `snapshot` row is written by the capture path, so it survives a restart, a
+/// watcher that failed to start, and a `Watched` whose in-memory tree is merely the attach
+/// boundary. `None` is a real state — a freshly initialised repository before its first capture —
+/// and never a defaulted empty answer.
+pub fn latest_snapshot(conn: &Connection, repo: RepoId) -> Result<Option<SnapshotRef>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, tree_sha, commit_sha, created_at, file_count
+               FROM snapshot
+              WHERE repo_id = ?1
+              ORDER BY created_at DESC
+              LIMIT 1",
+            params![repo],
+            |r| {
+                Ok(SnapshotRef {
+                    id: r.get(0)?,
+                    tree_sha: r.get(1)?,
+                    commit_sha: r.get(2)?,
+                    created_at: r.get(3)?,
+                    file_count: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// Paths an intent touched, with the strongest attribution observed for each.
 pub fn intent_paths(conn: &Connection, intent: IntentId) -> Result<Vec<(String, Attribution)>> {
     let mut stmt = conn.prepare_cached(

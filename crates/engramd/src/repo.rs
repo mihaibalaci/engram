@@ -40,6 +40,14 @@ pub struct Watched {
     /// Set while a restore is rewriting files, so the watcher ignores its own effects.
     suspended: AtomicBool,
     needs_rescan: AtomicBool,
+    /// Set while the one-shot full import scan is running for this repository.
+    ///
+    /// Per repository rather than per process: with two worktrees attached, a process-wide flag
+    /// would say "a scan is running" about the wrong one, and the statement a view makes from it
+    /// is scoped to a repository. A daemon killed mid-pass loses the flag but not the truth — the
+    /// rows the pass never reached are still at their old scanner version, so they are still
+    /// counted, and the next start spawns a fresh pass.
+    scan_in_progress: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -62,6 +70,7 @@ impl Watched {
             running: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             needs_rescan: AtomicBool::new(false),
+            scan_in_progress: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         }
     }
@@ -155,6 +164,16 @@ impl Watched {
 
     pub fn clear_needs_rescan(&self) {
         self.needs_rescan.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a full import scan is running for this repository right now.
+    #[must_use]
+    pub fn scan_in_progress(&self) -> bool {
+        self.scan_in_progress.load(Ordering::SeqCst)
+    }
+
+    pub fn set_scan_in_progress(&self, running: bool) {
+        self.scan_in_progress.store(running, Ordering::SeqCst);
     }
 
     pub fn stop(&self) {
@@ -328,27 +347,14 @@ impl Housekeeping {
     fn tick(&mut self, engine: &Arc<Engine>, w: &Arc<Watched>) {
         let now = std::time::Instant::now();
 
-        // The one full import scan, after the first snapshot exists to scan. Deferred to this
-        // thread rather than done during `attach`, because reading every source blob in a large
-        // repository takes seconds and attach is already the slowest moment — and because this
-        // thread can do it with the store lock released between files.
-        if self.imports_pending
-            && let Some(tree) = w.last_tree()
-        {
+        // The one full import scan, after the first snapshot exists to scan. **Spawned, not
+        // run**: this tick is at the head of the watch loop, the same thread that closes bursts,
+        // so a pass that reads every source blob in a large repository would be burst latency —
+        // and after a scanner upgrade every row in the repository is stale, so that is the
+        // normal case rather than the exceptional one. `tick`'s own cost here is a thread spawn.
+        if self.imports_pending && w.last_tree().is_some() {
             self.imports_pending = false;
-            match crate::imports::scan_tree(engine, w, tree, None) {
-                Ok(s) => tracing::info!(
-                    root = %w.root.display(),
-                    files = s.files_rescanned,
-                    edges = s.edges,
-                    "scanned imports"
-                ),
-                // Advisory data. A repository in a language with no scanner, or one that fails
-                // to read, must not stop the watcher.
-                Err(e) => {
-                    tracing::debug!(root = %w.root.display(), error = %e.message, "import scan")
-                }
-            }
+            crate::imports::spawn_full_scan(engine.clone(), w.clone());
         }
 
         if now >= self.next_adapter_sync {
@@ -437,7 +443,13 @@ fn capture_burst(engine: &Arc<Engine>, w: &Arc<Watched>, burst: &engram_watch::C
             // burst that rewrote a file to its previous contents costs nothing.
             let touched: std::collections::BTreeSet<String> = burst.paths.keys().cloned().collect();
             if touched.iter().any(|p| engram_graph::Lang::of(p).is_some())
-                && let Err(e) = crate::imports::scan_tree(engine, w, snapshot.tree, Some(&touched))
+                && let Err(e) = crate::imports::scan_tree(
+                    engine,
+                    w,
+                    snapshot.tree,
+                    Some(&touched),
+                    crate::imports::ScanMode::Incremental,
+                )
             {
                 tracing::debug!(error = %e.message, "could not refresh import edges");
             }
