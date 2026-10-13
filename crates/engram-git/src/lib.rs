@@ -47,6 +47,7 @@
 pub mod cache;
 pub mod entry;
 pub mod error;
+pub mod history;
 pub mod policy;
 pub mod refs;
 pub mod repo;
@@ -61,6 +62,7 @@ pub mod testing;
 pub use cache::{BlobCache, CachedBlob, MemoryCache, StatKey};
 pub use entry::{EntryKind, RelPath};
 pub use error::{Error, Result};
+pub use history::{CommitTouch, HistoryBounds, WALK_SLACK, Walked, walk};
 pub use policy::{CaptureAll, CapturePolicy, Decision, DenyList};
 pub use repo::Worktree;
 pub use restore::{

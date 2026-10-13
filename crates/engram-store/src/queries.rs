@@ -220,6 +220,64 @@ pub fn intent_paths(conn: &Connection, intent: IntentId) -> Result<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Store;
+    use engram_core::RepoId;
+
+    #[test]
+    fn the_latest_snapshot_is_none_before_the_first_capture_and_the_newest_row_after() {
+        // `None` is a real state — a freshly initialised repository — and the views are built on
+        // being able to tell it apart from "there is a tree and it happens to be empty".
+        let store = Store::open_in_memory().unwrap();
+        let repo = RepoId::new();
+        let other = RepoId::new();
+        for (id, root) in [(repo, "/w"), (other, "/x")] {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO repo(id, root_path, git_dir, common_dir, policy_json,
+                                      policy_hash, needs_full_scan, created_at, updated_at)
+                     VALUES (?1, ?2, '/w/.git', '/w/.git', '{}', 'p', 0, 0, 0)",
+                    params![id, root],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(latest_snapshot(store.conn(), repo).unwrap(), None);
+
+        let put = |which: RepoId, tree: &str, at: i64, files: u32| {
+            let id = SnapshotId::new();
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO snapshot(id, repo_id, commit_sha, tree_sha, ref_name, kind,
+                                          fidelity, file_count, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'burst', 'full', ?6, ?7)",
+                    params![
+                        id,
+                        which,
+                        format!("commit-{tree}"),
+                        tree,
+                        format!("refs/engram/snapshot/{id}"),
+                        files,
+                        at
+                    ],
+                )
+                .unwrap();
+            id
+        };
+
+        put(repo, "tree-old", 100, 7);
+        let newest = put(repo, "tree-new", 200, 9);
+        // A newer snapshot in a different repository must not be returned.
+        put(other, "tree-other", 300, 11);
+
+        let got = latest_snapshot(store.conn(), repo).unwrap().unwrap();
+        assert_eq!(got.id, newest);
+        assert_eq!(got.tree_sha, "tree-new");
+        assert_eq!(got.commit_sha, "commit-tree-new");
+        assert_eq!(got.created_at, Micros(200));
+        assert_eq!(got.file_count, 9);
+    }
 
     #[test]
     fn limit_is_clamped_loudly_not_silently() {

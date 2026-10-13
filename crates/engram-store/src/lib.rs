@@ -10,6 +10,7 @@
 //! shape is why an embedded engine is the right choice here rather than a constraint
 //! to route around (decision #1).
 
+pub mod churn;
 pub mod cochange;
 pub mod error;
 pub mod imports;
@@ -20,9 +21,13 @@ pub mod queries;
 pub mod restores;
 pub mod retention;
 
-pub use cochange::{Coupling, Neighbourhood, Options as CoChangeOptions, Risk};
+pub use churn::{BurstChurn, FANOUT_MAX_PAIRS, Fanout};
+pub use cochange::{
+    Coupling, Neighbourhood, Options as CoChangeOptions, Pair, PairOptions, PairSet, Risk, pairs,
+    risk_of,
+};
 pub use error::{Error, Result};
-pub use imports::{Coverage, ImportEdge, ScanRow, ScanState};
+pub use imports::{Coverage, ImportEdge, MAP_MAX_EDGES, ScanRow, ScanState};
 pub use migrate::{MIGRATIONS, SCHEMA_VERSION, applied_version, migrate};
 pub use notices::{MAX_DELIVERIES, Notice};
 pub use open::{Store, StoreMode};

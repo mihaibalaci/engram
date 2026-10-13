@@ -104,6 +104,49 @@ impl TestRepo {
         ObjectId::from_hex(out.trim().as_bytes()).expect("parse head")
     }
 
+    /// Commit everything as a named author at a fixed author date.
+    ///
+    /// **Author date and identity only.** Committer date comes from `GIT_COMMITTER_DATE`, which
+    /// [`run`] deliberately does not forward — and the history analysis is defined on author time
+    /// for exactly that reason: a dimension whose fixtures cannot express the thing being tested
+    /// is not a dimension worth having.
+    ///
+    /// `iso_date` is anything `git commit --date` accepts, including `@<unix> +0000`, which is
+    /// what a test computing a date relative to now should use.
+    ///
+    /// `--allow-empty` is deliberate: [`run`] asserts the command succeeded, so a generated
+    /// commit whose content happened not to differ would panic the fixture rather than fail a
+    /// test. A generator writing a changing byte per commit still never produces an empty
+    /// commit, so an empty one means the generator had a bug — which a test asserting the commit
+    /// count catches, instead of a panic deep inside this helper.
+    pub fn commit_all_as(
+        &self,
+        name: &str,
+        email: &str,
+        iso_date: &str,
+        message: &str,
+    ) -> ObjectId {
+        run(&self.root, &["add", "-A"]);
+        run(
+            &self.root,
+            &[
+                "-c",
+                &format!("user.name={name}"),
+                "-c",
+                &format!("user.email={email}"),
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                message,
+                "--date",
+                iso_date,
+            ],
+        );
+        let out = run(&self.root, &["rev-parse", "HEAD"]);
+        ObjectId::from_hex(out.trim().as_bytes()).expect("parse head")
+    }
+
     /// Run a git command, returning stdout. Panics on failure.
     pub fn git(&self, args: &[&str]) -> String {
         run(&self.root, args)

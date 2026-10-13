@@ -362,6 +362,78 @@ pub fn stale_scans(conn: &Connection, repo: RepoId, scanner: u32) -> Result<u32>
     )?)
 }
 
+/// Scanned-file counts per language, for the coverage statement.
+///
+/// Counts rows in the scan table rather than files in the tree, so it answers "how much did we
+/// look at" and never "how much is there" — the caller pairs it with the tree listing, and the
+/// difference between the two is the number a reader needs before trusting a map.
+pub fn scanned_languages(conn: &Connection, repo: RepoId) -> Result<BTreeMap<String, u32>> {
+    let mut stmt = conn.prepare(
+        "SELECT lang, COUNT(*) FROM file_import_scan WHERE repo_id = ?1 GROUP BY lang ORDER BY lang",
+    )?;
+    let rows = stmt
+        .query_map(params![repo], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    Ok(rows)
+}
+
+/// The architecture map's ceiling, and `limit`'s validated maximum.
+pub const MAP_MAX_EDGES: u32 = 20_000;
+
+/// Every edge in the repository, ordered for determinism.
+///
+/// `limit` guards against an unbounded response on a huge repository and is the caller's choice
+/// rather than a hidden constant. **Reaching it is reported, never silent**: the caller compares
+/// the returned length against the limit it passed and says the map was truncated, because a
+/// quietly short edge list reads as a sparsely-coupled repository.
+///
+/// Ordered by `(from_path, to_path)`, which is the primary key order, so the table's own index
+/// serves it and two requests over the same data return byte-identical lists.
+pub fn all_edges(conn: &Connection, repo: RepoId, limit: u32) -> Result<Vec<ImportEdge>> {
+    let mut stmt = conn.prepare(
+        "SELECT from_path, to_path, lang, how, confidence, symbols
+           FROM file_import
+          WHERE repo_id = ?1
+          ORDER BY from_path, to_path
+          LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![repo, limit], read_edge)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Inbound edge count per path — the dependents dimension.
+///
+/// A path with edges pointing at it is in the map; a scanned path with none is **absent here and
+/// `Some(0)` to its caller**, which is a measurement. The caller must not read an absence from
+/// this map as "not measured": that distinction comes from [`scanned_paths`], which says whether
+/// the file was looked at in the first place.
+pub fn dependents(conn: &Connection, repo: RepoId) -> Result<BTreeMap<String, u32>> {
+    let mut stmt = conn.prepare(
+        "SELECT to_path, COUNT(*) FROM file_import WHERE repo_id = ?1 GROUP BY to_path ORDER BY to_path",
+    )?;
+    let rows = stmt
+        .query_map(params![repo], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    Ok(rows)
+}
+
+/// One edge row, read the one way.
+fn read_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<ImportEdge> {
+    Ok(ImportEdge {
+        from: r.get(0)?,
+        to: r.get(1)?,
+        lang: r.get(2)?,
+        how: r.get(3)?,
+        confidence: u8::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+        symbols: r
+            .get::<_, Option<String>>(5)?
+            .map(|s| s.split(',').map(str::to_owned).collect())
+            .unwrap_or_default(),
+    })
+}
+
 /// Files that import any of `targets`, excluding files in `targets` themselves.
 ///
 /// The blast-radius query. Scoped paths are excluded because they are the ones being restored —
@@ -387,19 +459,7 @@ pub fn importers_of(
           LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![repo, limit], |r| {
-            Ok(ImportEdge {
-                from: r.get(0)?,
-                to: r.get(1)?,
-                lang: r.get(2)?,
-                how: r.get(3)?,
-                confidence: u8::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                symbols: r
-                    .get::<_, Option<String>>(5)?
-                    .map(|s| s.split(',').map(str::to_owned).collect())
-                    .unwrap_or_default(),
-            })
-        })?
+        .query_map(params![repo, limit], read_edge)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -960,5 +1020,109 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM file_import", [], |x| x.get(0))
             .unwrap();
         assert_eq!(left, 0, "the cascade must reach both import tables");
+    }
+
+    #[test]
+    fn the_whole_graph_loads_in_primary_key_order_and_reaching_the_limit_is_visible() {
+        let (s, r) = fixture();
+        put(
+            &s,
+            r,
+            "src/z.rs",
+            "z1",
+            &[edge("src/z.rs", "src/a.rs", "relative", 95)],
+        );
+        put(
+            &s,
+            r,
+            "src/a.rs",
+            "a1",
+            &[
+                edge("src/a.rs", "src/m.rs", "rooted", 85),
+                edge("src/a.rs", "src/b.rs", "package", 60),
+            ],
+        );
+
+        let all = all_edges(s.conn(), r, MAP_MAX_EDGES).unwrap();
+        let shape: Vec<(&str, &str)> = all
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("src/a.rs", "src/b.rs"),
+                ("src/a.rs", "src/m.rs"),
+                ("src/z.rs", "src/a.rs"),
+            ],
+            "ordered by (from_path, to_path), which is the index the table already has"
+        );
+        assert_eq!(all[0].how, "package");
+        assert_eq!(all[0].confidence, 60);
+
+        // Reaching the limit is the caller's to notice, by comparing against what it asked for —
+        // which is why the limit is a parameter rather than a hidden constant.
+        let page = all_edges(s.conn(), r, 2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page.len() as u32, 2, "the caller sees it reached its limit");
+    }
+
+    #[test]
+    fn dependents_counts_inbound_edges_and_omits_a_file_nothing_points_at() {
+        let (s, r) = fixture();
+        put(
+            &s,
+            r,
+            "src/a.rs",
+            "a1",
+            &[edge("src/a.rs", "src/hub.rs", "rooted", 85)],
+        );
+        put(
+            &s,
+            r,
+            "src/b.rs",
+            "b1",
+            &[edge("src/b.rs", "src/hub.rs", "relative", 95)],
+        );
+        put(&s, r, "src/leaf.rs", "l1", &[]);
+
+        let counts = dependents(s.conn(), r).unwrap();
+        assert_eq!(counts.get("src/hub.rs"), Some(&2));
+        assert_eq!(
+            counts.get("src/leaf.rs"),
+            None,
+            "absence here is zero inbound edges; whether the file was scanned at all comes from \
+             scanned_paths, which is a different question"
+        );
+        assert!(
+            scanned_paths(s.conn(), r)
+                .unwrap()
+                .contains_key("src/leaf.rs"),
+            "and the scan table is what makes that zero a measurement"
+        );
+    }
+
+    #[test]
+    fn scanned_languages_counts_rows_per_language() {
+        let (s, r) = fixture();
+        put(&s, r, "src/a.rs", "a1", &[]);
+        put(&s, r, "src/b.rs", "b1", &[]);
+        replace_for_file(
+            s.conn(),
+            r,
+            &Derivation {
+                path: "web/app.ts",
+                lang: "typescript",
+                blob_sha: "t1",
+                edges: &[],
+                scanner: NOW,
+            },
+        )
+        .unwrap();
+
+        let langs = scanned_languages(s.conn(), r).unwrap();
+        assert_eq!(langs.get("rust"), Some(&2));
+        assert_eq!(langs.get("typescript"), Some(&1));
+        assert_eq!(langs.get("java"), None);
     }
 }

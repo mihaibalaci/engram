@@ -28,22 +28,122 @@
 //! rather than losing it. Being unable to refine is never allowed to look like being able to
 //! clear.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Lang;
 
-/// Names declared at a file's top level.
+/// What kind of thing a declaration declares.
 ///
-/// A `BTreeSet` so intersections are cheap and output order is stable.
+/// **The variant set is exactly what the four matchers can produce**, which is why there is no
+/// `Method` variant (`go_def` returns early for a receiver, and a Rust method is not a top-level
+/// declaration) and no `Module` variant (`rust_def` has no `mod` branch, so a module declaration
+/// is not extracted at all). A wire token for a value nothing can emit is the same defect as a
+/// zero standing in for unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    Function,
+    Struct,
+    Enum,
+    Trait,
+    TypeAlias,
+    Const,
+    Static,
+    Union,
+    Macro,
+    Class,
+    Interface,
+    Variable,
+    /// Python's module-level binding case: `NAME = ...` could be a constant or a configured
+    /// object, and this extractor genuinely cannot tell. A real variant rather than a default, so
+    /// "cannot tell" is a value rather than a guess.
+    Unknown,
+}
+
+impl Kind {
+    /// Every kind, which is the source `--kind`'s accepted values are listed from.
+    pub const ALL: [Self; 13] = [
+        Self::Function,
+        Self::Struct,
+        Self::Enum,
+        Self::Trait,
+        Self::TypeAlias,
+        Self::Const,
+        Self::Static,
+        Self::Union,
+        Self::Macro,
+        Self::Class,
+        Self::Interface,
+        Self::Variable,
+        Self::Unknown,
+    ];
+
+    #[must_use]
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Trait => "trait",
+            Self::TypeAlias => "type_alias",
+            Self::Const => "const",
+            Self::Static => "static",
+            Self::Union => "union",
+            Self::Macro => "macro",
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::Variable => "variable",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.wire() == token)
+    }
+}
+
+/// One top-level declaration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Declaration {
+    pub name: String,
+    pub kind: Kind,
+    /// One-based line in the original source.
+    pub line: u32,
+}
+
+/// Top-level declarations with their kinds, ordered by `(line, name)`.
+///
+/// The widening [`defined`] is built on. Same matchers, same brace-depth rule, same
+/// strip-comments-and-strings pass — the only difference is that the keyword each matcher
+/// branched on is no longer thrown away.
 #[must_use]
-pub fn defined(lang: Lang, source: &str) -> BTreeSet<String> {
+pub fn declarations(lang: Lang, source: &str) -> Vec<Declaration> {
     let cleaned = crate::scan::strip_for_symbols(lang, source);
     let lines: Vec<&str> = cleaned.lines().collect();
     // `include_impl_targets = false`: an `impl` in this file does not *declare* the type. Only
     // change detection folds impls in.
-    declaration_sites(lang, &lines, false)
+    let mut out: Vec<Declaration> = declaration_sites(lang, &lines, false)
         .into_iter()
-        .map(|(_, name)| name)
+        .map(|(line, name, kind)| Declaration {
+            name,
+            kind,
+            line: u32::try_from(line + 1).unwrap_or(u32::MAX),
+        })
+        .collect();
+    out.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Names declared at a file's top level.
+///
+/// A `BTreeSet` so intersections are cheap and output order is stable. A thin wrapper over
+/// [`declarations`]: this is a widening, not a change, and every existing assertion about it
+/// holds unaltered.
+#[must_use]
+pub fn defined(lang: Lang, source: &str) -> BTreeSet<String> {
+    declarations(lang, source)
+        .into_iter()
+        .map(|d| d.name)
         .collect()
 }
 
@@ -61,7 +161,7 @@ fn declaration_sites(
     lang: Lang,
     lines: &[&str],
     include_impl_targets: bool,
-) -> Vec<(usize, String)> {
+) -> Vec<(usize, String, Kind)> {
     let mut sites = Vec::new();
     let mut depth = 0i32;
 
@@ -70,7 +170,7 @@ fn declaration_sites(
         let top_level = depth <= 0;
 
         if top_level {
-            let mut found = BTreeSet::new();
+            let mut found = BTreeMap::new();
             match lang {
                 Lang::Rust => {
                     rust_def(l, &mut found);
@@ -78,10 +178,11 @@ fn declaration_sites(
                     // attributed to whatever declaration preceded the block, so editing a
                     // method on an imported type looked like touching nothing the importer
                     // uses — a false *clear*, the one direction this must never fail in.
-                    if include_impl_targets
-                        && let Some(target) = rust_impl_target(l)
-                    {
-                        found.insert(target);
+                    if include_impl_targets && let Some(target) = rust_impl_target(l) {
+                        // An `impl` is not a declaration of the type, so the kind it carries
+                        // here is never published: `declarations` passes `false` and this entry
+                        // only ever reaches the block hashing, which discards it.
+                        found.insert(target, Kind::Unknown);
                     }
                 }
                 // Indentation is the only thing separating a module-level binding from a local
@@ -94,8 +195,8 @@ fn declaration_sites(
                 Lang::TypeScript => typescript_def(l, &mut found),
                 Lang::Go => go_def(l, &mut found),
             }
-            for name in found {
-                sites.push((i, name));
+            for (name, kind) in found {
+                sites.push((i, name, kind));
             }
         }
 
@@ -133,12 +234,11 @@ pub fn symbol_blocks(lang: Lang, source: &str) -> std::collections::BTreeMap<Str
 
     // Blocks are accumulated per name rather than overwritten: a type's `struct` declaration
     // and each of its `impl` blocks all contribute to whether that type changed.
-    let mut blocks: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
-    for (idx, (start, name)) in sites.iter().enumerate() {
+    let mut blocks: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (idx, (start, name, _kind)) in sites.iter().enumerate() {
         let end = sites
             .get(idx + 1)
-            .map_or(lines.len(), |(next, _)| (*next).max(*start + 1));
+            .map_or(lines.len(), |(next, _, _)| (*next).max(*start + 1));
         let block = lines[*start..end.min(lines.len())].join("\n");
         blocks.entry(name.clone()).or_default().push_str(&block);
     }
@@ -335,22 +435,35 @@ fn leading_ident(s: &str) -> Option<&str> {
     is_symbolish(ident).then_some(ident)
 }
 
-fn rust_def(l: &str, out: &mut BTreeSet<String>) {
+fn rust_def(l: &str, out: &mut BTreeMap<String, Kind>) {
     // Visibility only. `const`, `async` and `unsafe` are deliberately absent: `const` is both a
     // modifier (`const fn f`) and a declaration keyword (`const LIMIT: u32`), and stripping it
     // up front turned every `pub const NAME` into an unrecognised line.
-    const VIS: &[&str] = &["pub(crate) ", "pub(super) ", "pub(in crate) ", "pub ", "default "];
+    const VIS: &[&str] = &[
+        "pub(crate) ",
+        "pub(super) ",
+        "pub(in crate) ",
+        "pub ",
+        "default ",
+    ];
     let Some(rest) = after_keywords(l, VIS) else {
         return;
     };
 
-    for kw in [
-        "struct ", "enum ", "trait ", "type ", "const ", "static ", "union ", "macro_rules!",
+    for (kw, kind) in [
+        ("struct ", Kind::Struct),
+        ("enum ", Kind::Enum),
+        ("trait ", Kind::Trait),
+        ("type ", Kind::TypeAlias),
+        ("const ", Kind::Const),
+        ("static ", Kind::Static),
+        ("union ", Kind::Union),
+        ("macro_rules!", Kind::Macro),
     ] {
         if let Some(after) = rest.strip_prefix(kw)
             && let Some(name) = leading_ident(after.trim_start())
         {
-            out.insert(name.to_owned());
+            out.insert(name.to_owned(), kind);
             return;
         }
     }
@@ -372,16 +485,20 @@ fn rust_def(l: &str, out: &mut BTreeSet<String>) {
     if let Some(after) = r.strip_prefix("fn ")
         && let Some(name) = leading_ident(after.trim_start())
     {
-        out.insert(name.to_owned());
+        out.insert(name.to_owned(), Kind::Function);
     }
 }
 
-fn python_def(l: &str, out: &mut BTreeSet<String>) {
-    for kw in ["def ", "class ", "async def "] {
+fn python_def(l: &str, out: &mut BTreeMap<String, Kind>) {
+    for (kw, kind) in [
+        ("def ", Kind::Function),
+        ("class ", Kind::Class),
+        ("async def ", Kind::Function),
+    ] {
         if let Some(after) = l.strip_prefix(kw)
             && let Some(name) = leading_ident(after.trim_start())
         {
-            out.insert(name.to_owned());
+            out.insert(name.to_owned(), kind);
             return;
         }
     }
@@ -394,36 +511,43 @@ fn python_def(l: &str, out: &mut BTreeSet<String>) {
         && let Some(name) = leading_ident(lhs.trim())
         && lhs.trim() == name
     {
-        out.insert(name.to_owned());
+        // A module-level binding could be a constant or a configured object, and nothing on this
+        // line says which. `Unknown` is the honest answer.
+        out.insert(name.to_owned(), Kind::Unknown);
     }
 }
 
-fn typescript_def(l: &str, out: &mut BTreeSet<String>) {
+fn typescript_def(l: &str, out: &mut BTreeMap<String, Kind>) {
     const MODS: &[&str] = &["export ", "default ", "declare ", "abstract ", "async "];
     let Some(rest) = after_keywords(l, MODS) else {
         return;
     };
-    for kw in [
-        "function ",
-        "class ",
-        "interface ",
-        "type ",
-        "enum ",
-        "const ",
-        "let ",
-        "var ",
+    for (kw, kind) in [
+        ("function ", Kind::Function),
+        ("class ", Kind::Class),
+        ("interface ", Kind::Interface),
+        ("type ", Kind::TypeAlias),
+        ("enum ", Kind::Enum),
+        ("const ", Kind::Const),
+        ("let ", Kind::Variable),
+        ("var ", Kind::Variable),
     ] {
         if let Some(after) = rest.strip_prefix(kw)
             && let Some(name) = leading_ident(after.trim_start())
         {
-            out.insert(name.to_owned());
+            out.insert(name.to_owned(), kind);
             return;
         }
     }
 }
 
-fn go_def(l: &str, out: &mut BTreeSet<String>) {
-    for kw in ["func ", "type ", "const ", "var "] {
+fn go_def(l: &str, out: &mut BTreeMap<String, Kind>) {
+    for (kw, kind) in [
+        ("func ", Kind::Function),
+        ("type ", Kind::TypeAlias),
+        ("const ", Kind::Const),
+        ("var ", Kind::Variable),
+    ] {
         if let Some(after) = l.strip_prefix(kw) {
             let after = after.trim_start();
             // A method has a receiver: `func (s *Store) Get()`. The exported name is `Get`,
@@ -432,10 +556,29 @@ fn go_def(l: &str, out: &mut BTreeSet<String>) {
                 return;
             }
             if let Some(name) = leading_ident(after) {
-                out.insert(name.to_owned());
+                // `type X struct {` / `type X interface {` resolve further: the token after the
+                // name says which, and a bare `type X = Y` stays an alias.
+                let kind = if kw == "type " {
+                    go_type_kind(&after[name.len()..])
+                } else {
+                    kind
+                };
+                out.insert(name.to_owned(), kind);
             }
             return;
         }
+    }
+}
+
+/// What follows a Go `type X` name decides the kind.
+fn go_type_kind(after_name: &str) -> Kind {
+    let rest = after_name.trim_start().trim_start_matches('=').trim_start();
+    if rest.starts_with("struct") {
+        Kind::Struct
+    } else if rest.starts_with("interface") {
+        Kind::Interface
+    } else {
+        Kind::TypeAlias
     }
 }
 
@@ -515,7 +658,16 @@ function notExported() {}
 export default class App {}
 ";
         let got = defs(Lang::TypeScript, src);
-        for want in ["load", "VALUE", "Store", "User", "Id", "Kind", "notExported", "App"] {
+        for want in [
+            "load",
+            "VALUE",
+            "Store",
+            "User",
+            "Id",
+            "Kind",
+            "notExported",
+            "App",
+        ] {
             assert!(got.contains(&want.to_owned()), "missing {want}: {got:?}");
         }
     }
@@ -545,7 +697,8 @@ var Default = 1
     fn declarations_in_comments_and_strings_are_ignored() {
         // Same discipline as the import scanner. A commented-out function must not look
         // defined, or a restore that removes the comment reads as removing a symbol.
-        let rust = "// pub fn ghost() {}\nconst SRC: &str = \"pub fn fake() {}\";\npub fn real() {}\n";
+        let rust =
+            "// pub fn ghost() {}\nconst SRC: &str = \"pub fn fake() {}\";\npub fn real() {}\n";
         let got = defs(Lang::Rust, rust);
         assert!(got.contains(&"real".to_owned()), "{got:?}");
         assert!(!got.contains(&"ghost".to_owned()), "{got:?}");
@@ -629,6 +782,167 @@ var Default = 1
         // Go refers to package members as `pkg.Name`, so narrowing would need call sites,
         // which is out of scope. Go edges stay file-level and that is reported, not hidden.
         assert!(imported_names(Lang::Go, "\"github.com/me/proj/store\"").is_empty());
+    }
+
+    // --- kinds --------------------------------------------------------------
+
+    fn kinds(lang: Lang, src: &str) -> Vec<(String, Kind)> {
+        declarations(lang, src)
+            .into_iter()
+            .map(|d| (d.name, d.kind))
+            .collect()
+    }
+
+    #[test]
+    fn rust_kinds_come_from_the_keyword_each_matcher_already_branched_on() {
+        let src = "\
+pub fn visible() {}
+pub struct Thing { field: u8 }
+pub(crate) enum Kind { A, B }
+pub trait Doer { fn go(&self); }
+pub type Alias = u8;
+pub const LIMIT: u32 = 5;
+static GLOBAL: u8 = 0;
+pub union Both { a: u8 }
+macro_rules! shout { () => {} }
+pub async fn fetch() {}
+";
+        let got = kinds(Lang::Rust, src);
+        for want in [
+            ("visible", Kind::Function),
+            ("Thing", Kind::Struct),
+            ("Kind", Kind::Enum),
+            ("Doer", Kind::Trait),
+            ("Alias", Kind::TypeAlias),
+            ("LIMIT", Kind::Const),
+            ("GLOBAL", Kind::Static),
+            ("Both", Kind::Union),
+            ("shout", Kind::Macro),
+            ("fetch", Kind::Function),
+        ] {
+            assert!(
+                got.contains(&(want.0.to_owned(), want.1)),
+                "missing {want:?} in {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_kinds_include_the_honest_unknown() {
+        let got = kinds(
+            Lang::Python,
+            "def handler(request):\n    pass\n\nclass User:\n    pass\n\nLIMIT = 100\n",
+        );
+        assert!(
+            got.contains(&("handler".to_owned(), Kind::Function)),
+            "{got:?}"
+        );
+        assert!(got.contains(&("User".to_owned(), Kind::Class)), "{got:?}");
+        assert!(
+            got.contains(&("LIMIT".to_owned(), Kind::Unknown)),
+            "a module-level binding could be a constant or a configured object, and this \
+             extractor cannot tell: {got:?}"
+        );
+    }
+
+    #[test]
+    fn typescript_kinds_cover_its_declaration_keywords() {
+        let src = "\
+export function load() {}
+export const VALUE = 1;
+export let mutable = 2;
+export var legacy = 3;
+export class Store {}
+export interface User { id: string }
+export type Id = string;
+export enum Colour { A }
+";
+        let got = kinds(Lang::TypeScript, src);
+        for want in [
+            ("load", Kind::Function),
+            ("VALUE", Kind::Const),
+            ("mutable", Kind::Variable),
+            ("legacy", Kind::Variable),
+            ("Store", Kind::Class),
+            ("User", Kind::Interface),
+            ("Id", Kind::TypeAlias),
+            ("Colour", Kind::Enum),
+        ] {
+            assert!(
+                got.contains(&(want.0.to_owned(), want.1)),
+                "missing {want:?} in {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_type_declarations_resolve_to_what_follows_the_name() {
+        let src = "\
+package store
+
+func Get() {}
+type Store struct {}
+type Reader interface {}
+type Id = string
+const Limit = 5
+var Default = 1
+";
+        let got = kinds(Lang::Go, src);
+        for want in [
+            ("Get", Kind::Function),
+            ("Store", Kind::Struct),
+            ("Reader", Kind::Interface),
+            ("Id", Kind::TypeAlias),
+            ("Limit", Kind::Const),
+            ("Default", Kind::Variable),
+        ] {
+            assert!(
+                got.contains(&(want.0.to_owned(), want.1)),
+                "missing {want:?} in {got:?}"
+            );
+        }
+        // A receiver method is not a declaration, so there is no `Method` variant to give it.
+        assert!(!got.iter().any(|(n, _)| n == "Method"), "{got:?}");
+    }
+
+    #[test]
+    fn every_kind_round_trips_through_its_wire_token() {
+        let mut seen = BTreeSet::new();
+        for k in Kind::ALL {
+            assert_eq!(Kind::parse(k.wire()), Some(k), "{k:?}");
+            assert!(seen.insert(k.wire()), "{k:?} shares a token");
+        }
+        assert_eq!(seen.len(), 13);
+        assert_eq!(
+            Kind::parse("method"),
+            None,
+            "a method is never a declaration"
+        );
+        assert_eq!(Kind::parse("module"), None, "no matcher extracts a module");
+    }
+
+    #[test]
+    fn declarations_are_ordered_by_line_then_name() {
+        let src = "pub struct B;\npub struct A;\npub fn c() {}\n";
+        let got = declarations(Lang::Rust, src);
+        assert_eq!(
+            got.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["B", "A", "c"]
+        );
+        assert_eq!(got[0].line, 1);
+        assert_eq!(got[1].line, 2);
+        assert_eq!(got[2].line, 3);
+    }
+
+    #[test]
+    fn defined_is_exactly_the_names_declarations_reports() {
+        // The widening is a widening: `defined` must stay the name set it always was.
+        let src = "pub fn a() {}\npub struct B;\nconst C: u8 = 1;\n";
+        let names: BTreeSet<String> = declarations(Lang::Rust, src)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(defined(Lang::Rust, src), names);
     }
 
     #[test]

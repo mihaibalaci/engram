@@ -39,15 +39,33 @@
 
 #![forbid(unsafe_code)]
 
+pub mod community;
+pub mod entrypoints;
+pub mod health;
+pub mod levels;
+pub mod manifests;
 pub mod resolve;
 pub mod scan;
 pub mod symbols;
 
 use std::collections::BTreeSet;
 
+pub use community::{Communities, MAX_ITERATIONS, detect};
+pub use entrypoints::{
+    Candidate, ContentFlags, Exclusion, TIER_A_COVERAGE_MIN, Tier, TierFacts, TreeFacts,
+    exclusion_for, tier_for, tree_facts,
+};
+pub use health::{
+    Dimension, Dimensions, HOTSPOT_FACTORS, Inputs, Maxima, Score, WEIGHT_TOTAL_BP, Weights,
+    hotspot_rank, is_bulk_commit, looks_like_a_fix, score,
+};
+pub use levels::{Level, NodeId};
+pub use manifests::{Dependency, ManifestFacts, ManifestKind, ParseFailure};
 pub use resolve::{FileSet, resolve};
 pub use scan::{Import, SCANNER_VERSION, imports};
-pub use symbols::{changed_symbols, defined, imported_names, symbol_blocks};
+pub use symbols::{
+    Declaration, Kind, changed_symbols, declarations, defined, imported_names, symbol_blocks,
+};
 
 /// Languages with an import scanner.
 ///
