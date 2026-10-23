@@ -11,8 +11,10 @@
 //!   refusing to capture in the first place.
 
 use engram_rpc::{
-    AdapterResult, BlastResult, Coupled, DiffResult, DoctorResult, GcResult, IntentDetail,
-    IntentPage, NoticeList, PlanResult, PolicyResult, RepoInfo, RestoreResult, SnapshotInfo,
+    AdapterResult, ArchMapResult, BlastResult, Coupled, CouplingResult, DepsResult, Derivation,
+    DiffResult, Dimensions, DoctorResult, GcResult, GraphResult, HealthResult, IntentDetail,
+    IntentPage, Note, NoticeList, PlanResult, PolicyResult, RepoInfo, RestoreResult, SnapshotInfo,
+    SymbolsResult, ViewCoverage,
 };
 
 /// Short form of a ULID: enough to identify, short enough to retype.
@@ -39,6 +41,21 @@ pub fn ago(micros: i64) -> String {
         s if s < 86_400 => format!("{}h ago", s / 3_600),
         s => format!("{}d ago", s / 86_400),
     }
+}
+
+/// Relative time from a unix timestamp in **seconds**.
+///
+/// Two units arrive on one response and neither is inferable from the field name: Engram's own
+/// timestamps are microseconds ([`ago`]), while git author time — `TrendBucket::starts_at` — is
+/// seconds, as `engram_git::CommitTouch::authored_at` records it. Handing a seconds value to
+/// `ago` dates it to 1970 and prints the same "20749d ago" on every row, which is how this was
+/// found rather than reasoned about.
+#[must_use]
+pub fn ago_secs(secs: i64) -> String {
+    // Clamped before the multiply, not after: `ago` subtracts from the current time, and a
+    // commit date of `i64::MIN` — git metadata is whatever the committer's clock said — would
+    // overflow that subtraction rather than read oddly.
+    ago(secs.clamp(0, i64::MAX / 1_000_000) * 1_000_000)
 }
 
 pub fn intents(page: &IntentPage) {
@@ -465,7 +482,10 @@ pub fn gc(g: &GcResult) {
 
     if !g.failures.is_empty() {
         println!();
-        println!("{} ref(s) could not be deleted and were left alone:", g.failures.len());
+        println!(
+            "{} ref(s) could not be deleted and were left alone:",
+            g.failures.len()
+        );
         for f in g.failures.iter().take(10) {
             println!("  {f}");
         }
@@ -617,6 +637,912 @@ pub fn doctor(d: &DoctorResult) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The three views: Architecture, Code Health and the Knowledge Graph
+//
+// Nine renderers, and every one of them ends the same way: the response's own `notes` and its
+// `coverage` block. The honesty statements are data on the wire rather than prose in here, so
+// the terminal and the web UI say the same sentence and cannot drift apart.
+//
+// Two rules hold throughout, and both are about zeros:
+//
+// - **An absent number is never printed as a zero.** `None` on the wire means "not measured",
+//   so it renders as `—` with a legend saying so, or as the response's own absence sentence.
+//   One `unwrap_or(0)` in this section would turn an absence into a measurement, which is the
+//   single failure mode these three views exist to avoid.
+// - **An empty answer reads differently depending on the ledger.** Zero rows with
+//   `derivation.complete` is a measurement: we read everything and there is nothing. Zero rows
+//   without it is work that ran out of budget. Printing one line for both would publish the
+//   second as the first.
+// ---------------------------------------------------------------------------
+
+/// What `—` means in any table below.
+const NOT_MEASURED: &str = "— is not measured in this answer, never zero; each absence has its \
+                            reason above.";
+
+/// An optional count, in a table cell.
+fn cell(value: Option<u32>) -> String {
+    match value {
+        Some(n) => n.to_string(),
+        None => "—".to_owned(),
+    }
+}
+
+/// The same, for the percentages and the composite, which are `u8` on the wire.
+fn cell_u8(value: Option<u8>) -> String {
+    match value {
+        Some(n) => n.to_string(),
+        None => "—".to_owned(),
+    }
+}
+
+/// The hotspot sort key, which is a product of measured factors and absent when none were.
+fn cell_rank(value: Option<f64>) -> String {
+    match value {
+        Some(n) => format!("{n:.1}"),
+        None => "—".to_owned(),
+    }
+}
+
+/// Quote a value for a copyable command line, only where a shell would need it.
+///
+/// Paths, symbol names and cursors are user content, and some are not even printable: the
+/// symbols cursor is `path\u{1f}name`. A `#` in a node id starts a shell comment, so an
+/// unquoted continuation line would silently lose its own argument.
+#[must_use]
+pub fn shell_arg(value: &str) -> String {
+    let needs_quoting = value.is_empty()
+        || value.chars().any(|c| {
+            c.is_whitespace() || !c.is_ascii_graphic() || "'\"\\$`*?[]{}()<>|&;#!~".contains(c)
+        });
+    if needs_quoting {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    } else {
+        value.to_owned()
+    }
+}
+
+/// The response's honesty statements. The last thing before the coverage block, as in `blast`.
+fn notes(notes: &[Note]) {
+    if notes.is_empty() {
+        return;
+    }
+    println!();
+    for n in notes {
+        println!("{}", n.subject);
+        println!("  from        {}", n.derived_from);
+        println!("  cannot see  {}", n.blind_spot);
+    }
+}
+
+/// How much of the repository the answer above is based on.
+fn coverage(c: &ViewCoverage) {
+    println!();
+    println!(
+        "Coverage: {} of {} file(s) scanned for imports, from snapshot {} taken {}.",
+        c.files_scanned,
+        c.files_in_tree,
+        short(&c.snapshot_id),
+        ago(c.captured_at)
+    );
+    if !c.unscanned_extensions.is_empty() {
+        let list: Vec<String> = c
+            .unscanned_extensions
+            .iter()
+            .take(8)
+            .map(|e| format!("{} ({} of {} file(s))", e.ext, e.files - e.scanned, e.files))
+            .collect();
+        println!("  no import scanner for: {}", list.join(", "));
+    }
+    // The three scan fields are one condition, read together and never individually: any of
+    // them means the edge set is still being built, and an empty edge set then says nothing
+    // about dependencies.
+    if c.import_graph_incomplete() {
+        let mut why = Vec::new();
+        if c.scan_in_progress {
+            why.push("a full import scan is running".to_owned());
+        }
+        if c.scan_stale_files > 0 {
+            why.push(format!(
+                "{} file(s) were scanned by an older scanner version",
+                c.scan_stale_files
+            ));
+        }
+        if c.scan_unscanned_files > 0 {
+            why.push(format!(
+                "{} scanned-language file(s) have no scan row at all",
+                c.scan_unscanned_files
+            ));
+        }
+        println!("  the import graph is incomplete: {}.", why.join("; "));
+        println!("  An empty edge set above means \"not derived yet\", not \"no dependencies\".");
+    }
+}
+
+/// What this request managed to read, and whether that was everything it needed.
+fn derivation(d: &Derivation) {
+    println!();
+    if d.complete {
+        println!(
+            "Derivation: {} of {} file(s) this answer needed were read. Complete.",
+            d.files_read, d.files_needed
+        );
+        return;
+    }
+    println!(
+        "Derivation: {} of {} file(s) this answer needed were read. INCOMPLETE, so every count \
+         above is a lower bound.",
+        d.files_read, d.files_needed
+    );
+    if d.files_over_budget > 0 {
+        println!(
+            "  {} file(s) were not read: the budget of {} file(s) and {} ms stopped first.",
+            d.files_over_budget, d.budget_files, d.budget_ms
+        );
+    }
+    if d.files_unreadable > 0 {
+        println!("  {} file(s) could not be read:", d.files_unreadable);
+        for p in d.unreadable_paths.iter().take(10) {
+            println!("    {p}");
+        }
+        if d.unreadable_paths.len() < d.files_unreadable as usize {
+            println!(
+                "    ... and {} more, unnamed",
+                d.files_unreadable as usize - d.unreadable_paths.len()
+            );
+        }
+    }
+    println!("  Narrow the request — with --file, --symbol or --focus — to finish it.");
+}
+
+/// The one line a zero-row answer gets, which is not the same line in both cases.
+fn emptiness(complete: bool, what: &str) -> String {
+    if complete {
+        format!("No {what}. This answer read everything it needed, so that is a measurement.")
+    } else {
+        format!(
+            "No {what} — but this answer is incomplete, so that is not a finding. See the \
+             derivation line below."
+        )
+    }
+}
+
+/// Print it. A function of its own only so the sentences above can be asserted against.
+fn measured_emptiness(complete: bool, what: &str) {
+    println!("{}", emptiness(complete, what));
+}
+
+/// What health covers, and what Engram does not implement at all.
+///
+/// Both lists, always. A view that printed only the covered dimensions would let a composite of
+/// five read as a judgement of the whole.
+fn dimensions(d: &Dimensions) {
+    println!();
+    let covered: Vec<&str> = d.covered.iter().map(|x| x.name.as_str()).collect();
+    println!("Dimensions measured: {}", covered.join(", "));
+    println!("Not covered by Engram at all, and never counted as zero:");
+    for nc in &d.not_covered {
+        println!("  {:<22}  {}", nc.name, nc.reason);
+    }
+}
+
+/// The git window behind a health dimension, or the reason there is none.
+fn history_meta(h: &HealthResult) {
+    println!();
+    if let Some(reason) = &h.history_unmeasured_reason {
+        println!("History: not measured — {reason}");
+        return;
+    }
+    let Some(m) = &h.history else {
+        println!("History: this dimension walks no history, so there is no window to report.");
+        return;
+    };
+    println!(
+        "History: {} commit(s) examined over {} day(s), bounded by {}.",
+        m.commits_examined, m.window_days, m.window_follows
+    );
+    if m.cap_hit {
+        println!(
+            "  The walk stopped at its commit cap, so every count above is exact over those \
+             commits and a lower bound on the window."
+        );
+    }
+    match m.engram_observed_since {
+        Some(since) => println!(
+            "  Engram first observed a burst in this repository {}.",
+            ago(since)
+        ),
+        None => println!(
+            "  Engram has observed no burst here, so any Engram burst count is unmeasured \
+             rather than zero."
+        ),
+    }
+}
+
+/// `-- more:` — the next page, as a line that can be copied.
+fn continuation(invocation: &str, next_cursor: Option<&str>) {
+    if let Some(token) = next_cursor {
+        println!();
+        println!("-- more: {invocation} --cursor {}", shell_arg(token));
+    }
+}
+
+pub fn architecture_map(m: &ArchMapResult) {
+    println!(
+        "Import graph — {} file(s) and {} edge(s) in this answer, in {} community(ies).",
+        m.nodes.len(),
+        m.edges.len(),
+        m.communities.len()
+    );
+    if m.nodes.is_empty() && !m.communities.is_empty() {
+        println!("  (no per-file rows: --scope communities aggregates them away)");
+    }
+    println!(
+        "  edge limit       {} {}",
+        m.limit_applied,
+        if m.edges_truncated {
+            "— REACHED, so this is a partial set; raise it with --limit"
+        } else {
+            "— not reached"
+        }
+    );
+    println!(
+        "  stale edges      {} dropped: an endpoint is no longer in the snapshot tree",
+        m.edges_dropped_stale
+    );
+    println!(
+        "  grouping         {}, {} iteration(s) — {}",
+        m.detection.algorithm,
+        m.detection.iterations,
+        if m.detection.converged {
+            "converged"
+        } else {
+            "stopped at the iteration cap, so the grouping is approximate"
+        }
+    );
+
+    if !m.communities.is_empty() {
+        println!();
+        println!("Communities:");
+        println!("    id  files  internal  external  label");
+        for c in m.communities.iter().take(40) {
+            println!(
+                "  {:>4}  {:>5}  {:>8}  {:>8}  {}",
+                c.id, c.size, c.internal_edges, c.external_edges, c.label
+            );
+        }
+        if m.communities.len() > 40 {
+            println!("  ... and {} more", m.communities.len() - 40);
+        }
+    }
+
+    if !m.community_edges.is_empty() {
+        println!();
+        println!("Imports between communities, with the file edges each one stands for:");
+        for e in m.community_edges.iter().take(30) {
+            println!("  {} — {}   {} edge(s)", e.a, e.b, e.weight);
+        }
+        if m.community_edges.len() > 30 {
+            println!("  ... and {} more", m.community_edges.len() - 30);
+        }
+    }
+
+    if m.nodes.is_empty() && m.edges.is_empty() && m.communities.is_empty() {
+        println!();
+        if m.coverage.import_graph_incomplete() {
+            println!("No import edges yet, and the graph is still being derived — so this is not");
+            println!("a finding about the code. See the coverage block below.");
+        } else {
+            println!("No import edges: the scanned files were read and none of them imports");
+            println!("another file in this tree.");
+        }
+    }
+
+    if !m.nodes.is_empty() {
+        println!();
+        println!("Files — dependents and deps are repository-wide; in and out are this answer:");
+        println!("  depts  deps   in  out  comm  path");
+        for n in m.nodes.iter().take(40) {
+            println!(
+                "  {:>5}  {:>4}  {:>3}  {:>3}  {:>4}  {}",
+                cell(n.dependents),
+                cell(n.dependencies),
+                n.in_degree,
+                n.out_degree,
+                cell(n.community),
+                n.path
+            );
+        }
+        if m.nodes.len() > 40 {
+            println!("  ... and {} more", m.nodes.len() - 40);
+        }
+        println!("  {NOT_MEASURED}");
+    }
+
+    if !m.edges.is_empty() {
+        println!();
+        println!("Import edges — \"A's own import statement names B\". Not a call:");
+        for e in m.edges.iter().take(30) {
+            let names = if e.symbols_known {
+                let mut s = e
+                    .symbols
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if e.symbols.len() > 4 {
+                    s.push_str(&format!(" +{}", e.symbols.len() - 4));
+                }
+                s
+            } else {
+                "names unknown — a glob, namespace or package import".to_owned()
+            };
+            println!(
+                "  {} -> {}   {} {} {}%  {names}",
+                e.from, e.to, e.lang, e.how, e.confidence
+            );
+        }
+        if m.edges.len() > 30 {
+            println!("  ... and {} more", m.edges.len() - 30);
+        }
+    }
+
+    notes(&m.notes);
+    coverage(&m.coverage);
+}
+
+pub fn architecture_coupling(c: &CouplingResult) {
+    println!("Files that change together with no import edge between them.");
+    println!("  window           {} day(s)", c.window_days);
+    println!(
+        "  bursts           {} considered, {} ignored as bulk edits, {} outside the window",
+        c.bursts_considered, c.bursts_ignored_as_bulk, c.bursts_outside_window
+    );
+    println!(
+        "  pairs            {} before the import-edge filter, {} after it{}",
+        c.pairs_before_import_filter,
+        c.pairs.len(),
+        if c.truncated {
+            format!(", truncated at the limit of {}", c.limit_applied)
+        } else {
+            String::new()
+        }
+    );
+
+    if c.pairs.is_empty() {
+        println!();
+        // Three different facts, and collapsing them would be a lie in two of the cases.
+        if c.bursts_considered == 0 {
+            if c.bursts_ignored_as_bulk > 0 {
+                println!(
+                    "No usable edit history: all {} recorded burst(s) touched too many files at",
+                    c.bursts_ignored_as_bulk
+                );
+                println!("once to imply coupling. A formatter or a codegen run looks like that.");
+            } else {
+                println!("No usable edit history yet: no edit burst has been recorded in this");
+                println!("window, so there is no basis to say anything either way.");
+            }
+        } else {
+            println!(
+                "Nothing moved together across {} burst(s) that the import graph does not",
+                c.bursts_considered
+            );
+            println!("already explain.");
+        }
+    } else {
+        println!();
+        println!("  risk    conf   a→b   b→a  together  pair");
+        for p in c.pairs.iter().take(40) {
+            println!(
+                "  {:<6}  {:>3}%  {:>3}%  {:>3}%  {:>3} of {}/{}  {}  +  {}",
+                p.risk,
+                p.confidence,
+                p.confidence_a_to_b,
+                p.confidence_b_to_a,
+                p.support,
+                p.a_bursts,
+                p.b_bursts,
+                p.a,
+                p.b
+            );
+        }
+        if c.pairs.len() > 40 {
+            println!("  ... and {} more", c.pairs.len() - 40);
+        }
+    }
+
+    notes(&c.notes);
+    coverage(&c.coverage);
+}
+
+pub fn architecture_deps(d: &DepsResult) {
+    println!("Declared dependencies — what the manifests say, verbatim.");
+    println!(
+        "  manifests        {} read, {} unparsable",
+        d.manifests_read, d.manifests_failed
+    );
+    for f in d.failures.iter().take(10) {
+        let where_ = match f.line {
+            Some(line) => format!("line {line}"),
+            None => "no line reported".to_owned(),
+        };
+        println!("    {} ({where_}) — {}", f.manifest, f.reason);
+    }
+    if !d.references_not_followed.is_empty() {
+        println!(
+            "  not followed     {} — a manifest pointing at another file; recorded, never read",
+            d.references_not_followed.join(", ")
+        );
+    }
+
+    if d.dependencies.is_empty() {
+        println!();
+        if d.manifests_read == 0 {
+            println!("No manifest was read, so there is nothing to list. That is ignorance about");
+            println!("this tree's dependencies, not an empty dependency set.");
+        } else {
+            println!(
+                "The {} manifest(s) read declare no dependencies.",
+                d.manifests_read
+            );
+        }
+    } else {
+        println!();
+        println!("  kind       version         name");
+        for row in d.dependencies.iter().take(80) {
+            let version = match &row.version {
+                Some(v) => v.clone(),
+                None => "not stated".to_owned(),
+            };
+            println!(
+                "  {:<9}  {:<14}  {:<34}  {}",
+                row.kind, version, row.name, row.manifest
+            );
+            if row.version.is_none() || row.note.is_some() {
+                let note = match &row.note {
+                    Some(n) => format!(" · {n}"),
+                    None => String::new(),
+                };
+                println!("             version from {}{note}", row.version_source);
+            }
+        }
+        if d.dependencies.len() > 80 {
+            println!("  ... and {} more", d.dependencies.len() - 80);
+        }
+    }
+
+    notes(&d.notes);
+    coverage(&d.coverage);
+}
+
+pub fn architecture_symbols(s: &SymbolsResult, invocation: &str) {
+    println!("Declarations, and the files whose import statements name each one.");
+    println!("  limit            {}", s.limit_applied);
+
+    if s.symbols.is_empty() {
+        println!();
+        measured_emptiness(s.derivation.complete, "declarations");
+    } else {
+        println!();
+        for row in s.symbols.iter().take(60) {
+            println!(
+                "  {:<10} {:>5}  {}   ({})",
+                row.kind, row.line, row.name, row.file
+            );
+            // Empty and "could not tell" are two different answers, and the flag is the only
+            // thing that separates them.
+            if row.imported_by.is_empty() {
+                if row.importers_unknown {
+                    println!(
+                        "                    named by: could not tell — an importer of this file \
+                         uses a glob or namespace import"
+                    );
+                } else {
+                    println!("                    named by: no import statement in this tree");
+                }
+            } else {
+                let mut who = row
+                    .imported_by
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if row.imported_by.len() > 4 {
+                    who.push_str(&format!(" +{}", row.imported_by.len() - 4));
+                }
+                println!("                    named by: {who}");
+                if row.importers_unknown {
+                    println!(
+                        "                    and at least one importer's own names could not be \
+                         told, so this list is a lower bound"
+                    );
+                }
+            }
+        }
+        if s.symbols.len() > 60 {
+            println!("  ... and {} more on this page", s.symbols.len() - 60);
+        }
+    }
+
+    derivation(&s.derivation);
+    notes(&s.notes);
+    coverage(&s.coverage);
+    continuation(invocation, s.next_cursor.as_deref());
+}
+
+pub fn health_hotspots(h: &HealthResult) {
+    let Some(rows) = h.hotspots.as_deref() else {
+        println!("The daemon answered the hotspots dimension with no hotspots field. That is a");
+        println!("bug in engram rather than an empty result; please report it.");
+        notes(&h.notes);
+        coverage(&h.coverage);
+        return;
+    };
+
+    println!("Hotspots — ranked by churn × dependents × co-change fan-out, over the factors that");
+    println!("were measured for each file.");
+    println!("  limit            {}", h.limit_applied);
+    if let Some(w) = &h.weights {
+        println!(
+            "  weights          churn {}% · dependents {}% · co-change fan-out {}% · fix history \
+             {}% · ownership {}%",
+            w.churn_bp / 100,
+            w.dependents_bp / 100,
+            w.cochange_fanout_bp / 100,
+            w.fix_history_bp / 100,
+            w.ownership_bp / 100
+        );
+    }
+    if let Some(m) = &h.maxima {
+        println!(
+            "  normalised by    {} commit(s) · {} dependents · {} fan-out · {} fix(es) · {}% top \
+             author",
+            m.churn_commits, m.dependents, m.cochange_fanout, m.fix_commits, m.top_author_share
+        );
+    }
+
+    let lens = h.lens.as_deref();
+    let lens_name = lens
+        .and_then(|token| h.dimensions.covered.iter().find(|d| d.token == token))
+        .map(|d| d.name.as_str());
+    if let Some(name) = lens_name {
+        println!();
+        println!("Leading with {name}, raw and normalised to 0-100, because --lens asked for it.");
+        println!("The ordering is still rank: a lens changes which values come first, never the");
+        println!("order of the rows.");
+    }
+
+    if rows.is_empty() {
+        println!();
+        measured_emptiness(h.derivation.complete, "hotspots");
+    } else {
+        println!();
+        let lens_heading = match lens_name {
+            Some(name) => format!("{:>18}  ", format!("{name} raw/norm")),
+            None => String::new(),
+        };
+        println!(
+            "    #     rank  {lens_heading}score  churn  depts  fanout  bursts  fixes  top%  path"
+        );
+        for (i, row) in rows.iter().enumerate() {
+            let lens_cell = match lens {
+                None => String::new(),
+                Some(token) => {
+                    let part = row
+                        .score
+                        .as_ref()
+                        .and_then(|s| s.parts.iter().find(|p| p.dimension == token));
+                    let (raw, norm) = match part {
+                        Some(p) => (cell(p.raw), cell_u8(p.normalised)),
+                        None => ("—".to_owned(), "—".to_owned()),
+                    };
+                    format!("{:>18}  ", format!("{raw}/{norm}"))
+                }
+            };
+            println!(
+                "  {:>3}  {:>7}  {lens_cell}{:>5}  {:>5}  {:>5}  {:>6}  {:>6}  {:>5}  {:>4}  {}",
+                i + 1,
+                cell_rank(row.rank),
+                cell_u8(row.score.as_ref().map(|s| s.value)),
+                cell(row.churn_commits),
+                cell(row.dependents),
+                cell(row.cochange_fanout),
+                cell(row.engram_bursts),
+                cell(row.fix_commits),
+                cell_u8(row.top_author_share),
+                row.path
+            );
+            if let Some(absence) = &row.absence {
+                println!("       {absence}");
+            }
+            if let Some(score) = &row.score
+                && score.weight_available_bp < score.weight_total_bp
+            {
+                println!(
+                    "       score over {}% of the weights; unmeasured here: {}",
+                    score.weight_available_bp / 100,
+                    score.unmeasured.join(", ")
+                );
+            }
+            if row.commits_excluded_as_bulk > 0 {
+                println!(
+                    "       {} commit(s) excluded as bulk edits",
+                    row.commits_excluded_as_bulk
+                );
+            }
+        }
+        println!("  {NOT_MEASURED}");
+    }
+
+    history_meta(h);
+    dimensions(&h.dimensions);
+    derivation(&h.derivation);
+    notes(&h.notes);
+    coverage(&h.coverage);
+}
+
+pub fn health_ownership(h: &HealthResult) {
+    let Some(rows) = h.ownership.as_deref() else {
+        println!("The daemon answered the ownership dimension with no ownership field. That is a");
+        println!("bug in engram rather than an empty result; please report it.");
+        notes(&h.notes);
+        coverage(&h.coverage);
+        return;
+    };
+
+    println!("Ownership — the author distribution of each file's commits. A distribution, not a");
+    println!("judgement about who understands the code.");
+    println!("  limit            {}", h.limit_applied);
+
+    if rows.is_empty() {
+        println!();
+        measured_emptiness(h.derivation.complete, "files with attributable commits");
+    } else {
+        println!();
+        for row in rows.iter().take(40) {
+            println!("  {}", row.path);
+            if row.attributable {
+                let bus = match row.bus_factor {
+                    Some(n) => {
+                        format!("{n} (the fewest authors reaching 50% of the attributable commits)")
+                    }
+                    None => "not measured".to_owned(),
+                };
+                println!(
+                    "      {} attributable commit(s), {} excluded as bulk edits, bus factor {bus}",
+                    row.attributable_commits, row.commits_excluded_as_bulk
+                );
+                for a in row.authors.iter().take(5) {
+                    println!(
+                        "      {:>3}%  {:>4} commit(s)  {} <{}>",
+                        a.share_pct, a.commits, a.name, a.email
+                    );
+                }
+                if row.authors.len() > 5 {
+                    println!("      ... and {} more author(s)", row.authors.len() - 5);
+                }
+            } else {
+                let why = match &row.reason_unattributable {
+                    Some(reason) => reason.clone(),
+                    None => "the response did not say why".to_owned(),
+                };
+                println!("      no attributable commit — {why}");
+            }
+        }
+        if rows.len() > 40 {
+            println!("  ... and {} more file(s)", rows.len() - 40);
+        }
+    }
+
+    history_meta(h);
+    dimensions(&h.dimensions);
+    derivation(&h.derivation);
+    notes(&h.notes);
+    coverage(&h.coverage);
+}
+
+pub fn health_dead_code(h: &HealthResult) {
+    let Some(dc) = h.dead_code.as_ref() else {
+        println!("The daemon answered the dead_code dimension with no dead_code field. That is a");
+        println!("bug in engram rather than an empty result; please report it.");
+        notes(&h.notes);
+        coverage(&h.coverage);
+        return;
+    };
+
+    println!("Dead-code candidates — files with no inbound import edge, once known entry points");
+    println!("are excluded. Every row is a candidate for a person to judge, never a conclusion.");
+    println!("  limit            {}", h.limit_applied);
+    // Iterated rather than spelled out, so a tier this build does not produce is not invented
+    // here with a zero beside it.
+    let counts: Vec<String> = dc
+        .tier_counts
+        .iter()
+        .map(|(tier, n)| format!("{tier}: {n}"))
+        .collect();
+    println!(
+        "  counted by tier  {}",
+        if counts.is_empty() {
+            "none".to_owned()
+        } else {
+            counts.join(" · ")
+        }
+    );
+    if dc.entry_paths_dropped > 0 {
+        println!(
+            "  entry points     {} declared entry path(s) did not resolve to a file in this tree",
+            dc.entry_paths_dropped
+        );
+    }
+
+    if dc.candidates.is_empty() {
+        println!();
+        measured_emptiness(h.derivation.complete, "dead-code candidates");
+    } else {
+        println!();
+        for cand in dc.candidates.iter().take(60) {
+            match &cand.tier {
+                Some(tier) => println!("  tier {tier}   {}", cand.path),
+                // `null` is not a tier and must not be shown as one.
+                None => println!("  not classified in this answer   {}", cand.path),
+            }
+            println!("           {}", cand.reason);
+        }
+        if dc.candidates.len() > 60 {
+            println!("  ... and {} more candidate(s)", dc.candidates.len() - 60);
+        }
+    }
+
+    if !dc.excluded.is_empty() {
+        println!();
+        println!("Excluded as entry points ({}):", dc.excluded.len());
+        for e in dc.excluded.iter().take(30) {
+            println!("  {}  [{}]", e.path, e.rule);
+            println!("           {}", e.reason);
+        }
+        if dc.excluded.len() > 30 {
+            println!("  ... and {} more", dc.excluded.len() - 30);
+        }
+    }
+
+    history_meta(h);
+    dimensions(&h.dimensions);
+    derivation(&h.derivation);
+    notes(&h.notes);
+    coverage(&h.coverage);
+}
+
+pub fn health_trend(h: &HealthResult) {
+    let Some(t) = h.trend.as_ref() else {
+        println!("The daemon answered the trend dimension with no trend field. That is a bug in");
+        println!("engram rather than an empty result; please report it.");
+        notes(&h.notes);
+        coverage(&h.coverage);
+        return;
+    };
+
+    println!(
+        "Trend — {} bucket(s) of {} day(s), oldest first.",
+        t.bucket_count, t.bucket_days
+    );
+    println!(
+        "  commits          {} examined, against a cap of {}",
+        t.commits_examined, t.commits_cap
+    );
+
+    if t.buckets.is_empty() {
+        println!();
+        measured_emptiness(h.derivation.complete, "buckets of history");
+    } else {
+        println!();
+        println!("     starting  commits  fixes  files  bulk excluded");
+        for b in &t.buckets {
+            println!(
+                "  {:>11}  {:>7}  {:>5}  {:>5}  {:>14}",
+                ago_secs(b.starts_at),
+                b.commits,
+                b.fix_commits,
+                b.files_touched,
+                b.bulk_commits_excluded
+            );
+        }
+    }
+
+    history_meta(h);
+    dimensions(&h.dimensions);
+    derivation(&h.derivation);
+    notes(&h.notes);
+    coverage(&h.coverage);
+}
+
+pub fn graph_level(g: &GraphResult, invocation: &str) {
+    println!("Knowledge graph — the {} level.", g.level);
+    if let Some(focus) = &g.focus {
+        println!("  focus            {focus}, {} hop(s) out", g.depth);
+    }
+    println!(
+        "  this page        {} node(s), {} edge(s)",
+        g.totals.nodes_returned, g.totals.edges_returned
+    );
+    println!(
+        "  repository       {} node(s), {} edge(s) at this level",
+        g.totals.nodes_at_level, g.totals.edges_at_level
+    );
+    println!("  limit            {}", g.limit_applied);
+
+    if g.nodes.is_empty() {
+        println!();
+        match &g.derivation {
+            Some(d) => measured_emptiness(d.complete, "nodes"),
+            None => println!("No nodes at this level."),
+        }
+    } else {
+        println!();
+        println!("  degree  files  descendants  id");
+        for n in g.nodes.iter().take(50) {
+            println!(
+                "  {:>6}  {:>5}  {:>11}  {}   ({})",
+                n.degree, n.files_total, n.descendants_total, n.id, n.label
+            );
+        }
+        if g.nodes.len() > 50 {
+            println!("  ... and {} more on this page", g.nodes.len() - 50);
+        }
+        println!("  files and descendants are repository-wide, not page counts.");
+    }
+
+    if !g.edges.is_empty() {
+        println!();
+        println!("Edges — `contains` is structure; `imports` is an import statement naming the");
+        println!("other end. Engram never sees a call site, so there are no call edges here:");
+        for e in g.edges.iter().take(50) {
+            let detail = match (&e.how, e.confidence) {
+                (Some(how), Some(confidence)) => format!("  {how} {confidence}%"),
+                (Some(how), None) => format!("  {how}"),
+                (None, Some(confidence)) => format!("  {confidence}%"),
+                (None, None) => String::new(),
+            };
+            let names = if e.kind == "imports" && !e.symbols_known {
+                "  names unknown — a glob, namespace or package import".to_owned()
+            } else if !e.symbols.is_empty() {
+                format!(
+                    "  names {}",
+                    e.symbols
+                        .iter()
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "  {:<9} {} -> {}  x{}{detail}{names}",
+                e.kind, e.from, e.to, e.weight
+            );
+        }
+        if g.edges.len() > 50 {
+            println!("  ... and {} more", g.edges.len() - 50);
+        }
+    }
+
+    match &g.derivation {
+        Some(d) => derivation(d),
+        None => {
+            println!();
+            println!("This level reads no file content, so there is no derivation ledger: nothing");
+            println!("was derived, which is the honest statement rather than a ledger of zeros.");
+        }
+    }
+    notes(&g.notes);
+    coverage(&g.coverage);
+    continuation(invocation, g.next_cursor.as_deref());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +1556,59 @@ mod tests {
         assert_ne!(short(a), short(b));
         assert_eq!(short(a).len(), 8);
         assert_eq!(short("tiny"), "tiny");
+    }
+
+    #[test]
+    fn an_absent_number_never_renders_as_a_zero() {
+        // The whole discipline of these three views in one assertion: `Some(0)` is a
+        // measurement and `None` is not, so they cannot print the same glyph.
+        assert_eq!(cell(Some(0)), "0");
+        assert_eq!(cell(None), "—");
+        assert_eq!(cell_u8(Some(0)), "0");
+        assert_eq!(cell_u8(None), "—");
+        assert_eq!(cell_rank(Some(0.0)), "0.0");
+        assert_eq!(cell_rank(None), "—");
+        assert!(NOT_MEASURED.contains("never zero"));
+    }
+
+    #[test]
+    fn an_emptiness_we_measured_does_not_read_like_one_we_ran_out_of_budget_for() {
+        // The server half of this is
+        // `views::health::empty_but_complete_and_empty_but_incomplete_are_two_different_statements`.
+        // This is the renderer's half of the same obligation: zero rows twice, two sentences.
+        let looked = emptiness(true, "dead-code candidates");
+        let gave_up = emptiness(false, "dead-code candidates");
+        assert_ne!(looked, gave_up);
+        assert!(looked.contains("measurement"), "{looked}");
+        assert!(!looked.contains("incomplete"), "{looked}");
+        assert!(gave_up.contains("incomplete"), "{gave_up}");
+        assert!(!gave_up.contains("measurement"), "{gave_up}");
+    }
+
+    #[test]
+    fn a_continuation_line_quotes_what_a_shell_would_eat() {
+        // `#` opens a comment, so an unquoted `sym:` id would lose its own name; the symbols
+        // cursor carries a literal 0x1f, which is not even printable.
+        assert_eq!(shell_arg("src/a.rs"), "src/a.rs");
+        assert_eq!(shell_arg("sym:src/a.rs#work"), "'sym:src/a.rs#work'");
+        assert_eq!(shell_arg("src/a.rs\u{1f}work"), "'src/a.rs\u{1f}work'");
+        assert_eq!(shell_arg("a b"), "'a b'");
+        assert_eq!(shell_arg("it's"), "'it'\\''s'");
+        assert_eq!(shell_arg(""), "''");
+    }
+
+    #[test]
+    fn git_seconds_and_engram_microseconds_are_not_the_same_clock() {
+        // A trend bucket's `starts_at` is git author time in seconds. Handing it to `ago`
+        // dates every bucket to 1970 and prints the same "20749d ago" on all twelve, which is
+        // exactly what the first version of the trend renderer did.
+        let now_secs = engram_core::Micros::now().0 / 1_000_000;
+        assert_eq!(ago_secs(now_secs), "just now");
+        assert_eq!(ago_secs(now_secs - 7 * 86_400), "7d ago");
+        assert_ne!(ago_secs(now_secs), ago(now_secs));
+        // And it cannot panic on a hostile value.
+        let _ = ago_secs(i64::MAX);
+        let _ = ago_secs(i64::MIN);
     }
 
     #[test]

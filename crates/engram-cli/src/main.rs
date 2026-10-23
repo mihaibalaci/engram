@@ -132,6 +132,64 @@ enum Command {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    /// Structure of the code: dependency map, coupling, declared dependencies, symbols.
+    Architecture {
+        #[command(subcommand)]
+        command: ArchitectureCommand,
+    },
+    /// Triage from git history and Engram's own records, one dimension at a time.
+    Health {
+        /// Files that change most, weighted by how much depends on them. The default.
+        #[arg(long, group = "dimension")]
+        hotspots: bool,
+        /// Author distribution per file, from git commit metadata.
+        #[arg(long, group = "dimension")]
+        ownership: bool,
+        /// Files nothing in this tree imports, by confidence tier. Candidates, not verdicts.
+        #[arg(long = "dead-code", group = "dimension")]
+        dead_code: bool,
+        /// Commits, fix commits and files touched, per week.
+        #[arg(long, group = "dimension")]
+        trend: bool,
+        /// Lead with one component dimension of the composite: churn, dependents,
+        /// cochange_fanout, fix_history or ownership. `--hotspots` only; it changes which
+        /// values are shown first, never the ordering.
+        #[arg(long)]
+        lens: Option<String>,
+        /// Days of git history to consider. Default 90.
+        #[arg(long)]
+        window: Option<u32>,
+        /// Rows to return. Default 50, maximum 500; above the maximum is an error, never a
+        /// silent clamp.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// `text` (default), `dot` or `mermaid`. The graph formats apply to --hotspots only.
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// The whole graph at a chosen level: repository, modules, files or symbols.
+    Graph {
+        /// `repo`, `module`, `file` (default) or `symbol`.
+        #[arg(long, default_value = "file")]
+        level: String,
+        /// Scope to one node and its neighbourhood: `file:src/a.rs`, `mod:src`, `sym:src/a.rs#work`.
+        /// Required at the symbol level.
+        #[arg(long)]
+        focus: Option<String>,
+        /// Hops out from --focus. Default 1, maximum 4.
+        #[arg(long)]
+        depth: Option<u32>,
+        /// Nodes per page. Default 2000, maximum 5000.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Continue from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// `text` (default), `dot`, or `mermaid`.
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+
     /// Read agent session logs and ingest what they describe.
     Adapters,
     /// Restores an agent has not been told about yet.
@@ -164,6 +222,122 @@ enum Command {
 enum PolicyCommand {
     /// Why a given path is or is not captured.
     Explain { path: String },
+}
+
+#[derive(Subcommand)]
+enum ArchitectureCommand {
+    /// File dependency graph, grouped into communities.
+    Map {
+        /// `files` (default) or `communities`.
+        #[arg(long, default_value = "files")]
+        scope: String,
+        /// Maximum import edges to load. Reaching it is reported as `edges_truncated`,
+        /// never applied silently.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// `text` (default), `dot`, or `mermaid`.
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Files that change together and have no import edge between them.
+    Coupling {
+        /// Pairs to return. Default and maximum 500.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// `text` (default), `dot`, or `mermaid`.
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Declared third-party dependencies, from the manifests in the tree.
+    Deps {
+        /// `runtime`, `dev`, `build`, `optional` or `peer`.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Only this manifest.
+        #[arg(long)]
+        manifest: Option<String>,
+        /// `text` (default). `dot` and `mermaid` are refused with a reason: a declared
+        /// dependency list is a table, not a graph.
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Symbols each file defines, and which files import each name.
+    Symbols {
+        /// One of the symbol kinds: `function`, `struct`, `class`, ...
+        #[arg(long)]
+        kind: Option<String>,
+        /// Only files whose path contains this text.
+        #[arg(long)]
+        file: Option<String>,
+        /// Only this exact symbol name.
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Declarations per page. Default 500, maximum 5000.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Continue from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// `text` (default). `dot` and `mermaid` are refused with a reason: Engram has no
+        /// call edges to draw.
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+}
+
+/// What `--format` asked for.
+///
+/// Parsed once, by one function, so that every new command answers an unknown token with the
+/// same sentence `blast-radius` has always answered it with (AC-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Text,
+    Dot,
+    Mermaid,
+}
+
+fn parse_format(format: &str) -> Result<Format, ClientError> {
+    match format {
+        "text" => Ok(Format::Text),
+        "dot" => Ok(Format::Dot),
+        "mermaid" => Ok(Format::Mermaid),
+        other => Err(ClientError::Config(format!(
+            "unknown --format {other}; expected text, dot or mermaid"
+        ))),
+    }
+}
+
+/// Where the graph formats do apply, named in every refusal so the answer is actionable.
+const GRAPH_FORMATS_APPLY_TO: &str = "Graph formats apply to `architecture map`, \
+                                      `architecture coupling`, `health --hotspots`, \
+                                      `engram graph`, and `engram blast-radius`.";
+
+/// Refuse `dot`/`mermaid` for an answer that is a table, and say why rather than drawing a
+/// degenerate one-node diagram.
+fn not_a_graph(format: Format, subject: &str, because: &str) -> ClientError {
+    let token = match format {
+        Format::Dot => "dot",
+        Format::Mermaid => "mermaid",
+        Format::Text => "text",
+    };
+    ClientError::Config(format!(
+        "--format {token} is not available for {subject}: {because}\n{GRAPH_FORMATS_APPLY_TO}"
+    ))
+}
+
+/// Rebuild this invocation's own flags, so a renderer's `-- more:` line can be copied rather
+/// than reconstructed from memory.
+fn invocation(command: &str, flags: &[(&str, Option<String>)]) -> String {
+    let mut out = command.to_owned();
+    for (name, value) in flags {
+        if let Some(value) = value {
+            out.push(' ');
+            out.push_str(name);
+            out.push(' ');
+            out.push_str(&render::shell_arg(value));
+        }
+    }
+    out
 }
 
 fn main() -> std::process::ExitCode {
@@ -479,6 +653,229 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                         "unknown --format {other}; expected text, dot or mermaid"
                     )));
                 }
+            }
+        }
+        // The three views. Each arm does the same three things and nothing else: parse
+        // `--format`, build the `Call` with **every** flag the command took, and hand the
+        // response to its renderer. No validation here — the daemon owns it, so the same
+        // mistake made over HTTP and from a terminal gets the same sentence back.
+        Command::Architecture { command } => match command {
+            ArchitectureCommand::Map {
+                scope,
+                limit,
+                format,
+            } => {
+                let format = parse_format(format)?;
+                let r = c.call(Call::ArchMap {
+                    path: repo,
+                    scope: Some(scope.clone()),
+                    limit: *limit,
+                })?;
+                let Response::ArchMap(m) = &r else {
+                    return Err(ClientError::Config("unexpected reply".into()));
+                };
+                match format {
+                    Format::Dot => print!("{}", m.to_dot()),
+                    Format::Mermaid => print!("{}", m.to_mermaid()),
+                    Format::Text => emit(cli, &r, |r| {
+                        if let Response::ArchMap(m) = r {
+                            render::architecture_map(m);
+                        }
+                    }),
+                }
+            }
+            ArchitectureCommand::Coupling { limit, format } => {
+                let format = parse_format(format)?;
+                let r = c.call(Call::ArchCoupling {
+                    path: repo,
+                    limit: *limit,
+                })?;
+                let Response::ArchCoupling(p) = &r else {
+                    return Err(ClientError::Config("unexpected reply".into()));
+                };
+                match format {
+                    Format::Dot => print!("{}", p.to_dot()),
+                    Format::Mermaid => print!("{}", p.to_mermaid()),
+                    Format::Text => emit(cli, &r, |r| {
+                        if let Response::ArchCoupling(p) = r {
+                            render::architecture_coupling(p);
+                        }
+                    }),
+                }
+            }
+            ArchitectureCommand::Deps {
+                kind,
+                manifest,
+                format,
+            } => {
+                let format = parse_format(format)?;
+                if format != Format::Text {
+                    return Err(not_a_graph(
+                        format,
+                        "`architecture deps`",
+                        "this is a list of what the manifests declare, which is a table rather \
+                         than a graph. Engram resolves no dependency tree, so there are no edges \
+                         between these names to draw.",
+                    ));
+                }
+                let r = c.call(Call::ArchDeps {
+                    path: repo,
+                    kind: kind.clone(),
+                    manifest: manifest.clone(),
+                })?;
+                emit(cli, &r, |r| {
+                    if let Response::ArchDeps(d) = r {
+                        render::architecture_deps(d);
+                    }
+                });
+            }
+            ArchitectureCommand::Symbols {
+                kind,
+                file,
+                symbol,
+                limit,
+                cursor,
+                format,
+            } => {
+                let format = parse_format(format)?;
+                if format != Format::Text {
+                    return Err(not_a_graph(
+                        format,
+                        "`architecture symbols`",
+                        "this is a definition and import-name index, not a graph. Engram never \
+                         sees call sites, so there are no call edges to draw.",
+                    ));
+                }
+                let more = invocation(
+                    "engram architecture symbols",
+                    &[
+                        ("--repo", repo.clone()),
+                        ("--kind", kind.clone()),
+                        ("--file", file.clone()),
+                        ("--symbol", symbol.clone()),
+                        ("--limit", limit.map(|n| n.to_string())),
+                    ],
+                );
+                let r = c.call(Call::ArchSymbols {
+                    path: repo,
+                    kind: kind.clone(),
+                    file: file.clone(),
+                    symbol: symbol.clone(),
+                    limit: *limit,
+                    cursor: cursor.clone(),
+                })?;
+                emit(cli, &r, |r| {
+                    if let Response::ArchSymbols(s) = r {
+                        render::architecture_symbols(s, &more);
+                    }
+                });
+            }
+        },
+        Command::Health {
+            hotspots,
+            ownership,
+            dead_code,
+            trend,
+            lens,
+            window,
+            limit,
+            format,
+        } => {
+            // Zero dimension flags means `--hotspots`; two is a clap error, because the group
+            // they share is not `multiple`. The default is spelled out here rather than left to
+            // the daemon's own so the two surfaces cannot drift apart.
+            let dimension = match (*hotspots, *ownership, *dead_code, *trend) {
+                (_, true, _, _) => "ownership",
+                (_, _, true, _) => "dead_code",
+                (_, _, _, true) => "trend",
+                // `--hotspots`, and equally no dimension flag at all.
+                (true | false, ..) => "hotspots",
+            };
+            let format = parse_format(format)?;
+            if format != Format::Text && dimension != "hotspots" {
+                return Err(not_a_graph(
+                    format,
+                    &format!("--{}", dimension.replace('_', "-")),
+                    match dimension {
+                        "ownership" => {
+                            "an author distribution is a table, not a graph. --hotspots draws a \
+                             file with its dependents."
+                        }
+                        "dead_code" => {
+                            "a list of candidates is a table, not a graph — and the candidates \
+                             are the files with no import edge, so there is nothing to connect \
+                             them with."
+                        }
+                        _ => {
+                            "a series of weekly buckets is a table, not a graph. --hotspots draws \
+                             a file with its dependents."
+                        }
+                    },
+                ));
+            }
+            let r = c.call(Call::HealthReport {
+                path: repo,
+                dimension: Some(dimension.to_owned()),
+                window_days: *window,
+                lens: lens.clone(),
+                limit: *limit,
+            })?;
+            let Response::Health(h) = &r else {
+                return Err(ClientError::Config("unexpected reply".into()));
+            };
+            match format {
+                Format::Dot => print!("{}", h.to_dot()),
+                Format::Mermaid => print!("{}", h.to_mermaid()),
+                Format::Text => emit(cli, &r, |r| {
+                    if let Response::Health(h) = r {
+                        match h.dimension.as_str() {
+                            "ownership" => render::health_ownership(h),
+                            "dead_code" => render::health_dead_code(h),
+                            "trend" => render::health_trend(h),
+                            _ => render::health_hotspots(h),
+                        }
+                    }
+                }),
+            }
+        }
+        Command::Graph {
+            level,
+            focus,
+            depth,
+            limit,
+            cursor,
+            format,
+        } => {
+            let format = parse_format(format)?;
+            let more = invocation(
+                "engram graph",
+                &[
+                    ("--repo", repo.clone()),
+                    ("--level", Some(level.clone())),
+                    ("--focus", focus.clone()),
+                    ("--depth", depth.map(|n| n.to_string())),
+                    ("--limit", limit.map(|n| n.to_string())),
+                ],
+            );
+            let r = c.call(Call::GraphLevel {
+                path: repo,
+                level: Some(level.clone()),
+                focus: focus.clone(),
+                depth: *depth,
+                limit: *limit,
+                cursor: cursor.clone(),
+            })?;
+            let Response::Graph(g) = &r else {
+                return Err(ClientError::Config("unexpected reply".into()));
+            };
+            match format {
+                Format::Dot => print!("{}", g.to_dot()),
+                Format::Mermaid => print!("{}", g.to_mermaid()),
+                Format::Text => emit(cli, &r, |r| {
+                    if let Response::Graph(g) = r {
+                        render::graph_level(g, &more);
+                    }
+                }),
             }
         }
         Command::Adapters => {
