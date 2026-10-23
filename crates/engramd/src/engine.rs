@@ -75,6 +75,89 @@ pub fn internal(msg: impl std::fmt::Display) -> RpcError {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Validation for the three views
+//
+// Per-endpoint maxima, not the timeline's `MAX_PAGE_LIMIT` — these answers are shaped quite
+// differently from a page of intents. What *is* borrowed from `queries::clamp_limit` is its
+// behaviour: a limit above the maximum is an error naming the maximum, never a silent clamp,
+// because a client that asked for 10 000 and received 500 without being told has no way to know
+// its answer is a page.
+// ---------------------------------------------------------------------------
+
+pub const COUPLING_DEFAULT_LIMIT: u32 = 500;
+pub const COUPLING_MAX_LIMIT: u32 = 500;
+pub const SYMBOLS_DEFAULT_LIMIT: u32 = 500;
+pub const SYMBOLS_MAX_LIMIT: u32 = 5_000;
+pub const HEALTH_DEFAULT_LIMIT: u32 = 50;
+pub const HEALTH_MAX_LIMIT: u32 = 500;
+
+/// History window, in days.
+pub const DEFAULT_WINDOW_DAYS: u32 = 90;
+/// Ten years. Beyond this the walk's own commit cap decides the answer anyway.
+pub const MAX_WINDOW_DAYS: u32 = 3_650;
+
+/// Byte ceilings on the string arguments, so an absurd one is refused before it reaches a query.
+pub const MAX_PATH_ARG: usize = 512;
+pub const MAX_SYMBOL_ARG: usize = 256;
+pub const MAX_CURSOR_ARG: usize = 1_024;
+pub const MAX_FOCUS_ARG: usize = 1_024;
+
+/// The one sentence a malformed cursor gets, wherever it arrives from.
+pub const MALFORMED_CURSOR: &str = "malformed cursor; omit it to start from the beginning";
+
+/// Resolve a requested limit against a per-endpoint default and maximum.
+fn view_limit(requested: Option<u32>, default: u32, max: u32) -> RpcResult<u32> {
+    match requested {
+        None | Some(0) => Ok(default),
+        Some(n) if n > max => Err(invalid(format!(
+            "limit of {n} is more than the maximum of {max} for this view"
+        ))),
+        Some(n) => Ok(n),
+    }
+}
+
+/// Refuse a string argument longer than its ceiling, naming the ceiling.
+fn bounded(value: &str, max: usize, what: &str) -> RpcResult<()> {
+    if value.len() > max {
+        return Err(invalid(format!(
+            "{what} is {} bytes, more than the maximum of {max}",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_dep_kind(token: &str) -> RpcResult<engram_graph::manifests::DepKind> {
+    use engram_graph::manifests::DepKind;
+    match token {
+        "runtime" => Ok(DepKind::Runtime),
+        "dev" => Ok(DepKind::Dev),
+        "build" => Ok(DepKind::Build),
+        "optional" => Ok(DepKind::Optional),
+        "peer" => Ok(DepKind::Peer),
+        other => Err(invalid(format!(
+            "unknown dependency kind {other}: expected one of runtime, dev, build, optional, peer"
+        ))),
+    }
+}
+
+fn symbol_kind_tokens() -> String {
+    engram_graph::symbols::Kind::ALL
+        .iter()
+        .map(|k| k.wire())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn lens_tokens() -> String {
+    engram_graph::Dimension::ALL
+        .iter()
+        .map(|d| d.token())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Shared daemon state.
 pub struct Engine {
     store: Mutex<Store>,
@@ -244,6 +327,71 @@ impl Engine {
             } => self
                 .blast_radius(path.as_deref(), id.as_deref(), &paths, limit)
                 .map(Response::Blast),
+
+            // The three views. Every arm validates in its method and composes in `views::*`;
+            // none of them writes anything.
+            Call::ArchMap { path, scope, limit } => self
+                .arch_map(path.as_deref(), scope.as_deref(), limit)
+                .map(Response::ArchMap),
+            Call::ArchCoupling { path, limit } => self
+                .arch_coupling(path.as_deref(), limit)
+                .map(Response::ArchCoupling),
+            Call::ArchDeps {
+                path,
+                kind,
+                manifest,
+            } => self
+                .arch_deps(path.as_deref(), kind.as_deref(), manifest.as_deref())
+                .map(Response::ArchDeps),
+            Call::ArchSymbols {
+                path,
+                kind,
+                file,
+                symbol,
+                limit,
+                cursor,
+            } => self
+                .arch_symbols(
+                    path.as_deref(),
+                    kind.as_deref(),
+                    file.as_deref(),
+                    symbol.as_deref(),
+                    limit,
+                    cursor.as_deref(),
+                )
+                .map(Response::ArchSymbols),
+            Call::HealthReport {
+                path,
+                dimension,
+                window_days,
+                lens,
+                limit,
+            } => self
+                .health_report(
+                    path.as_deref(),
+                    dimension.as_deref(),
+                    window_days,
+                    lens.as_deref(),
+                    limit,
+                )
+                .map(|r| Response::Health(Box::new(r))),
+            Call::GraphLevel {
+                path,
+                level,
+                focus,
+                depth,
+                limit,
+                cursor,
+            } => self
+                .graph_level(
+                    path.as_deref(),
+                    level.as_deref(),
+                    focus.as_deref(),
+                    depth,
+                    limit,
+                    cursor.as_deref(),
+                )
+                .map(Response::Graph),
 
             Call::NoticeList { path, consume } => self
                 .notice_list(path.as_deref(), consume)
@@ -2157,6 +2305,258 @@ impl Engine {
         });
 
         Ok(DoctorResult { checks })
+    }
+
+    // -----------------------------------------------------------------------
+    // the three views
+    //
+    // Every method here does the same two things and nothing else: validate the request's
+    // inputs, then delegate to `views::*`. The validation lives here rather than in `http.rs`
+    // or in the CLI so that a caller making the same mistake over HTTP and from a terminal gets
+    // the same sentence back — one message, one place. No analysis is inline.
+    // -----------------------------------------------------------------------
+
+    /// `arch.map` — the import graph as a map, with community grouping.
+    pub fn arch_map(
+        &self,
+        path: Option<&str>,
+        scope: Option<&str>,
+        limit: Option<u32>,
+    ) -> RpcResult<engram_rpc::ArchMapResult> {
+        let w = self.resolve(path)?;
+        let scope = match scope {
+            None => crate::views::architecture::MapScope::Files,
+            Some("files") => crate::views::architecture::MapScope::Files,
+            Some("communities") => crate::views::architecture::MapScope::Communities,
+            Some(other) => {
+                return Err(invalid(format!(
+                    "unknown scope {other}: expected one of files, communities"
+                )));
+            }
+        };
+        let limit = view_limit(limit, engram_store::MAP_MAX_EDGES, engram_store::MAP_MAX_EDGES)?;
+        crate::views::architecture::map(self, &w, scope, limit)
+    }
+
+    /// `arch.coupling` — co-change pairs the import graph cannot explain.
+    pub fn arch_coupling(
+        &self,
+        path: Option<&str>,
+        limit: Option<u32>,
+    ) -> RpcResult<engram_rpc::CouplingResult> {
+        let w = self.resolve(path)?;
+        let limit = view_limit(limit, COUPLING_DEFAULT_LIMIT, COUPLING_MAX_LIMIT)?;
+        crate::views::architecture::coupling(self, &w, limit)
+    }
+
+    /// `arch.deps` — declared dependencies, read from the snapshot tree's manifests.
+    pub fn arch_deps(
+        &self,
+        path: Option<&str>,
+        kind: Option<&str>,
+        manifest: Option<&str>,
+    ) -> RpcResult<engram_rpc::DepsResult> {
+        let w = self.resolve(path)?;
+        let kind = match kind {
+            None => None,
+            Some(token) => Some(parse_dep_kind(token)?),
+        };
+        if let Some(manifest) = manifest {
+            bounded(manifest, MAX_PATH_ARG, "manifest")?;
+        }
+        crate::views::architecture::deps(
+            self,
+            &w,
+            &crate::views::architecture::DepsParams {
+                kind,
+                manifest: manifest.map(str::to_owned),
+            },
+        )
+    }
+
+    /// `arch.symbols` — top-level declarations per scanned file.
+    pub fn arch_symbols(
+        &self,
+        path: Option<&str>,
+        kind: Option<&str>,
+        file: Option<&str>,
+        symbol: Option<&str>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> RpcResult<engram_rpc::SymbolsResult> {
+        let w = self.resolve(path)?;
+        let kind = match kind {
+            None => None,
+            Some(token) => Some(engram_graph::symbols::Kind::parse(token).ok_or_else(|| {
+                invalid(format!(
+                    "unknown symbol kind {token}: expected one of {}",
+                    symbol_kind_tokens()
+                ))
+            })?),
+        };
+        if let Some(file) = file {
+            bounded(file, MAX_PATH_ARG, "file")?;
+        }
+        if let Some(symbol) = symbol {
+            bounded(symbol, MAX_SYMBOL_ARG, "symbol")?;
+        }
+        let cursor = match cursor {
+            None => None,
+            Some(cursor) => {
+                bounded(cursor, MAX_CURSOR_ARG, "cursor")?;
+                Some(
+                    crate::views::architecture::parse_symbol_cursor(cursor)
+                        .ok_or_else(|| invalid(MALFORMED_CURSOR))?,
+                )
+            }
+        };
+        let limit = view_limit(limit, SYMBOLS_DEFAULT_LIMIT, SYMBOLS_MAX_LIMIT)?;
+        crate::views::architecture::symbols(
+            self,
+            &w,
+            &crate::views::architecture::SymbolParams {
+                kind,
+                file: file.map(str::to_owned),
+                symbol: symbol.map(str::to_owned),
+                limit,
+                cursor,
+            },
+        )
+    }
+
+    /// `health.report` — one of the four dimensions.
+    pub fn health_report(
+        &self,
+        path: Option<&str>,
+        dimension: Option<&str>,
+        window_days: Option<u32>,
+        lens: Option<&str>,
+        limit: Option<u32>,
+    ) -> RpcResult<engram_rpc::HealthResult> {
+        use crate::views::health::{HealthDimension, HealthParams};
+
+        let w = self.resolve(path)?;
+        let dimension = match dimension {
+            None => HealthDimension::Hotspots,
+            Some(token) => HealthDimension::parse(token).ok_or_else(|| {
+                invalid(format!(
+                    "unknown dimension {token}: expected one of hotspots, ownership, dead_code, \
+                     trend"
+                ))
+            })?,
+        };
+
+        // `lens` names a component of the composite, and the hotspots dimension is the only one
+        // that publishes a composite. Quietly dropping it elsewhere would be a parameter
+        // accepted and ignored, which is a lie to the caller.
+        let lens = match lens {
+            None => None,
+            Some(token) if dimension != HealthDimension::Hotspots => {
+                return Err(invalid(format!(
+                    "lens {token} applies to the hotspots dimension only: it names a component \
+                     of the composite score, and hotspots is the only dimension that publishes \
+                     one"
+                )));
+            }
+            Some(token) => {
+                let covered = engram_graph::Dimensions::all();
+                if !covered.covers(token) {
+                    return Err(invalid(format!(
+                        "unknown lens {token}: expected one of {}",
+                        lens_tokens()
+                    )));
+                }
+                engram_graph::Dimension::parse(token)
+            }
+        };
+
+        let window_days = match window_days {
+            None | Some(0) => DEFAULT_WINDOW_DAYS,
+            Some(days) if days > MAX_WINDOW_DAYS => {
+                return Err(invalid(format!(
+                    "window of {days} days is more than the maximum of {MAX_WINDOW_DAYS}"
+                )));
+            }
+            Some(days) => days,
+        };
+        let limit = view_limit(limit, HEALTH_DEFAULT_LIMIT, HEALTH_MAX_LIMIT)?;
+
+        crate::views::health::report(
+            self,
+            &w,
+            &HealthParams {
+                dimension,
+                window_days,
+                lens,
+                limit,
+            },
+        )
+    }
+
+    /// `graph.level` — one level of the knowledge graph.
+    pub fn graph_level(
+        &self,
+        path: Option<&str>,
+        level: Option<&str>,
+        focus: Option<&str>,
+        depth: Option<u32>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> RpcResult<engram_rpc::GraphResult> {
+        use crate::views::graph::{self as graph_view, GraphParams};
+
+        let w = self.resolve(path)?;
+        let level = match level {
+            None => None,
+            Some(token) => Some(engram_graph::Level::parse(token).ok_or_else(|| {
+                invalid(format!(
+                    "unknown level {token}: expected one of repo, module, file, symbol"
+                ))
+            })?),
+        };
+        let focus = match focus {
+            None => None,
+            Some(id) => {
+                bounded(id, MAX_FOCUS_ARG, "focus")?;
+                // A malformed id names the grammar; an id that parses but matches nothing is a
+                // `NotFound` from the view, which is a different answer.
+                Some(engram_graph::NodeId::parse(id).map_err(|e| {
+                    invalid(format!("malformed node id {id}: {}", e.message()))
+                })?)
+            }
+        };
+        let depth = match depth {
+            None => graph_view::DEFAULT_DEPTH,
+            Some(depth) if depth > graph_view::MAX_DEPTH => {
+                return Err(invalid(format!(
+                    "depth {depth} is more than the maximum of {}",
+                    graph_view::MAX_DEPTH
+                )));
+            }
+            Some(depth) => depth,
+        };
+        let cursor = match cursor {
+            None => None,
+            Some(cursor) => {
+                bounded(cursor, MAX_CURSOR_ARG, "cursor")?;
+                // The cursor is the last emitted node id, so it has to be one.
+                engram_graph::NodeId::parse(cursor).map_err(|_| invalid(MALFORMED_CURSOR))?;
+                Some(cursor.to_owned())
+            }
+        };
+        let limit = view_limit(limit, graph_view::DEFAULT_LIMIT, graph_view::MAX_LIMIT)?;
+
+        graph_view::level(
+            self,
+            &w,
+            &GraphParams {
+                level,
+                focus,
+                depth,
+                limit,
+                cursor,
+            },
+        )
     }
 
     // -----------------------------------------------------------------------

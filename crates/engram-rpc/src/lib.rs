@@ -143,6 +143,58 @@ pub enum Call {
         path: Option<String>,
     },
 
+    // -------------------------------------------------------------------
+    // The three views: Architecture, Code Health, Knowledge Graph.
+    //
+    // All six are reads. They derive nothing durable, write no table and
+    // touch no worktree — see `is_mutating` and `is_destructive`, and the
+    // `GET`-only route table in `engramd::http`.
+    // -------------------------------------------------------------------
+    /// The import graph as a map, with community grouping.
+    ArchMap {
+        path: Option<String>,
+        /// `files` | `communities`.
+        scope: Option<String>,
+        limit: Option<u32>,
+    },
+    /// Co-change pairs the import graph cannot explain.
+    ArchCoupling {
+        path: Option<String>,
+        limit: Option<u32>,
+    },
+    /// Declared dependencies, read from manifest blobs in the snapshot tree.
+    ArchDeps {
+        path: Option<String>,
+        kind: Option<String>,
+        manifest: Option<String>,
+    },
+    /// Top-level declarations per scanned file, with the reverse import lookup.
+    ArchSymbols {
+        path: Option<String>,
+        kind: Option<String>,
+        file: Option<String>,
+        symbol: Option<String>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    },
+    /// One health dimension: `hotspots` | `ownership` | `dead_code` | `trend`.
+    HealthReport {
+        path: Option<String>,
+        dimension: Option<String>,
+        window_days: Option<u32>,
+        lens: Option<String>,
+        limit: Option<u32>,
+    },
+    /// One level of the knowledge graph: `repo` | `module` | `file` | `symbol`.
+    GraphLevel {
+        path: Option<String>,
+        level: Option<String>,
+        focus: Option<String>,
+        depth: Option<u32>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    },
+
     /// Notices an agent has not seen yet.
     ///
     /// `consume` distinguishes the two callers: the MCP path takes them (which counts a
@@ -189,6 +241,12 @@ impl Call {
             Self::RestoreRedo { .. } => "restore.redo",
             Self::GcRun { .. } => "gc.run",
             Self::AdapterSync { .. } => "adapter.sync",
+            Self::ArchMap { .. } => "arch.map",
+            Self::ArchCoupling { .. } => "arch.coupling",
+            Self::ArchDeps { .. } => "arch.deps",
+            Self::ArchSymbols { .. } => "arch.symbols",
+            Self::HealthReport { .. } => "health.report",
+            Self::GraphLevel { .. } => "graph.level",
             Self::NoticeList { .. } => "notice.list",
             Self::NoticeAck { .. } => "notice.ack",
             Self::PolicyExplain { .. } => "policy.explain",
@@ -220,6 +278,12 @@ impl Call {
             | Self::RestorePlan { .. }
             | Self::GcRun { .. }
             | Self::AdapterSync { .. }
+            | Self::ArchMap { .. }
+            | Self::ArchCoupling { .. }
+            | Self::ArchDeps { .. }
+            | Self::ArchSymbols { .. }
+            | Self::HealthReport { .. }
+            | Self::GraphLevel { .. }
             | Self::NoticeList { .. }
             | Self::NoticeAck { .. }
             | Self::PolicyExplain { .. }
@@ -306,6 +370,15 @@ pub enum Response {
     Adapters(AdapterResult),
     Notices(NoticeList),
     Blast(BlastResult),
+    ArchMap(ArchMapResult),
+    ArchCoupling(CouplingResult),
+    ArchDeps(DepsResult),
+    ArchSymbols(SymbolsResult),
+    /// Boxed for the same reason [`Outcome::Ok`] is: every reply would otherwise be sized for
+    /// this one, and `HealthResult` is four differently-shaped dimensions wide. `Box` is
+    /// transparent to serde, so the wire shape is unchanged.
+    Health(Box<HealthResult>),
+    Graph(GraphResult),
     Done,
 }
 
@@ -454,14 +527,56 @@ impl BlastResult {
     }
 }
 
-/// A DOT-safe quoted identifier. Paths can contain quotes and backslashes.
+/// A DOT-safe quoted identifier.
+///
+/// Repository content — a path, a symbol name, an author name — appears in DOT both as the node
+/// identifier and as its label, which is safe only if the quoting is complete. A raw newline
+/// inside a quoted token ends the statement in some readers and a raw control character makes
+/// the output unparseable, so both are handled rather than passed through (AC-38).
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-/// Mermaid label text. Quotes would close the label early and break the diagram.
+/// Mermaid label text, entity-escaped.
+///
+/// `&` is escaped **first**, or `&quot;` would itself become `&amp;quot;`. `>` is escaped because
+/// it is what breaks an injected `-->` or `]]>` out of a label and into the diagram as an edge the
+/// data does not have. `#` is escaped because it is mermaid's own entity introducer: without it a
+/// path containing `#35;` renders as `#`, so the label shows a different string than the file is
+/// called (N14, AC-38).
 fn escape(s: &str) -> String {
-    s.replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '{' => out.push_str("&#123;"),
+            '}' => out.push_str("&#125;"),
+            '|' => out.push_str("&#124;"),
+            '#' => out.push_str("&#35;"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -683,6 +798,767 @@ impl DoctorResult {
     #[must_use]
     pub fn all_ok(&self) -> bool {
         self.checks.iter().all(|c| c.ok)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Architecture, Code Health and Knowledge Graph results
+//
+// # Why every analysis type here is a mirror
+//
+// `engram-rpc` depends on `engram-core`, `serde`, `serde_json` and `thiserror`, and on nothing
+// else. Embedding `engram_graph::health::Score` or `engram_git::history::Ownership` directly
+// would need `engram-graph` here *and* `serde` there — two new `[dependencies]` entries, which
+// this task forbids. So every analysis type that is serialised has a serde-derived mirror in
+// this module, and `engramd::views::wire` owns the conversion: `engramd` is the only crate that
+// depends on both sides. The precedent is `engram_store::Coupling` -> [`Coupled`].
+//
+// Two consequences worth stating, because they are what the mirrors buy:
+//
+// - **Field names agree across each pair**, asserted mechanically by a key-set test in
+//   `engramd::views::wire`, so a rename on either side fails a test instead of silently
+//   changing the wire shape.
+// - **Enum-to-token mappings are exhaustive** in `wire.rs`, so a new analysis variant is a
+//   compile error there rather than an `"unknown"` string here.
+//
+// # Why so many `Option`s
+//
+// `None` means *not measured*. It is never a zero, and no numeric field in this section carries
+// `#[serde(default)]`: a defaulted zero is indistinguishable from a measured one, which is the
+// single failure mode these views are built to avoid. Where a number is absent, an `absence`
+// field beside it carries the rendered reason.
+// ---------------------------------------------------------------------------
+
+/// One honesty statement, attached to the number it qualifies.
+///
+/// Structured rather than prose inside a renderer, so the CLI and the UI say the same thing and
+/// a test can assert that a given subject has a statement at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Note {
+    /// What the statement is about: `co-change`, `dead-code candidates`, `ownership`, ...
+    pub subject: String,
+    /// What produced the number.
+    pub derived_from: String,
+    /// What it cannot see.
+    pub blind_spot: String,
+}
+
+/// One extension's share of the tree, and how much of it was scanned.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtensionCoverage {
+    pub ext: String,
+    pub files: u32,
+    pub scanned: u32,
+}
+
+/// How much of the repository an answer is based on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ViewCoverage {
+    pub files_in_tree: u32,
+    pub files_scanned: u32,
+    /// Extensions with no import scanner, counted. A repository that is mostly one of these
+    /// will show most of its files as dead-code candidates, and that is ignorance rather than
+    /// a finding.
+    pub unscanned_extensions: Vec<ExtensionCoverage>,
+    pub snapshot_id: String,
+    pub tree: String,
+    pub captured_at: i64,
+    /// A full import scan is running for this repository right now, so the edge set is
+    /// incomplete and an empty one must not be read as "no dependencies".
+    pub scan_in_progress: bool,
+    /// Files whose edges were derived by an older scanner version.
+    pub scan_stale_files: u32,
+    /// Scanned-language files in the tree with no scan row at all — work a row-based staleness
+    /// count cannot see, which is why it is its own field.
+    pub scan_unscanned_files: u32,
+}
+
+impl ViewCoverage {
+    /// Whether the import graph is still being derived.
+    ///
+    /// The three scan fields are read **together**, never individually: this composed condition
+    /// is what fires the "import edges" note, suppresses tier `a` in the dead-code dimension and
+    /// makes an empty edge set render as "not derived yet". A caller branching on any one of them
+    /// alone would get a different answer than the product does.
+    #[must_use]
+    pub const fn import_graph_incomplete(&self) -> bool {
+        self.scan_in_progress || self.scan_stale_files > 0 || self.scan_unscanned_files > 0
+    }
+}
+
+/// What one request actually derived.
+///
+/// Carried on every response that reads a blob or walks history, so "we looked and there is
+/// nothing" and "this request did not get that far" are different answers on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Derivation {
+    /// Files whose content this answer would need to be complete.
+    pub files_needed: u32,
+    /// Files whose content was read and decoded in this request.
+    pub files_read: u32,
+    /// Needed, not read, and not unreadable: the budget stopped before them.
+    pub files_over_budget: u32,
+    /// Read attempts that failed.
+    pub files_unreadable: u32,
+    /// The first 20 unreadable paths, named.
+    pub unreadable_paths: Vec<String>,
+    /// The budget in force, by value, so the bound is inspectable rather than implied.
+    pub budget_files: u32,
+    pub budget_ms: u32,
+    pub budget_exhausted: bool,
+    /// `files_over_budget == 0 && files_unreadable == 0`. The only field callers should branch on.
+    pub complete: bool,
+    pub build_ms: u32,
+}
+
+/// One dimension, as both a token and a heading.
+///
+/// Two fields rather than one because `--lens` needs a value with no spaces in it and the view
+/// needs a column heading.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DimensionInfo {
+    pub token: String,
+    pub name: String,
+}
+
+/// A dimension Engram does not implement at all, with the reason.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotCovered {
+    pub name: String,
+    pub reason: String,
+}
+
+/// What a health response covers, and what it does not.
+///
+/// `not_covered` is a non-empty constant list. There is no code path that can emit a number for
+/// any of its entries, which is how "no placeholder stands in for an unimplemented dimension"
+/// holds structurally rather than by discipline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Dimensions {
+    pub covered: Vec<DimensionInfo>,
+    pub not_covered: Vec<NotCovered>,
+}
+
+/// One dimension's contribution to one file's composite, with everything needed to explain it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScorePart {
+    pub dimension: String,
+    /// Basis points, so the weights are exact integers on the wire (3000 = 0.30).
+    pub weight_bp: u32,
+    /// The measurement. `None` is unmeasured, and is the only reason a dimension is listed in
+    /// [`Score::unmeasured`].
+    pub raw: Option<u32>,
+    /// `raw` min-maxed against `max`. `None` exactly when `raw` is `None`.
+    pub normalised: Option<u8>,
+    pub max: u32,
+}
+
+/// The five-dimension composite.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Score {
+    pub value: u8,
+    pub parts: Vec<ScorePart>,
+    /// Dimensions this file has no measurement for — Engram has them, this file does not.
+    pub unmeasured: Vec<String>,
+    /// Weight actually used, against `weight_total_bp`, so a partial score is visibly partial.
+    pub weight_available_bp: u32,
+    pub weight_total_bp: u32,
+}
+
+/// The composite's weights, on the wire so the view renders them rather than restating them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Weights {
+    pub churn_bp: u32,
+    pub dependents_bp: u32,
+    pub cochange_fanout_bp: u32,
+    pub fix_history_bp: u32,
+    pub ownership_bp: u32,
+}
+
+/// The min-max denominators the normalisation used.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Maxima {
+    pub churn_commits: u32,
+    pub dependents: u32,
+    pub cochange_fanout: u32,
+    pub fix_commits: u32,
+    pub top_author_share: u8,
+}
+
+/// One declared dependency, verbatim from a manifest.
+///
+/// Declared names and declared version strings only: no transitive resolution, no registry
+/// lookup, no advisory data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DependencyRow {
+    pub name: String,
+    /// `None` when the manifest does not state one. Never invented, and the row is never
+    /// omitted for it — `version_source` says why it is absent.
+    pub version: Option<String>,
+    pub version_source: String,
+    pub kind: String,
+    pub manifest: String,
+    /// What the manifest said that the three fields above cannot carry: `indirect`, a Cargo
+    /// `package = "…"` rename, a Python extras list or PEP 508 marker.
+    pub note: Option<String>,
+}
+
+/// A manifest that could not be parsed. Named, never swallowed, and never fatal to the request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestFailure {
+    pub manifest: String,
+    pub line: Option<u32>,
+    pub reason: String,
+}
+
+/// A file that is not a dead-code candidate, and the rule that says so.
+///
+/// `rule` is a stable token (`rust_main`, `js_package_bin`, …) and `reason` is the sentence the
+/// view shows, so adding an exclusion variant does not break a client.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExcludedFile {
+    pub path: String,
+    pub rule: String,
+    pub reason: String,
+}
+
+/// One dead-code candidate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeadCodeCandidate {
+    pub path: String,
+    /// `a` | `b` | `c`, or **`null`** for a candidate this request could not classify because it
+    /// did not read the file. `null` is counted under `tier_counts["unclassified"]`, is rendered
+    /// as "not classified in this response" with the reason, and is never shown as a tier.
+    pub tier: Option<String>,
+    pub reason: String,
+}
+
+/// One author's share of a file's attributable commits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthorShare {
+    /// ASCII-case-folded email: the grouping key, and raw git metadata.
+    pub email: String,
+    /// The name the most recent commit used.
+    pub name: String,
+    pub commits: u32,
+    pub share_pct: u8,
+}
+
+/// One file's ownership distribution. A distribution with counts, never a verdict.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnershipRow {
+    pub path: String,
+    pub authors: Vec<AuthorShare>,
+    pub attributable_commits: u32,
+    pub commits_excluded_as_bulk: u32,
+    /// The smallest number of authors whose combined share reaches 50% of attributable commits.
+    /// The definition travels with the number because "bus factor" has several in the wild.
+    pub bus_factor: Option<u32>,
+    pub attributable: bool,
+    pub reason_unattributable: Option<String>,
+}
+
+/// Two files that change together.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CouplingPair {
+    pub a: String,
+    pub b: String,
+    pub support: u32,
+    pub a_bursts: u32,
+    pub b_bursts: u32,
+    pub confidence: u8,
+    pub confidence_a_to_b: u8,
+    pub confidence_b_to_a: u8,
+    pub risk: String,
+}
+
+/// Co-change pairs the import graph does not explain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CouplingResult {
+    pub pairs: Vec<CouplingPair>,
+    pub bursts_considered: u32,
+    /// Bursts skipped for touching too many files at once. A repository whose history is mostly
+    /// bulk edits has no usable signal, which is different from having no coupling.
+    pub bursts_ignored_as_bulk: u32,
+    pub bursts_outside_window: u32,
+    pub window_days: u32,
+    /// Pairs before the import-edge filter, so the filter's effect is a number rather than a
+    /// claim.
+    pub pairs_before_import_filter: u32,
+    pub limit_applied: u32,
+    pub truncated: bool,
+    pub notes: Vec<Note>,
+    pub coverage: ViewCoverage,
+}
+
+/// Declared dependencies, per manifest in the snapshot tree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepsResult {
+    pub dependencies: Vec<DependencyRow>,
+    pub manifests_read: u32,
+    pub manifests_failed: u32,
+    pub failures: Vec<ManifestFailure>,
+    /// `-r other.txt` and friends: recorded, never followed.
+    pub references_not_followed: Vec<String>,
+    pub notes: Vec<Note>,
+    pub coverage: ViewCoverage,
+}
+
+/// One top-level declaration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SymbolRow {
+    pub file: String,
+    pub name: String,
+    pub kind: String,
+    /// One-based.
+    pub line: u32,
+    /// Files whose import statements name this symbol.
+    pub imported_by: Vec<String>,
+    /// `true` when at least one importer of `file` has an unknown symbol set, so an empty
+    /// `imported_by` means "could not tell" rather than "nobody names it".
+    pub importers_unknown: bool,
+}
+
+/// Declarations for the files on this page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolsResult {
+    pub symbols: Vec<SymbolRow>,
+    /// Everything about what this request managed to read. Replaces what would otherwise be
+    /// `files_parsed`, `read_failures`, `degraded`, `computed_at` and `build_ms` — five partial
+    /// views of one fact.
+    pub derivation: Derivation,
+    pub limit_applied: u32,
+    pub next_cursor: Option<String>,
+    pub notes: Vec<Note>,
+    pub coverage: ViewCoverage,
+}
+
+/// One file in the architecture map.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapNode {
+    pub path: String,
+    /// `None` for a file with no edge in the returned set: it is in no community because
+    /// community detection runs over edges.
+    pub community: Option<u32>,
+    /// Repository-wide inbound edge count. `None` for a file that was never scanned — we never
+    /// looked, which is not the same as zero.
+    pub dependents: Option<u32>,
+    /// Repository-wide outbound edge count, on the same terms.
+    pub dependencies: Option<u32>,
+    /// Edges **in the returned set**, which is a page property and therefore always measured.
+    pub in_degree: u32,
+    pub out_degree: u32,
+    pub churn_commits: Option<u32>,
+    pub dead_candidate_tier: Option<String>,
+}
+
+/// One import edge in the architecture map.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapEdge {
+    pub from: String,
+    pub to: String,
+    pub lang: String,
+    /// How the specifier resolved: `relative`, `module_decl`, `rooted`, `package`.
+    pub how: String,
+    pub confidence: u8,
+    pub symbols: Vec<String>,
+    /// `false` means the stored symbol set was empty or NULL, which is **"could not tell"** — a
+    /// glob or namespace import — and the view renders exactly that, never "no symbols used".
+    pub symbols_known: bool,
+}
+
+/// One detected community.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommunityInfo {
+    pub id: u32,
+    pub size: u32,
+    /// The shared directory prefix of its members, or the smallest member path.
+    pub label: String,
+    pub internal_edges: u32,
+    pub external_edges: u32,
+}
+
+/// An edge between two communities, with the number of file edges it stands for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AggregateEdge {
+    pub a: u32,
+    pub b: u32,
+    pub weight: u32,
+}
+
+/// How the grouping was produced.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Detection {
+    pub algorithm: String,
+    pub iterations: u32,
+    /// `false` means the iteration cap stopped the loop, so the grouping is approximate — which
+    /// the view says out loud.
+    pub converged: bool,
+}
+
+/// The import graph as a map.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchMapResult {
+    pub nodes: Vec<MapNode>,
+    pub edges: Vec<MapEdge>,
+    pub communities: Vec<CommunityInfo>,
+    pub community_edges: Vec<AggregateEdge>,
+    pub detection: Detection,
+    /// The ceiling in force, so a difference between this edge count and the raw table count is
+    /// explained by a stated filter rather than left to the reader.
+    pub limit_applied: u32,
+    pub edges_truncated: bool,
+    /// Edges whose endpoint is not in the snapshot tree: dropped defensively, counted, never a
+    /// silent extra dependency.
+    pub edges_dropped_stale: u32,
+    pub notes: Vec<Note>,
+    pub coverage: ViewCoverage,
+}
+
+/// The git-history metadata behind a health dimension.
+///
+/// `Option` on [`HealthResult`], because a dimension that walks no history has no window: zero
+/// commits examined on a `dead_code` response is the **absence of a walk**, not a measurement of
+/// history, and there is no third state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryMeta {
+    /// Always the window of the data returned.
+    pub window_days: u32,
+    /// `git author date`, stated rather than assumed: author and committer date diverge after a
+    /// rebase, so which one bounds the window is observable.
+    pub window_follows: String,
+    pub commits_examined: u32,
+    /// The walk stopped at its commit cap, so every history number is an exact count over
+    /// `commits_examined` and a lower bound on the window.
+    pub cap_hit: bool,
+    /// When Engram started observing bursts in this repository. `None` is the one thing that
+    /// makes a burst count unmeasured rather than zero.
+    pub engram_observed_since: Option<i64>,
+}
+
+/// One hotspot row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HotspotRow {
+    pub path: String,
+    /// The three ranking factors, each separately optional so the row shows what was measured.
+    pub churn_commits: Option<u32>,
+    pub dependents: Option<u32>,
+    pub cochange_fanout: Option<u32>,
+    /// The Engram burst count: its own field, over its own window, never added to
+    /// `churn_commits`. `Some(0)` is a measurement — a watched repository always has an answer
+    /// for a path — and `None` only when the repository has no observed bursts at all.
+    pub engram_bursts: Option<u32>,
+    pub fix_commits: Option<u32>,
+    pub top_author_share: Option<u8>,
+    pub commits_excluded_as_bulk: u32,
+    /// The sort key: churn x dependents x co-change fan-out over the measured factors. `None`
+    /// when all three are unmeasured, and such a row sorts after every ranked one.
+    pub rank: Option<f64>,
+    /// The five-dimension composite, as a displayed column. `None` when no dimension was
+    /// measured, because a composite over nothing would read as "this file is fine".
+    pub score: Option<Score>,
+    /// Why a number above is absent, when one is.
+    pub absence: Option<String>,
+}
+
+/// The dead-code dimension.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeadCode {
+    pub candidates: Vec<DeadCodeCandidate>,
+    pub excluded: Vec<ExcludedFile>,
+    pub tier_counts: std::collections::BTreeMap<String, u32>,
+    /// Declared entry points that did not resolve to a path in the tree.
+    pub entry_paths_dropped: u32,
+}
+
+/// One bucket of history.
+///
+/// Only dimensions that can be back-dated appear: dependents and co-change are present-state and
+/// are absent rather than estimated.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrendBucket {
+    /// Author time, inclusive.
+    pub starts_at: i64,
+    /// Exclusive.
+    pub ends_at: i64,
+    pub commits: u32,
+    pub fix_commits: u32,
+    pub files_touched: u32,
+    pub bulk_commits_excluded: u32,
+}
+
+/// The trend dimension.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Trend {
+    pub buckets: Vec<TrendBucket>,
+    pub bucket_days: u32,
+    pub bucket_count: u32,
+    pub commits_examined: u32,
+    /// The documented commit bound, so the number is read as a bound rather than a total.
+    pub commits_cap: u32,
+}
+
+/// One health dimension's answer.
+///
+/// One struct with one `Some` dimension per response, rather than an enum: serde's
+/// externally-tagged enum would put the dimension name in a wrapping key and every client would
+/// have to discover which key arrived. With `Option` fields the shape is flat and the absent
+/// dimensions are absent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResult {
+    /// `hotspots` | `ownership` | `dead_code` | `trend`.
+    pub dimension: String,
+    pub hotspots: Option<Vec<HotspotRow>>,
+    pub ownership: Option<Vec<OwnershipRow>>,
+    pub dead_code: Option<DeadCode>,
+    pub trend: Option<Trend>,
+
+    /// The composite's weights. `Some` only on `hotspots`: a response with no composite would
+    /// otherwise serialise five basis-point weights and five zero maxima — a zero that means
+    /// nothing, in the one view whose discipline is that a zero always means something.
+    pub weights: Option<Weights>,
+    /// The denominators used. `Some` exactly when `weights` is.
+    pub maxima: Option<Maxima>,
+    /// The dimension the renderers lead with. Echoed, never acted on as a sort or a filter, and
+    /// accepted on `hotspots` only.
+    pub lens: Option<String>,
+    /// What this view covers and what it does not.
+    pub dimensions: Dimensions,
+    /// Why git history is unusable, when it is. `None` means history was read.
+    pub history_unmeasured_reason: Option<String>,
+    /// The window of the data returned. `None` on `dead_code`, which walks no history.
+    pub history: Option<HistoryMeta>,
+    pub limit_applied: u32,
+    pub derivation: Derivation,
+    pub notes: Vec<Note>,
+    pub coverage: ViewCoverage,
+}
+
+/// One node at one graph level.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphNode {
+    /// Wire id: `repo:`, `mod:<dir>`, `file:<path>` or `sym:<path>#<name>`.
+    pub id: String,
+    pub label: String,
+    pub level: String,
+    pub parent: Option<String>,
+    pub degree: u32,
+    /// Server-authored subtree counts, **repository-wide**, so a cluster label describes the
+    /// repository and not the page the client happens to hold.
+    pub files_total: u32,
+    pub descendants_total: u32,
+}
+
+/// One edge at one graph level.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    /// `imports` | `contains`. There is no symbol-to-symbol edge: Engram never sees a call site,
+    /// so drawing one would be a call graph.
+    pub kind: String,
+    pub weight: u32,
+    pub lang: Option<String>,
+    pub how: Option<String>,
+    pub confidence: Option<u8>,
+    pub symbols: Vec<String>,
+    pub symbols_known: bool,
+}
+
+/// Repository-wide totals, **not** page totals.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphTotals {
+    pub nodes_at_level: u32,
+    pub edges_at_level: u32,
+    pub nodes_returned: u32,
+    pub edges_returned: u32,
+}
+
+/// One level of the knowledge graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphResult {
+    pub level: String,
+    pub focus: Option<String>,
+    pub depth: u32,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub totals: GraphTotals,
+    pub limit_applied: u32,
+    pub next_cursor: Option<String>,
+    /// `Some` on the symbol level, which reads blobs; `None` on the repo, module and file
+    /// levels, which do not. An absent ledger means nothing was derived, which is itself the
+    /// honest statement for those three levels.
+    pub derivation: Option<Derivation>,
+    pub notes: Vec<Note>,
+    pub coverage: ViewCoverage,
+}
+
+impl ArchMapResult {
+    /// Graphviz DOT.
+    ///
+    /// Identifiers are hardened-`quote()`d paths, matching [`BlastResult::to_dot`]: one
+    /// convention per format rather than one per emitter.
+    #[must_use]
+    pub fn to_dot(&self) -> String {
+        let mut s = String::from("digraph arch_map {\n  rankdir=LR;\n  node [shape=box];\n");
+        for n in &self.nodes {
+            s.push_str(&format!("  {} [label={}];\n", quote(&n.path), quote(&n.path)));
+        }
+        for e in &self.edges {
+            s.push_str(&format!(
+                "  {} -> {} [label={}];\n",
+                quote(&e.from),
+                quote(&e.to),
+                quote(&e.how)
+            ));
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    /// Mermaid `flowchart`.
+    ///
+    /// Identifiers are synthetic `n<index>` tokens over the returned node order, so no
+    /// repository content reaches an identifier position.
+    #[must_use]
+    pub fn to_mermaid(&self) -> String {
+        let mut s = String::from("flowchart LR\n");
+        let index: std::collections::BTreeMap<&str, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.path.as_str(), i))
+            .collect();
+        for (i, n) in self.nodes.iter().enumerate() {
+            s.push_str(&format!("  n{i}[\"{}\"]\n", escape(&n.path)));
+        }
+        for e in &self.edges {
+            if let (Some(a), Some(b)) = (index.get(e.from.as_str()), index.get(e.to.as_str())) {
+                s.push_str(&format!("  n{a} --> |{}| n{b}\n", escape(&e.how)));
+            }
+        }
+        s
+    }
+}
+
+impl CouplingResult {
+    /// Graphviz DOT. Undirected edges, because co-change has no direction.
+    #[must_use]
+    pub fn to_dot(&self) -> String {
+        let mut s = String::from("graph coupling {\n  node [shape=box];\n");
+        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for p in &self.pairs {
+            for path in [p.a.as_str(), p.b.as_str()] {
+                if seen.insert(path) {
+                    s.push_str(&format!("  {} [label={}];\n", quote(path), quote(path)));
+                }
+            }
+        }
+        for p in &self.pairs {
+            s.push_str(&format!(
+                "  {} -- {} [label=\"{}%\"];\n",
+                quote(&p.a),
+                quote(&p.b),
+                p.confidence
+            ));
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    /// Mermaid `flowchart`, with synthetic identifiers.
+    #[must_use]
+    pub fn to_mermaid(&self) -> String {
+        let mut s = String::from("flowchart LR\n");
+        let mut order: Vec<&str> = Vec::new();
+        for p in &self.pairs {
+            for path in [p.a.as_str(), p.b.as_str()] {
+                if !order.contains(&path) {
+                    order.push(path);
+                }
+            }
+        }
+        for (i, path) in order.iter().enumerate() {
+            s.push_str(&format!("  n{i}[\"{}\"]\n", escape(path)));
+        }
+        for p in &self.pairs {
+            let a = order.iter().position(|x| *x == p.a.as_str()).unwrap_or(0);
+            let b = order.iter().position(|x| *x == p.b.as_str()).unwrap_or(0);
+            s.push_str(&format!("  n{a} --- |{}%| n{b}\n", p.confidence));
+        }
+        s
+    }
+}
+
+impl HealthResult {
+    /// Graphviz DOT over the hotspots dimension.
+    ///
+    /// Nodes only: hotspots are a ranking, not a graph, and inventing edges between them would
+    /// imply a relationship the data does not carry.
+    #[must_use]
+    pub fn to_dot(&self) -> String {
+        let mut s = String::from("digraph hotspots {\n  node [shape=box];\n");
+        for row in self.hotspots.iter().flatten() {
+            s.push_str(&format!(
+                "  {} [label={}];\n",
+                quote(&row.path),
+                quote(&row.path)
+            ));
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    /// Mermaid `flowchart` over the hotspots dimension, with synthetic identifiers.
+    #[must_use]
+    pub fn to_mermaid(&self) -> String {
+        let mut s = String::from("flowchart TD\n");
+        for (i, row) in self.hotspots.iter().flatten().enumerate() {
+            s.push_str(&format!("  n{i}[\"{}\"]\n", escape(&row.path)));
+        }
+        s
+    }
+}
+
+impl GraphResult {
+    /// Graphviz DOT.
+    #[must_use]
+    pub fn to_dot(&self) -> String {
+        let mut s = String::from("digraph knowledge_graph {\n  rankdir=LR;\n  node [shape=box];\n");
+        for n in &self.nodes {
+            s.push_str(&format!("  {} [label={}];\n", quote(&n.id), quote(&n.label)));
+        }
+        for e in &self.edges {
+            s.push_str(&format!(
+                "  {} -> {} [label={}];\n",
+                quote(&e.from),
+                quote(&e.to),
+                quote(&e.kind)
+            ));
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    /// Mermaid `flowchart`, with synthetic identifiers.
+    #[must_use]
+    pub fn to_mermaid(&self) -> String {
+        let mut s = String::from("flowchart LR\n");
+        let index: std::collections::BTreeMap<&str, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect();
+        for (i, n) in self.nodes.iter().enumerate() {
+            s.push_str(&format!("  n{i}[\"{}\"]\n", escape(&n.label)));
+        }
+        for e in &self.edges {
+            if let (Some(a), Some(b)) = (index.get(e.from.as_str()), index.get(e.to.as_str())) {
+                s.push_str(&format!("  n{a} --> |{}| n{b}\n", escape(&e.kind)));
+            }
+        }
+        s
     }
 }
 
@@ -909,8 +1785,465 @@ mod tests {
             },
             Call::DoctorRun { path: None },
             Call::Shutdown,
+            Call::ArchMap {
+                path: None,
+                scope: None,
+                limit: None,
+            },
+            Call::ArchCoupling {
+                path: None,
+                limit: None,
+            },
+            Call::ArchDeps {
+                path: None,
+                kind: None,
+                manifest: None,
+            },
+            Call::ArchSymbols {
+                path: None,
+                kind: None,
+                file: None,
+                symbol: None,
+                limit: None,
+                cursor: None,
+            },
+            Call::HealthReport {
+                path: None,
+                dimension: None,
+                window_days: None,
+                lens: None,
+                limit: None,
+            },
+            Call::GraphLevel {
+                path: None,
+                level: None,
+                focus: None,
+                depth: None,
+                limit: None,
+                cursor: None,
+            },
         ];
         let names: std::collections::BTreeSet<&str> = calls.iter().map(Call::method).collect();
         assert_eq!(names.len(), calls.len(), "duplicate method name");
+    }
+
+    /// The six view calls, enumerated.
+    ///
+    /// Enumerated rather than inferred from the match arms because `is_destructive()` is a
+    /// `matches!` the compiler cannot police: it answers `false` for anything new, which is the
+    /// right default and also means nothing but this list guards it.
+    fn view_calls() -> Vec<Call> {
+        vec![
+            Call::ArchMap {
+                path: Some("/w".into()),
+                scope: Some("files".into()),
+                limit: Some(100),
+            },
+            Call::ArchCoupling {
+                path: Some("/w".into()),
+                limit: Some(50),
+            },
+            Call::ArchDeps {
+                path: Some("/w".into()),
+                kind: Some("runtime".into()),
+                manifest: Some("Cargo.toml".into()),
+            },
+            Call::ArchSymbols {
+                path: Some("/w".into()),
+                kind: Some("function".into()),
+                file: Some("src".into()),
+                symbol: Some("main".into()),
+                limit: Some(10),
+                cursor: Some("file:src/a.rs".into()),
+            },
+            Call::HealthReport {
+                path: Some("/w".into()),
+                dimension: Some("hotspots".into()),
+                window_days: Some(30),
+                lens: Some("churn".into()),
+                limit: Some(20),
+            },
+            Call::GraphLevel {
+                path: Some("/w".into()),
+                level: Some("file".into()),
+                focus: Some("mod:src".into()),
+                depth: Some(2),
+                limit: Some(500),
+                cursor: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_view_call_is_a_read() {
+        let expected = [
+            "arch.map",
+            "arch.coupling",
+            "arch.deps",
+            "arch.symbols",
+            "health.report",
+            "graph.level",
+        ];
+        let calls = view_calls();
+        assert_eq!(calls.len(), expected.len());
+        for (call, name) in calls.iter().zip(expected) {
+            assert_eq!(call.method(), name);
+            assert!(!call.is_mutating(), "{name} must not mutate a worktree");
+            assert!(
+                !call.is_destructive(),
+                "{name} must not destroy recorded history"
+            );
+        }
+        let names: std::collections::BTreeSet<&str> = calls.iter().map(Call::method).collect();
+        assert_eq!(names.len(), calls.len(), "duplicate method name");
+    }
+
+    #[test]
+    fn view_calls_round_trip_through_json() {
+        for call in view_calls() {
+            let env = Envelope {
+                id: 7,
+                call: call.clone(),
+            };
+            let json = serde_json::to_string(&env).unwrap();
+            let back: Envelope = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.call.method(), call.method());
+        }
+    }
+
+    /// No analysis crate may be named anywhere in this crate's source.
+    ///
+    /// `engram-rpc` cannot depend on `engram-graph` and `engram-graph` cannot gain `serde`
+    /// without a new `[dependencies]` entry, so a result type that embedded an analysis type
+    /// could not compile — but the grep is cheap and it fails on the *first* attempt rather than
+    /// after someone has edited two manifests.
+    #[test]
+    fn no_analysis_type_crosses_the_wire() {
+        let sources = [
+            ("lib.rs", include_str!("lib.rs")),
+            ("transport.rs", include_str!("transport.rs")),
+        ];
+        for (name, text) in sources {
+            for forbidden in ["engram_graph::", "engram_git::", "engram_store::"] {
+                // This test's own mention of the tokens is the one allowed occurrence, so the
+                // check runs over the lines that are not it.
+                let offenders: Vec<&str> = text
+                    .lines()
+                    .filter(|l| l.contains(forbidden))
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .filter(|l| !l.contains("for forbidden in"))
+                    .collect();
+                assert!(
+                    offenders.is_empty(),
+                    "{name} names {forbidden}: analysis types do not cross the wire, they are \
+                     mirrored in engramd::views::wire. Offending lines: {offenders:?}"
+                );
+            }
+        }
+    }
+
+    /// A label built from everything a path or symbol name can legally contain and everything an
+    /// attacker would like it to.
+    fn hostile() -> String {
+        format!(
+            "a\"b\\c{nl}d]e}}f|g-->h]]>i<script>j&k'l{ctl}m#n#35;o",
+            nl = '\n',
+            ctl = '\u{1}'
+        )
+    }
+
+    fn coverage() -> ViewCoverage {
+        ViewCoverage {
+            files_in_tree: 1,
+            files_scanned: 1,
+            unscanned_extensions: vec![],
+            snapshot_id: "01J".into(),
+            tree: "deadbeef".into(),
+            captured_at: 0,
+            scan_in_progress: false,
+            scan_stale_files: 0,
+            scan_unscanned_files: 0,
+        }
+    }
+
+    fn derivation() -> Derivation {
+        Derivation {
+            files_needed: 0,
+            files_read: 0,
+            files_over_budget: 0,
+            files_unreadable: 0,
+            unreadable_paths: vec![],
+            budget_files: 1,
+            budget_ms: 1,
+            budget_exhausted: false,
+            complete: true,
+            build_ms: 0,
+        }
+    }
+
+    fn hostile_emitters() -> Vec<(&'static str, String, String)> {
+        let label = hostile();
+        let blast = BlastResult {
+            scope: vec![label.clone()],
+            neighbours: vec![Coupled {
+                path: label.clone(),
+                support: 2,
+                own_bursts: 3,
+                confidence: 66,
+                risk: "high".into(),
+                imports: vec![],
+                import_how: None,
+                symbols: vec![],
+                changed_symbols: vec![],
+            }],
+            bursts_considered: 3,
+            bursts_ignored_as_bulk: 0,
+        };
+        let map = ArchMapResult {
+            nodes: vec![MapNode {
+                path: label.clone(),
+                community: Some(0),
+                dependents: Some(0),
+                dependencies: Some(1),
+                in_degree: 0,
+                out_degree: 1,
+                churn_commits: None,
+                dead_candidate_tier: None,
+            }],
+            edges: vec![MapEdge {
+                from: label.clone(),
+                to: label.clone(),
+                lang: "rust".into(),
+                how: label.clone(),
+                confidence: 90,
+                symbols: vec![],
+                symbols_known: false,
+            }],
+            communities: vec![],
+            community_edges: vec![],
+            detection: Detection {
+                algorithm: "label_propagation".into(),
+                iterations: 1,
+                converged: true,
+            },
+            limit_applied: 1,
+            edges_truncated: false,
+            edges_dropped_stale: 0,
+            notes: vec![],
+            coverage: coverage(),
+        };
+        let coupling = CouplingResult {
+            pairs: vec![CouplingPair {
+                a: label.clone(),
+                b: format!("{label}2"),
+                support: 2,
+                a_bursts: 3,
+                b_bursts: 4,
+                confidence: 50,
+                confidence_a_to_b: 50,
+                confidence_b_to_a: 40,
+                risk: "medium".into(),
+            }],
+            bursts_considered: 4,
+            bursts_ignored_as_bulk: 0,
+            bursts_outside_window: 0,
+            window_days: 90,
+            pairs_before_import_filter: 1,
+            limit_applied: 500,
+            truncated: false,
+            notes: vec![],
+            coverage: coverage(),
+        };
+        let health = HealthResult {
+            dimension: "hotspots".into(),
+            hotspots: Some(vec![HotspotRow {
+                path: label.clone(),
+                churn_commits: Some(1),
+                dependents: Some(0),
+                cochange_fanout: None,
+                engram_bursts: Some(0),
+                fix_commits: Some(0),
+                top_author_share: None,
+                commits_excluded_as_bulk: 0,
+                rank: Some(2.0),
+                score: None,
+                absence: None,
+            }]),
+            ownership: None,
+            dead_code: None,
+            trend: None,
+            weights: None,
+            maxima: None,
+            lens: None,
+            dimensions: Dimensions {
+                covered: vec![],
+                not_covered: vec![],
+            },
+            history_unmeasured_reason: None,
+            history: None,
+            limit_applied: 1,
+            derivation: derivation(),
+            notes: vec![],
+            coverage: coverage(),
+        };
+        let graph = GraphResult {
+            level: "file".into(),
+            focus: None,
+            depth: 1,
+            nodes: vec![GraphNode {
+                id: format!("file:{label}"),
+                label: label.clone(),
+                level: "file".into(),
+                parent: None,
+                degree: 1,
+                files_total: 1,
+                descendants_total: 0,
+            }],
+            edges: vec![GraphEdge {
+                from: format!("file:{label}"),
+                to: format!("file:{label}"),
+                kind: label.clone(),
+                weight: 1,
+                lang: None,
+                how: None,
+                confidence: None,
+                symbols: vec![],
+                symbols_known: false,
+            }],
+            totals: GraphTotals {
+                nodes_at_level: 1,
+                edges_at_level: 1,
+                nodes_returned: 1,
+                edges_returned: 1,
+            },
+            limit_applied: 1,
+            next_cursor: None,
+            derivation: None,
+            notes: vec![],
+            coverage: coverage(),
+        };
+        vec![
+            ("blast", blast.to_dot(), blast.to_mermaid()),
+            ("arch_map", map.to_dot(), map.to_mermaid()),
+            ("coupling", coupling.to_dot(), coupling.to_mermaid()),
+            ("health", health.to_dot(), health.to_mermaid()),
+            ("graph", graph.to_dot(), graph.to_mermaid()),
+        ]
+    }
+
+    #[test]
+    fn dot_output_survives_a_hostile_label() {
+        for (name, dot, _) in hostile_emitters() {
+            assert!(
+                dot.ends_with('\n'),
+                "{name}: dot output is one statement per line and ends one"
+            );
+            for (i, line) in dot.lines().enumerate() {
+                assert!(
+                    !line.chars().any(|c| (c as u32) < 0x20),
+                    "{name} line {i} carries a raw control character"
+                );
+                // Quotes must be balanced once escaped ones are removed, or the identifier has
+                // closed early and everything after it is DOT the data authored.
+                let unescaped = line.replace("\\\\", "").replace("\\\"", "");
+                assert_eq!(
+                    unescaped.matches('"').count() % 2,
+                    0,
+                    "{name} line {i} has unbalanced quotes: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mermaid_output_survives_a_hostile_label() {
+        for (name, _, mermaid) in hostile_emitters() {
+            for (i, line) in mermaid.lines().enumerate() {
+                assert!(
+                    !line.chars().any(|c| (c as u32) < 0x20),
+                    "{name} line {i} carries a raw control character"
+                );
+                let label_content = line
+                    .split_once('[')
+                    .and_then(|(_, rest)| rest.rsplit_once(']'))
+                    .map(|(inner, _)| inner)
+                    .unwrap_or("");
+                for forbidden in ["-->", "]]>", "<script", "|", "{", "}"] {
+                    assert!(
+                        !label_content.contains(forbidden),
+                        "{name} line {i} label carries {forbidden}: {line}"
+                    );
+                }
+                // `#` is mermaid's entity introducer, so a literal one in a label makes the
+                // rendered text differ from the file's real name.
+                assert!(
+                    !label_content.contains('#') || label_content.contains("&#35;"),
+                    "{name} line {i} label carries a raw #: {line}"
+                );
+            }
+            // An edge arrow is the only place `-->` may appear, and only outside a label.
+            for line in mermaid.lines().filter(|l| l.contains("-->")) {
+                assert!(
+                    line.contains("n0 -->") || line.contains("--> |"),
+                    "{name}: an arrow appeared outside an edge statement: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_mermaid_escaper_does_not_double_escape_its_own_entities() {
+        // `&` first, or `&quot;` becomes `&amp;quot;` and the label shows the entity rather
+        // than the character.
+        assert_eq!(escape("\""), "&quot;");
+        assert_eq!(escape("&"), "&amp;");
+        assert_eq!(escape("&quot;"), "&amp;quot;");
+        assert_eq!(escape("#35;"), "&#35;35;");
+    }
+
+    #[test]
+    fn mermaid_identifiers_never_carry_repository_content() {
+        for (name, _, mermaid) in hostile_emitters() {
+            for line in mermaid.lines() {
+                let id = line.trim().split(['[', ' ']).next().unwrap_or("");
+                // `flowchart` is the header and `style` introduces a directive whose own
+                // identifier is checked on the statement that declared the node.
+                if id.is_empty() || id == "flowchart" || id == "style" {
+                    continue;
+                }
+                assert!(
+                    id.len() <= 4
+                        && id
+                            .strip_prefix(['n', 's'])
+                            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit())),
+                    "{name}: {id} is not a synthetic identifier"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn view_results_carry_no_defaulted_numeric() {
+        // A `#[serde(default)]` numeric would deserialise a missing field as zero, which is
+        // exactly the measured-or-absent rule this section exists to keep.
+        let source = include_str!("lib.rs");
+        let views = source
+            .split_once("// Architecture, Code Health and Knowledge Graph results")
+            .expect("the views section must still be findable")
+            .1
+            .split_once("#[cfg(test)]")
+            .expect("the test module must still follow it")
+            .0;
+        let offenders: Vec<&str> = views
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("#[serde(default)]"))
+            .filter(|l| !l.starts_with("//"))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "a view result type gained a serde default; an absent number must stay absent: \
+             {offenders:?}"
+        );
     }
 }

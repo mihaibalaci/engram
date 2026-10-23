@@ -26,6 +26,7 @@ mod imports;
 mod lifecycle;
 mod repo;
 mod server;
+mod views;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

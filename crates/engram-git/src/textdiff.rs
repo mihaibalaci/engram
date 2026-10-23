@@ -233,6 +233,20 @@ pub fn read_blob(worktree: &Worktree, oid: ObjectId) -> Result<Vec<u8>> {
     Ok(obj.data.clone())
 }
 
+/// A blob's size in bytes, **without reading it**.
+///
+/// [`read_blob`] is `find_object` plus a `Vec` clone: there is no prefix read and no cheap way to
+/// ask "how big is this" by reading. A view that must refuse an over-size blob therefore needs
+/// the size first, or the cap it enforces would be paid for by the read it exists to prevent.
+/// The object header carries it, for a packed object as well as a loose one.
+pub fn blob_size(worktree: &Worktree, oid: ObjectId) -> Result<u64> {
+    let header = worktree
+        .gix()
+        .find_header(oid)
+        .map_err(|e| Error::FindObject(Box::new(e)))?;
+    Ok(header.size())
+}
+
 /// Diff two trees, producing counts and (within budget) unified text.
 pub fn diff_trees(
     worktree: &Worktree,

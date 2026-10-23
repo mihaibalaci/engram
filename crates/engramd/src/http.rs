@@ -213,90 +213,9 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn route(engine: &Arc<Engine>, request: &Request) -> (u16, String) {
-    let num = |key: &str| request.query.get(key).and_then(|v| v.parse::<u32>().ok());
-    let repo = request.query.get("repo").cloned();
-
-    let call = match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/api/status") => Call::RepoStatus { path: repo },
-        ("GET", "/api/doctor") => Call::DoctorRun { path: repo },
-        ("GET", "/api/intents") => Call::IntentList {
-            path: repo,
-            limit: num("limit"),
-            cursor: request.query.get("cursor").cloned(),
-        },
-        ("GET", "/api/snapshots") => Call::SnapshotList {
-            path: repo,
-            limit: num("limit"),
-        },
-        ("GET", path) if path.starts_with("/api/intent/") => Call::IntentGet {
-            id: path.trim_start_matches("/api/intent/").to_owned(),
-        },
-        ("GET", path) if path.starts_with("/api/diff/") => Call::SnapshotDiff {
-            path: repo,
-            id: path.trim_start_matches("/api/diff/").to_owned(),
-            vs: request.query.get("vs").cloned(),
-            path_filter: request.query.get("path").cloned(),
-            stat: request.query.get("stat").is_some_and(|v| v == "1"),
-        },
-        // Reporting, so it must not consume a delivery: the page polls, and an agent's
-        // three chances to hear about a restore are not the dashboard's to spend.
-        ("GET", "/api/notices") => Call::NoticeList {
-            path: repo,
-            consume: false,
-        },
-        ("POST", "/api/notices/ack") => match string_list(&request.body, "ids") {
-            Ok(ids) => Call::NoticeAck { ids },
-            Err(e) => return (400, error_json(&e)),
-        },
-        ("GET", "/api/adapters") => Call::AdapterSync { path: repo },
-        // Preview only from the browser. A sweep deletes history irreversibly, and a click
-        // in a web page is not the deliberate act that should be able to do that — the CLI
-        // is. Mirrors the rule that a restore must carry a confirmation.
-        ("GET", "/api/gc") => Call::GcRun {
-            path: repo,
-            dry_run: true,
-            keep_days: num("keep_days"),
-            thin_days: num("thin_days"),
-            max_snapshots: num("max"),
-        },
-        ("POST", "/api/redo") => Call::RestoreRedo { path: repo },
-        ("POST", "/api/pin") => match pin_args(&request.body) {
-            Ok((id, pinned)) => Call::SnapshotPin {
-                path: repo,
-                id,
-                pinned,
-            },
-            Err(e) => return (400, error_json(&e)),
-        },
-        ("POST", "/api/plan") => match restore_args(&request.body) {
-            Ok((id, before, paths, _)) => Call::RestorePlan {
-                path: repo,
-                id,
-                before,
-                paths,
-            },
-            Err(e) => return (400, error_json(&e)),
-        },
-        ("POST", "/api/restore") => match restore_args(&request.body) {
-            // The UI always shows a plan first, so a restore arriving without `confirm` is either a
-            // bug or something driving the API directly. Either way it does not run.
-            Ok((_, _, _, false)) => {
-                return (
-                    400,
-                    error_json("a restore must be confirmed; the UI shows the plan first"),
-                );
-            }
-            Ok((id, before, paths, true)) => Call::RestoreApply {
-                path: repo,
-                id,
-                before,
-                paths,
-                force: false,
-            },
-            Err(e) => return (400, error_json(&e)),
-        },
-        ("POST", "/api/undo") => Call::RestoreUndo { path: repo },
-        _ => return (404, error_json("no such endpoint")),
+    let call = match call_of(request) {
+        Ok(call) => call,
+        Err(response) => return response,
     };
 
     // Belt and braces: the route table above never builds a destructive call, and this
@@ -333,6 +252,144 @@ fn route(engine: &Arc<Engine>, request: &Request) -> (u16, String) {
         }
     }
 }
+
+/// The route table: `(method, path)` to a [`Call`], and nothing else.
+///
+/// No validation, no analysis, no branching beyond pulling query parameters out as strings. An
+/// unknown `scope`, `level` or `dimension` is passed through as it arrived and rejected in the
+/// Engine method, which is what keeps the error message identical for an HTTP caller and a
+/// terminal — and keeps this function testable without a daemon.
+fn call_of(request: &Request) -> Result<Call, (u16, String)> {
+    let num = |key: &str| request.query.get(key).and_then(|v| v.parse::<u32>().ok());
+    let repo = request.query.get("repo").cloned();
+    let q = |key: &str| request.query.get(key).cloned();
+
+    let call = match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/api/status") => Call::RepoStatus { path: repo },
+        ("GET", "/api/doctor") => Call::DoctorRun { path: repo },
+        ("GET", "/api/intents") => Call::IntentList {
+            path: repo,
+            limit: num("limit"),
+            cursor: request.query.get("cursor").cloned(),
+        },
+        ("GET", "/api/snapshots") => Call::SnapshotList {
+            path: repo,
+            limit: num("limit"),
+        },
+        ("GET", path) if path.starts_with("/api/intent/") => Call::IntentGet {
+            id: path.trim_start_matches("/api/intent/").to_owned(),
+        },
+        ("GET", path) if path.starts_with("/api/diff/") => Call::SnapshotDiff {
+            path: repo,
+            id: path.trim_start_matches("/api/diff/").to_owned(),
+            vs: request.query.get("vs").cloned(),
+            path_filter: request.query.get("path").cloned(),
+            stat: request.query.get("stat").is_some_and(|v| v == "1"),
+        },
+        // Reporting, so it must not consume a delivery: the page polls, and an agent's
+        // three chances to hear about a restore are not the dashboard's to spend.
+        ("GET", "/api/notices") => Call::NoticeList {
+            path: repo,
+            consume: false,
+        },
+        ("POST", "/api/notices/ack") => match string_list(&request.body, "ids") {
+            Ok(ids) => Call::NoticeAck { ids },
+            Err(e) => return Err((400, error_json(&e))),
+        },
+
+        // The three views. Six `GET`s, each a one-line mapping. There is no `lines` parameter:
+        // line-level churn is not implemented, so there is nothing to gate and no budget hole
+        // to defend.
+        ("GET", "/api/arch/map") => Call::ArchMap {
+            path: repo,
+            scope: q("scope"),
+            limit: num("limit"),
+        },
+        ("GET", "/api/arch/coupling") => Call::ArchCoupling {
+            path: repo,
+            limit: num("limit"),
+        },
+        ("GET", "/api/arch/deps") => Call::ArchDeps {
+            path: repo,
+            kind: q("kind"),
+            manifest: q("manifest"),
+        },
+        ("GET", "/api/arch/symbols") => Call::ArchSymbols {
+            path: repo,
+            kind: q("kind"),
+            file: q("file"),
+            symbol: q("symbol"),
+            limit: num("limit"),
+            cursor: q("cursor"),
+        },
+        ("GET", "/api/health") => Call::HealthReport {
+            path: repo,
+            dimension: q("dimension"),
+            window_days: num("window"),
+            lens: q("lens"),
+            limit: num("limit"),
+        },
+        ("GET", "/api/graph") => Call::GraphLevel {
+            path: repo,
+            level: q("level"),
+            focus: q("focus"),
+            depth: num("depth"),
+            limit: num("limit"),
+            cursor: q("cursor"),
+        },
+        ("GET", "/api/adapters") => Call::AdapterSync { path: repo },
+        // Preview only from the browser. A sweep deletes history irreversibly, and a click
+        // in a web page is not the deliberate act that should be able to do that — the CLI
+        // is. Mirrors the rule that a restore must carry a confirmation.
+        ("GET", "/api/gc") => Call::GcRun {
+            path: repo,
+            dry_run: true,
+            keep_days: num("keep_days"),
+            thin_days: num("thin_days"),
+            max_snapshots: num("max"),
+        },
+        ("POST", "/api/redo") => Call::RestoreRedo { path: repo },
+        ("POST", "/api/pin") => match pin_args(&request.body) {
+            Ok((id, pinned)) => Call::SnapshotPin {
+                path: repo,
+                id,
+                pinned,
+            },
+            Err(e) => return Err((400, error_json(&e))),
+        },
+        ("POST", "/api/plan") => match restore_args(&request.body) {
+            Ok((id, before, paths, _)) => Call::RestorePlan {
+                path: repo,
+                id,
+                before,
+                paths,
+            },
+            Err(e) => return Err((400, error_json(&e))),
+        },
+        ("POST", "/api/restore") => match restore_args(&request.body) {
+            // The UI always shows a plan first, so a restore arriving without `confirm` is either a
+            // bug or something driving the API directly. Either way it does not run.
+            Ok((_, _, _, false)) => {
+                return Err((
+                    400,
+                    error_json("a restore must be confirmed; the UI shows the plan first"),
+                ));
+            }
+            Ok((id, before, paths, true)) => Call::RestoreApply {
+                path: repo,
+                id,
+                before,
+                paths,
+                force: false,
+            },
+            Err(e) => return Err((400, error_json(&e))),
+        },
+        ("POST", "/api/undo") => Call::RestoreUndo { path: repo },
+        _ => return Err((404, error_json("no such endpoint"))),
+    };
+    Ok(call)
+}
+
 
 fn restore_args(body: &str) -> Result<(String, bool, Vec<String>, bool), String> {
     let v: serde_json::Value =
@@ -678,5 +735,242 @@ mod tests {
             "only the one createElementNS call should need the SVG namespace"
         );
         assert!(UI_HTML.contains("<!doctype html>") || UI_HTML.contains("<!DOCTYPE html>"));
+    }
+
+    /// The six view endpoints, with the query a real caller sends.
+    const VIEW_ROUTES: [(&str, &str); 6] = [
+        ("/api/arch/map", "scope=communities&limit=10"),
+        ("/api/arch/coupling", "limit=20"),
+        ("/api/arch/deps", "kind=runtime&manifest=Cargo.toml"),
+        (
+            "/api/arch/symbols",
+            "kind=function&file=src&symbol=main&limit=5&cursor=src%2Fa.rs",
+        ),
+        (
+            "/api/health",
+            "dimension=hotspots&window=30&lens=churn&limit=7",
+        ),
+        (
+            "/api/graph",
+            "level=file&focus=mod%3Asrc&depth=2&limit=100&cursor=file%3Asrc%2Fa.rs",
+        ),
+    ];
+
+    fn view_request(method: &str, path: &str, query: &str) -> Request {
+        request(
+            method,
+            &format!("{path}?repo=%2Fw&{query}"),
+            &[("Host", "127.0.0.1:7878")],
+        )
+    }
+
+    #[test]
+    fn each_view_path_maps_to_its_call_with_every_parameter_carried() {
+        let calls: Vec<Call> = VIEW_ROUTES
+            .iter()
+            .map(|(path, query)| {
+                call_of(&view_request("GET", path, query)).expect("a GET must map to a call")
+            })
+            .collect();
+
+        let methods: Vec<&str> = calls.iter().map(Call::method).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "arch.map",
+                "arch.coupling",
+                "arch.deps",
+                "arch.symbols",
+                "health.report",
+                "graph.level"
+            ]
+        );
+
+        // The parameters arrive as the caller sent them, untouched and unvalidated.
+        match &calls[0] {
+            Call::ArchMap { path, scope, limit } => {
+                assert_eq!(path.as_deref(), Some("/w"));
+                assert_eq!(scope.as_deref(), Some("communities"));
+                assert_eq!(*limit, Some(10));
+            }
+            other => panic!("wrong call: {}", other.method()),
+        }
+        match &calls[3] {
+            Call::ArchSymbols {
+                kind,
+                file,
+                symbol,
+                limit,
+                cursor,
+                ..
+            } => {
+                assert_eq!(kind.as_deref(), Some("function"));
+                assert_eq!(file.as_deref(), Some("src"));
+                assert_eq!(symbol.as_deref(), Some("main"));
+                assert_eq!(*limit, Some(5));
+                assert_eq!(cursor.as_deref(), Some("src/a.rs"));
+            }
+            other => panic!("wrong call: {}", other.method()),
+        }
+        match &calls[4] {
+            Call::HealthReport {
+                dimension,
+                window_days,
+                lens,
+                limit,
+                ..
+            } => {
+                assert_eq!(dimension.as_deref(), Some("hotspots"));
+                assert_eq!(*window_days, Some(30), "`window` is the query key");
+                assert_eq!(lens.as_deref(), Some("churn"));
+                assert_eq!(*limit, Some(7));
+            }
+            other => panic!("wrong call: {}", other.method()),
+        }
+        match &calls[5] {
+            Call::GraphLevel {
+                level,
+                focus,
+                depth,
+                limit,
+                cursor,
+                ..
+            } => {
+                assert_eq!(level.as_deref(), Some("file"));
+                assert_eq!(focus.as_deref(), Some("mod:src"));
+                assert_eq!(*depth, Some(2));
+                assert_eq!(*limit, Some(100));
+                assert_eq!(cursor.as_deref(), Some("file:src/a.rs"));
+            }
+            other => panic!("wrong call: {}", other.method()),
+        }
+    }
+
+    #[test]
+    fn every_view_route_is_a_read_only_get() {
+        for (path, query) in VIEW_ROUTES {
+            let call = call_of(&view_request("GET", path, query)).unwrap();
+            assert!(!call.is_mutating(), "{path} must not mutate a worktree");
+            assert!(!call.is_destructive(), "{path} must not destroy history");
+
+            // The table matches on `("GET", path)`, so anything else falls through to "no such
+            // endpoint" rather than reaching the engine.
+            for method in ["POST", "PUT", "DELETE"] {
+                let (status, body) = call_of(&view_request(method, path, query))
+                    .expect_err("only GET is routed");
+                assert_eq!(status, 404, "{method} {path}");
+                assert!(body.contains("no such endpoint"), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_view_route_sits_behind_the_token_and_the_origin_checks() {
+        let token = "a".repeat(64);
+        for (path, query) in VIEW_ROUTES {
+            // No Authorization header at all, and a wrong one: both 401.
+            let bare = view_request("GET", path, query);
+            assert!(!authorised(&bare, &token), "{path} with no token");
+            let mut wrong = view_request("GET", path, query);
+            wrong
+                .headers
+                .insert("authorization".into(), format!("Bearer {}", "b".repeat(64)));
+            assert!(!authorised(&wrong, &token), "{path} with a wrong token");
+            let mut right = view_request("GET", path, query);
+            right
+                .headers
+                .insert("authorization".into(), format!("Bearer {token}"));
+            assert!(authorised(&right, &token), "{path} with the right token");
+
+            // A page on the internet cannot read the token, but without these it could still
+            // send the request — or make the browser treat its own name as ours.
+            let foreign = request(
+                "GET",
+                &format!("{path}?{query}"),
+                &[
+                    ("Host", "127.0.0.1:7878"),
+                    ("Origin", "https://evil.example"),
+                ],
+            );
+            assert!(
+                check_origin(&foreign).unwrap_err().contains("cross-origin"),
+                "{path} must refuse a foreign Origin"
+            );
+            let rebound = request(
+                "GET",
+                &format!("{path}?{query}"),
+                &[("Host", "attacker.example")],
+            );
+            assert!(
+                check_origin(&rebound)
+                    .unwrap_err()
+                    .contains("only answers to localhost"),
+                "{path} must refuse a foreign Host"
+            );
+        }
+    }
+
+    #[test]
+    fn the_route_table_performs_no_analysis() {
+        // `call_of` is a mapping. Analysis there would be untestable without a server and
+        // invisible to the CLI, which is why it lives in the Engine method and the crates
+        // below it.
+        let source = include_str!("http.rs");
+        let table = source
+            .split_once("fn call_of(request: &Request)")
+            .expect("the route table must still be its own function")
+            .1
+            .split_once("\nfn ")
+            .expect("and still be followed by another function")
+            .0;
+        for forbidden in [
+            "engram_graph::",
+            "engram_store::",
+            "engram_git::",
+            "views::",
+            "engine.",
+        ] {
+            assert!(
+                !table.contains(forbidden),
+                "the route table references {forbidden}; it maps a request to a Call and \
+                 nothing else"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_view_parameter_is_passed_through_as_absent_and_not_defaulted_here() {
+        // Defaults belong to the Engine method, so the CLI and an HTTP caller get the same one.
+        let call = call_of(&request(
+            "GET",
+            "/api/health",
+            &[("Host", "localhost")],
+        ))
+        .unwrap();
+        match call {
+            Call::HealthReport {
+                path,
+                dimension,
+                window_days,
+                lens,
+                limit,
+            } => {
+                assert!(path.is_none());
+                assert!(dimension.is_none());
+                assert!(window_days.is_none());
+                assert!(lens.is_none());
+                assert!(limit.is_none());
+            }
+            other => panic!("wrong call: {}", other.method()),
+        }
+    }
+
+    #[test]
+    fn there_is_no_lines_parameter_on_any_view_route() {
+        // Line-level churn is not implemented, so there is no parameter to gate and no budget
+        // hole to defend. A `?lines=` on the query is simply not read.
+        let call = call_of(&view_request("GET", "/api/health", "lines=1")).unwrap();
+        let json = serde_json::to_string(&call).unwrap();
+        assert!(!json.contains("lines"), "{json}");
     }
 }
