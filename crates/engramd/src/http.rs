@@ -39,6 +39,40 @@ use crate::engine::Engine;
 /// The single-page app, embedded so a release is two binaries and nothing else.
 const UI_HTML: &str = include_str!("../ui/index.html");
 
+/// The hand-written sibling assets, embedded for the same reason the page is.
+///
+/// An **exact-match compile-time list**, not a path join: there is no filesystem access here, so
+/// `/ui/../../etc/passwd` is simply not an entry and falls through to the existing 404. Each entry
+/// carries its own content type, because `nosniff` means a stylesheet served as JSON does not
+/// load.
+const ASSETS: &[(&str, &str, &str)] = &[
+    (
+        "/ui/app.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/app.css"),
+    ),
+    (
+        "/ui/common.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/common.js"),
+    ),
+    (
+        "/ui/view-architecture.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/view-architecture.js"),
+    ),
+    (
+        "/ui/view-health.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/view-health.js"),
+    ),
+    (
+        "/ui/view-graph.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/view-graph.js"),
+    ),
+];
+
 /// Where the token lives, relative to the state directory.
 pub const TOKEN_NAME: &str = "ui.token";
 
@@ -138,6 +172,14 @@ fn handle(engine: &Arc<Engine>, token: &str, stream: TcpStream) -> std::io::Resu
         );
     }
 
+    // The sibling assets, gated exactly as the page above is and for the same reason: a
+    // `<script src>` cannot send an `Authorization` header, so the token travels in the query the
+    // page already holds. This sits here rather than in `route()`, which has neither the writer
+    // nor the token in scope and whose answers are all served as `application/json`.
+    if let Some((status, content_type, body)) = asset_reply(&request, token) {
+        return respond(&mut writer, status, content_type, body);
+    }
+
     if !authorised(&request, token) {
         return respond(
             &mut writer,
@@ -149,6 +191,36 @@ fn handle(engine: &Arc<Engine>, token: &str, stream: TcpStream) -> std::io::Resu
 
     let (status, body) = route(engine, &request);
     respond(&mut writer, status, "application/json", body.as_bytes())
+}
+
+/// The answer for a `/ui/<asset>` request, or `None` when this is not one.
+///
+/// A function rather than an inline block in [`handle`] for one reason: `handle` needs a socket,
+/// so a branch inside it could only be tested by standing up a server, while this can be driven
+/// directly. Its position in `handle` is unchanged — below `check_origin`, above `authorised` —
+/// which is what gives an asset the same gating as the page.
+///
+/// `None` means "not an asset": an unknown `/ui/...` path, or any method other than `GET`, falls
+/// through to the existing route table and its `no such endpoint` 404. Because the match is exact
+/// and against a compile-time list, there is no filesystem access here and therefore no traversal
+/// to defend against — `/ui/../../etc/passwd` is simply not an entry.
+fn asset_reply(request: &Request, token: &str) -> Option<(u16, &'static str, &'static [u8])> {
+    if request.method != "GET" {
+        return None;
+    }
+    let &(_, content_type, body) = ASSETS.iter().find(|(p, _, _)| *p == request.path)?;
+    if !request
+        .query
+        .get("token")
+        .is_some_and(|t| constant_time_eq(t.as_bytes(), token.as_bytes()))
+    {
+        return Some((
+            401,
+            "text/plain",
+            b"missing or wrong token. Run `engram ui` to get the URL.".as_slice(),
+        ));
+    }
+    Some((200, content_type, body.as_bytes()))
 }
 
 /// Bearer token in the `Authorization` header, compared without early exit.
@@ -336,6 +408,22 @@ fn call_of(request: &Request) -> Result<Call, (u16, String)> {
             depth: num("depth"),
             limit: num("limit"),
             cursor: q("cursor"),
+        },
+        // The one blast-radius computation in the product, reached from the Code Health view's
+        // blast tab. `paths` arrives as a unit-separator-joined list because a path may contain
+        // a comma, a space or a newline, and the symbols cursor already sets that precedent.
+        ("GET", "/api/blast-radius") => Call::BlastRadius {
+            path: repo,
+            id: q("id"),
+            paths: q("paths")
+                .map(|v| {
+                    v.split('\u{1f}')
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            limit: num("limit"),
         },
         ("GET", "/api/adapters") => Call::AdapterSync { path: repo },
         // Preview only from the browser. A sweep deletes history irreversibly, and a click
@@ -562,6 +650,11 @@ fn respond(
     };
     // A restrictive CSP because the page is fully self-contained: no external scripts, styles,
     // fonts or images, so nothing legitimate is blocked and an injection has nowhere to reach.
+    //
+    // `'self'` is added to `script-src` and `style-src` and nowhere else, so the five same-origin
+    // assets above load. `'unsafe-inline'` stays because `index.html` still carries the bootstrap
+    // script and the timeline's critical styles. Everything else — images, fonts, frames, objects
+    // — is still `none` by inheritance from `default-src`.
     let headers = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
@@ -569,8 +662,8 @@ fn respond(
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
-         script-src 'unsafe-inline'; connect-src 'self'\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'self' 'unsafe-inline'; \
+         script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );
@@ -711,10 +804,27 @@ mod tests {
         assert_eq!(query.get("repo").unwrap(), "/w/my repo");
     }
 
+    /// The page and its five siblings, as `(name, text)`, for the whole-UI assertions below.
+    fn ui_files() -> Vec<(&'static str, &'static str)> {
+        let mut files = vec![("index.html", UI_HTML)];
+        files.extend(ASSETS.iter().map(|&(path, _, body)| (path, body)));
+        files
+    }
+
+    /// Only the three view assets. The no-polling rule is about these.
+    fn view_assets() -> Vec<(&'static str, &'static str)> {
+        ASSETS
+            .iter()
+            .filter(|(p, _, _)| p.starts_with("/ui/view-"))
+            .map(|&(path, _, body)| (path, body))
+            .collect()
+    }
+
     #[test]
     fn the_embedded_page_is_self_contained() {
         // The CSP forbids every external source, so an external reference would simply be blocked
-        // and the page would break in a confusing way.
+        // and the page would break in a confusing way. The five sibling assets are same-origin
+        // and served from `ASSETS`, so the rule now runs over all six files rather than one.
         //
         // The SVG namespace URI is exempt, and only that one. `createElementNS` requires it
         // verbatim, it is an identifier rather than an address, and nothing fetches it — but it
@@ -722,19 +832,471 @@ mod tests {
         // this string keeps the check strict about everything else rather than loosening the
         // pattern and letting a real CDN reference through.
         const SVG_NS: &str = "http://www.w3.org/2000/svg";
-        let page = UI_HTML.replace(SVG_NS, "");
 
-        for external in ["http://", "https://", "//cdn", "src=\"/"] {
-            assert!(
-                !page.contains(external),
-                "the UI references something external ({external}), which the CSP will block"
-            );
+        for (name, text) in ui_files() {
+            let stripped = text.replace(SVG_NS, "");
+            for external in ["http://", "https://", "//cdn"] {
+                assert!(
+                    !stripped.contains(external),
+                    "{name} references something external ({external}), which the CSP will block"
+                );
+            }
         }
         assert!(
             UI_HTML.matches(SVG_NS).count() <= 1,
             "only the one createElementNS call should need the SVG namespace"
         );
         assert!(UI_HTML.contains("<!doctype html>") || UI_HTML.contains("<!DOCTYPE html>"));
+
+        // Every `/ui/...` the page loads is an entry in `ASSETS`. The loader builds its URLs from
+        // a bare file name plus the token, so the names are what this checks.
+        for name in [
+            "app.css",
+            "common.js",
+            "view-architecture.js",
+            "view-health.js",
+            "view-graph.js",
+        ] {
+            assert!(UI_HTML.contains(name), "index.html must load {name}");
+            assert!(
+                ASSETS.iter().any(|(p, _, _)| *p == format!("/ui/{name}")),
+                "/ui/{name} must be in the allow-list"
+            );
+        }
+    }
+
+    #[test]
+    fn every_asset_is_served_with_its_own_content_type_when_the_query_token_matches() {
+        let token = "a".repeat(64);
+        for &(path, content_type, body) in ASSETS {
+            let r = request(
+                "GET",
+                &format!("{path}?token={token}"),
+                &[("Host", "127.0.0.1:7878")],
+            );
+            let (status, served_type, served) = asset_reply(&r, &token).expect("an asset");
+            assert_eq!(status, 200, "{path}");
+            assert_eq!(served_type, content_type, "{path}");
+            assert_eq!(served, body.as_bytes(), "{path}");
+            // `nosniff` is on every response, so a stylesheet served as JSON would not load. The
+            // content type has to be the asset's own.
+            if path.ends_with(".css") {
+                assert!(served_type.starts_with("text/css"), "{path}");
+            } else {
+                assert!(served_type.starts_with("text/javascript"), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_asset_without_the_right_query_token_is_refused() {
+        let token = "a".repeat(64);
+        for &(path, _, _) in ASSETS {
+            for target in [
+                path.to_owned(),
+                format!("{path}?token="),
+                format!("{path}?token={}", "b".repeat(64)),
+                format!("{path}?token={token}extra"),
+            ] {
+                let r = request("GET", &target, &[("Host", "127.0.0.1:7878")]);
+                let (status, _, _) = asset_reply(&r, &token).expect("still an asset path");
+                assert_eq!(status, 401, "{target} must not be served");
+            }
+        }
+    }
+
+    #[test]
+    fn an_asset_request_is_refused_outright_on_a_foreign_origin_or_host() {
+        // `asset_reply` sits below `check_origin` in `handle`, so these never reach it.
+        let token = "a".repeat(64);
+        let path = ASSETS[0].0;
+        let foreign = request(
+            "GET",
+            &format!("{path}?token={token}"),
+            &[
+                ("Host", "127.0.0.1:7878"),
+                ("Origin", "https://evil.example"),
+            ],
+        );
+        assert!(check_origin(&foreign).unwrap_err().contains("cross-origin"));
+        let rebound = request(
+            "GET",
+            &format!("{path}?token={token}"),
+            &[("Host", "attacker.example")],
+        );
+        assert!(
+            check_origin(&rebound)
+                .unwrap_err()
+                .contains("only answers to localhost")
+        );
+    }
+
+    #[test]
+    fn only_get_reaches_an_asset_and_an_unknown_ui_path_is_a_404() {
+        let token = "a".repeat(64);
+        let path = ASSETS[0].0;
+        for method in ["POST", "PUT", "DELETE", "HEAD"] {
+            let r = request(
+                method,
+                &format!("{path}?token={token}"),
+                &[("Host", "127.0.0.1:7878")],
+            );
+            assert!(
+                asset_reply(&r, &token).is_none(),
+                "{method} must fall through to the route table"
+            );
+            let (status, body) = call_of(&r).expect_err("and the route table must refuse it");
+            assert_eq!(status, 404);
+            assert!(body.contains("no such endpoint"), "{body}");
+        }
+
+        // Exact match against a compile-time list: there is no path join, so there is no
+        // traversal to defend. Both of these are simply not entries.
+        for target in [
+            "/ui/nope.js",
+            "/ui/../../etc/passwd",
+            "/ui/",
+            "/ui/app.css/",
+            "/UI/app.css",
+        ] {
+            let r = request(
+                "GET",
+                &format!("{target}?token={token}"),
+                &[("Host", "127.0.0.1:7878")],
+            );
+            assert!(
+                asset_reply(&r, &token).is_none(),
+                "{target} is not an asset"
+            );
+            let (status, body) = call_of(&r).expect_err("and is not a route either");
+            assert_eq!(status, 404, "{target}");
+            assert!(body.contains("no such endpoint"), "{target}: {body}");
+        }
+    }
+
+    #[test]
+    fn the_csp_widens_to_self_and_no_further() {
+        // The header is built in `respond`, so the assertion is over this file's own text — the
+        // alternative is a socket, and the thing being checked is one string literal.
+        let source = include_str!("http.rs");
+        let csp = source
+            .split_once("Content-Security-Policy: ")
+            .expect("the CSP must still be set")
+            .1
+            .split_once("\\r\\n")
+            .expect("and still be one header")
+            .0;
+        assert!(csp.contains("default-src 'none'"), "{csp}");
+        assert!(csp.contains("script-src 'self' 'unsafe-inline'"), "{csp}");
+        assert!(csp.contains("style-src 'self' 'unsafe-inline'"), "{csp}");
+        assert!(csp.contains("connect-src 'self'"), "{csp}");
+        // Nothing else gains a source. Images, fonts, frames and objects stay `none` by
+        // inheritance, and `'unsafe-eval'` never appears.
+        for forbidden in [
+            "img-src",
+            "font-src",
+            "frame-src",
+            "object-src",
+            "unsafe-eval",
+            "*",
+        ] {
+            assert!(
+                !csp.contains(forbidden),
+                "the CSP must not mention {forbidden}: {csp}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bootstrap_contract_holds_between_the_page_and_the_assets() {
+        // The seven helpers stay inline in the page, because the page calls `refresh()` at top
+        // level: if they moved to an asset, that call would run before the asset loaded and the
+        // timeline would be broken on load.
+        for helper in [
+            "async function api(",
+            "const el = (",
+            "const svgEl = (",
+            "function banner(",
+            "const ago = (",
+            "const short = (",
+            "function blastSvg(",
+        ] {
+            assert!(
+                UI_HTML.contains(helper),
+                "index.html must still declare {helper}"
+            );
+        }
+        assert!(
+            UI_HTML.contains("\nrefresh();"),
+            "index.html must still call refresh() at top level"
+        );
+
+        let common = ASSETS
+            .iter()
+            .find(|(p, _, _)| *p == "/ui/common.js")
+            .expect("common.js")
+            .2;
+        for helper in [
+            "function api(",
+            "const el =",
+            "const svgEl =",
+            "function banner(",
+            "const ago =",
+            "const short =",
+            "function blastSvg(",
+        ] {
+            assert!(
+                !common.contains(helper),
+                "common.js must not redeclare {helper}: a duplicate const across two classic \
+                 scripts is a load-time error"
+            );
+        }
+
+        // View scripts reach the page's helpers as bare names through the global lexical scope. A
+        // top-level `const` is global-lexical and is *not* a property of `window`, so
+        // `window.el` is undefined while `el` works. One rule: bare names only.
+        for (name, text) in ui_files() {
+            if name == "index.html" {
+                continue;
+            }
+            for through_window in [
+                "window.api",
+                "window.el",
+                "window.svgEl",
+                "window.banner",
+                "window.ago",
+                "window.short",
+                "window.blastSvg",
+            ] {
+                assert!(
+                    !text.contains(through_window),
+                    "{name} reaches a page helper through {through_window}, which is undefined"
+                );
+            }
+        }
+        // The one deliberate exception, and it is an assignment rather than a declaration for
+        // exactly that reason.
+        assert!(UI_HTML.contains("window.EngramViews = {}"));
+        for name in ["architecture", "health", "graph"] {
+            assert!(
+                ui_files()
+                    .iter()
+                    .any(|(_, t)| t.contains(&format!("window.EngramViews.{name} ="))),
+                "no view registers as {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_ui_asset_uses_an_html_sink_or_eval() {
+        // Everything the daemon returns — paths, symbol names, commit subjects — is appended as a
+        // text node. There is no path from repository content to parsed markup, and this is the
+        // assertion that keeps it that way.
+        for (name, text) in ui_files() {
+            for sink in [
+                "innerHTML",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+                "eval(",
+                "new Function",
+            ] {
+                assert!(!text.contains(sink), "{name} uses {sink}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_three_view_assets_do_not_poll() {
+        // These views read a snapshot tree, walk git history and parse manifests inside the
+        // request. They fetch when a tab is activated and when Refresh is pressed, and that is
+        // all. `index.html`'s five-second timeline interval is the one permitted occurrence.
+        for (name, text) in view_assets() {
+            assert!(!text.contains("setInterval"), "{name} polls");
+            assert!(
+                !text.contains("setTimeout"),
+                "{name} has a timer; if a debounce is ever needed here it must be a single-shot \
+                 with a cleared handle, and this assertion updated to say so"
+            );
+        }
+        assert_eq!(
+            UI_HTML.matches("setInterval").count(),
+            1,
+            "index.html's timeline interval is the only one in the UI"
+        );
+    }
+
+    #[test]
+    fn the_architecture_view_says_it_is_not_a_call_graph_and_nothing_labels_itself_one() {
+        let arch = ASSETS
+            .iter()
+            .find(|(p, _, _)| *p == "/ui/view-architecture.js")
+            .expect("view-architecture.js")
+            .2;
+        assert!(
+            arch.contains(
+                "Not a call graph. Engram never sees call sites, and an import is not a call."
+            ),
+            "the disclaimer must be on screen verbatim"
+        );
+
+        // The negative half: every occurrence of the phrase across the five assets is inside a
+        // sentence that denies it, never a heading, a tab label, a button or a column name.
+        for (name, text) in ASSETS.iter().map(|&(p, _, b)| (p, b)) {
+            for (offset, _) in text.match_indices("call graph") {
+                // The words immediately before the phrase have to deny it. A heading, a tab
+                // label, a button or a column name cannot pass this: only a sentence that says
+                // the thing does not exist can.
+                let before = &text[offset.saturating_sub(16)..offset];
+                assert!(
+                    before.ends_with("not a ")
+                        || before.ends_with("Not a ")
+                        || before.ends_with("be a "),
+                    "{name} mentions a call graph outside a disclaimer, after: {before:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_in_the_ui_calls_a_file_dead_or_offers_to_delete_one() {
+        // The dimension is a list of candidates requiring human judgement. The identifiers
+        // `dead_code`, `--dead-code`, `dead-code candidate` and the CSS class are exempt by name,
+        // because a JSON key, a wire token and a class are not prose.
+        const ALLOWED: [&str; 6] = [
+            "dead_code",
+            "--dead-code",
+            "dead-code candidate",
+            "dead-code candidates",
+            "Dead-code candidates",
+            "dead_candidate_tier",
+        ];
+        for (name, text) in ui_files() {
+            for forbidden in ["unused", "safe to delete"] {
+                assert!(!text.contains(forbidden), "{name} says {forbidden}");
+            }
+            for (offset, _) in text.match_indices("dead") {
+                let tail = &text[offset..];
+                let exempt = ALLOWED.iter().any(|a| tail.starts_with(a));
+                let nearby =
+                    &text[offset.saturating_sub(120)..usize::min(text.len(), offset + 160)];
+                assert!(
+                    exempt || nearby.contains("candidate"),
+                    "{name} uses \"dead\" without \"candidate\" nearby: {nearby}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_health_views_blast_tab_reuses_the_one_blast_radius_computation() {
+        let health = ASSETS
+            .iter()
+            .find(|(p, _, _)| *p == "/ui/view-health.js")
+            .expect("view-health.js")
+            .2;
+        assert!(
+            health.contains("/api/blast-radius"),
+            "the blast tab must issue the existing call"
+        );
+        assert!(
+            health.contains("blastSvg("),
+            "and render through the existing drawing code"
+        );
+        // Not a second implementation: nothing here reads the co-change or import endpoints to
+        // rebuild that answer by hand.
+        for second in ["/api/arch/coupling", "/api/arch/map"] {
+            assert!(
+                !health.contains(second),
+                "view-health.js reads {second}; the blast radius has exactly one implementation"
+            );
+        }
+        assert!(
+            matches!(
+                call_of(&request(
+                    "GET",
+                    "/api/blast-radius?paths=src%2Fa.rs%1Fsrc%2Fb.rs&limit=5",
+                    &[("Host", "localhost")],
+                )),
+                Ok(Call::BlastRadius { .. })
+            ),
+            "and the route must map to it"
+        );
+    }
+
+    #[test]
+    fn the_blast_route_splits_paths_on_the_unit_separator_and_is_read_only() {
+        // A path may contain a comma, a space or a newline — the hostile fixture has all three —
+        // so the separator is one that cannot appear in a path.
+        let call = call_of(&request(
+            "GET",
+            "/api/blast-radius?paths=a%20b.rs%1Fc%2Cd.rs%1F%1F&limit=3",
+            &[("Host", "localhost")],
+        ))
+        .unwrap();
+        match &call {
+            Call::BlastRadius { paths, limit, .. } => {
+                assert_eq!(paths, &["a b.rs".to_owned(), "c,d.rs".to_owned()]);
+                assert_eq!(*limit, Some(3));
+            }
+            other => panic!("wrong call: {}", other.method()),
+        }
+        assert!(!call.is_mutating());
+        assert!(!call.is_destructive());
+    }
+
+    #[test]
+    fn every_string_drawn_on_the_canvas_passes_through_the_label_sanitiser() {
+        // Paths and symbol names are repository content, which is to say attacker-controlled.
+        // `fillText` cannot execute anything, but a bidi override inside a path visually reorders
+        // the label, so `src/safe.rs<U+202E>gpj.exe` can be made to read as a different file than
+        // it is — a lie told by the one view whose job is saying which file to worry about.
+        let graph = ASSETS
+            .iter()
+            .find(|(p, _, _)| *p == "/ui/view-graph.js")
+            .expect("view-graph.js")
+            .2;
+        let sites: Vec<usize> = graph.match_indices("fillText(").map(|(i, _)| i).collect();
+        assert!(!sites.is_empty(), "the canvas must draw some text");
+        for offset in sites {
+            let before = &graph[offset.saturating_sub(700)..offset];
+            assert!(
+                before.contains("sanitiseLabel("),
+                "a fillText call draws a string that did not come from sanitiseLabel"
+            );
+        }
+        // And the sanitiser itself strips what it claims to: the control range, the bidi
+        // overrides and the isolates, and it truncates from the left so a path's distinguishing
+        // tail survives.
+        let common = ASSETS
+            .iter()
+            .find(|(p, _, _)| *p == "/ui/common.js")
+            .expect("common.js")
+            .2;
+        for required in [
+            "const MAX_LABEL_CHARS = 64",
+            "c < 0x20",
+            "0x202a",
+            "0x202e",
+            "0x2066",
+            "0x2069",
+        ] {
+            assert!(
+                common.contains(required),
+                "sanitiseLabel must handle {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ui_never_presents_a_symbol_to_symbol_edge() {
+        // There is no call graph in this product, so there is no edge kind beyond the two the
+        // daemon emits. An asset inventing a third would be inventing a claim.
+        for (name, text) in ui_files() {
+            for invented in ["\"calls\"", "'calls'", "call_edges", "callers_of"] {
+                assert!(!text.contains(invented), "{name} invents {invented}");
+            }
+        }
     }
 
     /// The six view endpoints, with the query a real caller sends.

@@ -414,7 +414,17 @@ importer depends on. `impl T` blocks attribute to `T`. Measured on this workspac
 package import needs call sites, which is out of scope.
 
 **Not built, and not planned:** a general call graph, call-site analysis, type resolution, C4
-views, an architecture map, test impact.
+views, test impact.
+
+**Since built, from the same data and no new data source: an architecture view.** The line above
+used to say "an architecture map" too. Three read-only views — Architecture, Code Health and the
+Knowledge Graph — now compose the same `file_import` edges, the same burst history and the
+repository's own git log into a map, a composite health score and a navigable graph (§4.9). They
+add no tier: the edges are still tier 2's resolve-or-drop import edges, the co-change is still
+tier 1's correlation, and no call graph was built. What is new is composition, nine CLI command
+forms (`engram architecture map|coupling|deps|symbols`, `engram health` with four dimension flags,
+`engram graph`) and a presentation rule — every number is measured or explicitly absent with a
+reason.
 
 ### 4.5 Storage — SQLite, and only SQLite at first
 
@@ -507,6 +517,33 @@ without touching it.
 What is honoured from this section is the part that mattered: the homepage is a vertical list of
 intents, newest first, and there is no graph on it. Blast radius appears only as the handful of
 stranded files beside one restore's scope, drawn as hand-written SVG in two columns.
+
+**The three views that followed, and what they are honestly worth.** Three read-only views —
+Architecture, Code Health and Knowledge Graph — now sit behind nav tabs beside the timeline, as
+five hand-written checked-in assets under `crates/engramd/ui/` served from a compile-time
+allow-list by the same hand-written server. Still no React, no npm, no bundler and no build step;
+the Knowledge Graph is Canvas 2D with a hand-written camera, a deterministic nested-grid layout
+and a spatial index, which is why the "Sigma.js for 10k+ nodes" row above stayed unspent. The
+views compute on demand inside the request under a stated budget — no derived table, no warm-up,
+nothing added to the capture path — and they fetch when a tab is activated or Refresh is pressed,
+never on a timer.
+
+Every number they publish is either measured or explicitly absent with a reason, which is the one
+discipline that makes them worth shipping at all. The limitations are on screen, not in a footnote:
+
+- **No call graph.** Engram parses import statements and never sees a call site, so there is no
+  symbol-to-symbol edge anywhere in the product. The graph legend and the node detail say so.
+- **Co-change is correlation**, measured from Engram's own edit bursts, with bulk bursts excluded
+  and counted — not a proven dependency.
+- **Dead code is a list of candidates** in confidence tiers, each with its reason and the entry
+  points that were excluded by a named rule. No row says "unused", and no button deletes anything.
+- **Ownership is raw git identity**, case-folded on the email, with no mailmap merging, so one
+  person with two addresses appears twice.
+- **Fix history is a word match on commit subjects** — a heuristic, not ground truth.
+- **The composite score covers five dimensions and names five it does not cover** (test coverage,
+  security findings, performance, documentation drift, complexity), each with the reason it is
+  absent. A dimension with no measurement is dropped from numerator *and* denominator, never
+  counted as zero.
 
 **Security shape of that surface, since it rewrites files.** Bound to `127.0.0.1` with no option
 to bind anything else — `0.0.0.0` was rejected because the API is a remote file-deletion

@@ -35,6 +35,11 @@
   header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .02em; }
   header .repo { color: var(--dim); font-family: var(--mono); font-size: 12px; }
   header .spacer { flex: 1; }
+  /* The view switcher. Kept here with the other critical styles so the nav is laid out before
+     app.css arrives — the three view tabs are disabled until their assets register, so a tab is
+     never clickable while its code is absent. */
+  #nav { display: flex; gap: 6px; }
+  #nav button[aria-selected="true"] { border-color: var(--accent); color: var(--accent); }
   button {
     font: inherit; background: var(--panel); color: var(--text);
     border: 1px solid var(--line); border-radius: 6px; padding: 5px 11px; cursor: pointer;
@@ -44,6 +49,10 @@
   button.danger { border-color: #5a2a36; color: var(--danger); }
   button.danger:hover:not(:disabled) { border-color: var(--danger); }
   main { display: grid; grid-template-columns: minmax(340px, 420px) 1fr; min-height: calc(100vh - 53px); }
+  /* `display: grid` above outranks the `hidden` attribute's user-agent `display: none`, so
+     without this the timeline stays on screen while a view is showing and the view renders
+     below the fold. Found by looking at a screenshot, which is the only way it shows up. */
+  main[hidden], #view-host[hidden] { display: none; }
   #list { border-right: 1px solid var(--line); overflow-y: auto; }
   #detail { padding: 20px 24px; overflow-y: auto; }
   .intent {
@@ -111,6 +120,12 @@
 <header>
   <h1>Engram</h1>
   <span class="repo" id="repo">connecting…</span>
+  <nav id="nav" aria-label="Views">
+    <button id="nav-timeline" aria-selected="true">Timeline</button>
+    <button id="nav-architecture" aria-selected="false" disabled>Architecture</button>
+    <button id="nav-health" aria-selected="false" disabled>Code Health</button>
+    <button id="nav-graph" aria-selected="false" disabled>Knowledge Graph</button>
+  </nav>
   <span class="spacer"></span>
   <button id="refresh">Refresh</button>
   <button id="undo" title="Reverse the last restore">Undo last restore</button>
@@ -122,6 +137,9 @@
   <div id="list"><div class="empty">Loading…</div></div>
   <div id="detail"><div class="empty">Select an intent.</div></div>
 </main>
+
+<!-- The three views mount here. One at a time, and never while the timeline is showing. -->
+<div id="view-host" hidden></div>
 
 <dialog id="confirm">
   <h3 id="confirm-title">Restore?</h3>
@@ -138,8 +156,16 @@
 // The token arrives in the URL so a single click on the printed link works. It is moved into memory
 // and stripped from the address bar immediately, so it does not sit in history or get copied out of
 // the location bar by accident.
+// Only the token is stripped. Every other parameter is preserved, because `?node=` is a deep link
+// into the Knowledge Graph and view-graph.js reads it from `location.search` after the assets load
+// — which can be arbitrarily late on a slow machine.
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
-history.replaceState(null, "", location.pathname);
+{
+  const rest = new URLSearchParams(location.search);
+  rest.delete("token");
+  const query = rest.toString();
+  history.replaceState(null, "", location.pathname + (query ? "?" + query : "") + location.hash);
+}
 
 const $ = (id) => document.getElementById(id);
 let intents = [];
@@ -266,6 +292,103 @@ function blastSvg(scope, coupled) {
     "  ·  right: left unchanged" + tail(right, coupled.length));
   return el("div", {}, svg, caption);
 }
+
+// ---------------------------------------------------------------------------
+// The asset loader and the view switcher.
+//
+// Declared below the helpers above, because the three view scripts are injected as *classic*
+// scripts and reach `api`, `el`, `svgEl`, `banner`, `ago`, `short` and `blastSvg` as bare names
+// through the global lexical scope. `type="module"` would hide all seven; top-level `await` is a
+// syntax error in a classic script. Hence an async IIFE, and one registration global.
+//
+// `window.EngramViews` is an assignment rather than a declaration, so it really is a property of
+// `window` — the single deliberate exception to the bare-name rule.
+// ---------------------------------------------------------------------------
+window.EngramViews = {};
+
+const VIEW_NAMES = ["architecture", "health", "graph"];
+let activeView = null;
+
+const loadAsset = (name, as_) => new Promise((resolve, reject) => {
+  const url = "/ui/" + name + "?token=" + encodeURIComponent(TOKEN);
+  const e = as_ === "css"
+    ? Object.assign(document.createElement("link"), { rel: "stylesheet", href: url })
+    : Object.assign(document.createElement("script"), { src: url });
+  e.onload = () => resolve(name);
+  e.onerror = () => reject(new Error("could not load " + name));
+  document.head.append(e);
+});
+
+// Switching is explicit and so is every fetch: a view loads its data when it is activated and
+// when its own Refresh button is pressed. The 5 s timeline poll below is deliberately not wired
+// to them — three analytical views re-reading a repository every five seconds would be a cost
+// nobody asked for.
+function showView(name) {
+  for (const id of ["timeline", ...VIEW_NAMES]) {
+    const tab = $("nav-" + id);
+    if (tab) tab.setAttribute("aria-selected", String(id === name));
+  }
+  const host = $("view-host");
+  if (name === "timeline") {
+    if (activeView && window.EngramViews[activeView] && window.EngramViews[activeView].teardown) {
+      window.EngramViews[activeView].teardown();
+    }
+    activeView = null;
+    host.hidden = true;
+    host.replaceChildren();
+    document.querySelector("main").hidden = false;
+    return;
+  }
+  if (activeView === name) {
+    window.EngramViews[name].refresh();
+    return;
+  }
+  if (activeView && window.EngramViews[activeView] && window.EngramViews[activeView].teardown) {
+    window.EngramViews[activeView].teardown();
+  }
+  activeView = name;
+  document.querySelector("main").hidden = true;
+  host.hidden = false;
+  host.replaceChildren();
+  window.EngramViews[name].mount(host);
+}
+
+function initViews() {
+  const missing = VIEW_NAMES.filter((n) => !window.EngramViews[n]);
+  for (const name of VIEW_NAMES) {
+    const tab = $("nav-" + name);
+    if (!tab) continue;
+    if (window.EngramViews[name]) {
+      tab.disabled = false;
+      tab.addEventListener("click", () => showView(name));
+    } else {
+      tab.title = "this view failed to load";
+    }
+  }
+  $("nav-timeline").addEventListener("click", () => showView("timeline"));
+  if (missing.length) {
+    $("notices").append(banner("danger",
+      "These views did not load and their tabs are disabled: " + missing.join(", ") +
+      ". The timeline is unaffected; reload to retry."));
+  }
+  // A `?node=` deep link lands on the graph, focused. The parameter survives the token strip
+  // above, so it is still in `location.search` however late this runs.
+  const node = new URLSearchParams(location.search).get("node");
+  if (node && window.EngramViews.graph) showView("graph");
+}
+
+(async () => {
+  try {
+    await loadAsset("app.css", "css");
+    await loadAsset("common.js");       // first: the three views use its helpers
+    await Promise.all(["view-architecture.js", "view-health.js", "view-graph.js"]
+      .map((n) => loadAsset(n)));
+  } catch (e) {
+    $("notices").append(banner("danger",
+      e.message + ". The timeline still works; reload to retry."));
+  }
+  initViews();
+})();
 
 async function loadStatus() {
   try {

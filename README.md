@@ -22,10 +22,10 @@ engram redo                      # changed your mind again
 ## Status
 
 **Working, unpolished.** Implementation steps 1 through 6 of the
-[build order](docs/DESIGN-PHASE1.md#17-build-order) are done, plus the gap-closure and
-blast-radius work that followed them. 503 tests, including acceptance tests that drive the real
-binaries against real git repositories; clippy clean at `-D warnings`. Step 7 — *use it for a
-week before building any UI* — is **not** done, and it is the step the whole phase exists to
+[build order](docs/DESIGN-PHASE1.md#17-build-order) are done, plus the gap-closure, blast-radius
+and codemap-views work that followed them. 807 tests, including acceptance tests that drive the
+real binaries against real git repositories; clippy clean at `-D warnings`. Step 7 — *use it for
+a week before building any UI* — is **not** done, and it is the step the whole phase exists to
 reach.
 
 You can point it at a repository today:
@@ -48,6 +48,29 @@ engram policy explain <path>         # which rule decided, at which level
 engram doctor                        # what is degraded, and why
 ```
 
+Structure and triage, from the same data and no new data source:
+
+```sh
+engram architecture map              # the import graph, grouped into communities
+engram architecture map --scope communities --format dot
+engram architecture coupling         # files that change together (correlation, not dependency)
+engram architecture deps             # declared dependencies, verbatim from the manifests
+engram architecture symbols --file crates/engramd/src    # declarations, and who names them
+
+engram health --hotspots             # churn × dependents × co-change fan-out, plus a composite
+engram health --hotspots --lens churn --window 30
+engram health --ownership            # the author distribution per file, and the bus factor
+engram health --dead-code            # candidates in confidence tiers, with the reason for each
+engram health --trend                # churn and fix history bucketed from git
+
+engram graph --level file            # one level of the graph: repo, module, file or symbol
+engram graph --level symbol --focus file:crates/engramd/src/http.rs
+```
+
+`--format dot` and `--format mermaid` work on `architecture map`, `architecture coupling`,
+`health --hotspots` and `graph`. The other forms carry the flag and refuse those two values with
+a reason rather than printing a graph of something that is not one.
+
 `undo` and `redo` are scoped to the paths the restore touched, not the whole worktree. That
 distinction matters: the pre-image was captured immediately before the restore, so a
 whole-tree reversal would delete anything you created afterwards.
@@ -66,10 +89,25 @@ It leads with a timeline of intents, not a graph — see the strategic bet below
 `127.0.0.1` with no option to bind anything else, so remote access is an SSH tunnel; the API is a
 remote file-deletion primitive, and `0.0.0.0` was never going to be a flag.
 
-**There is still no code map.** What exists now is blast radius *scoped to a restore* — "what does
-reverting these paths strand" — in three tiers: burst co-change, resolved import edges, and
-symbol-level narrowing. An explorable architecture view, a call graph and test impact remain
-unbuilt, and deliberately so ([DESIGN.md §4.3](DESIGN.md#43-structural-blast-radius--three-tiers)).
+Three read-only views sit behind nav tabs beside the timeline, and they are the same answers the
+commands above print:
+
+| View | What it shows | What it is not |
+|---|---|---|
+| **Architecture** | The import graph as a map with community grouping, co-change pairs, declared dependencies, and the symbol index | Not a call graph. Engram parses import statements and never sees a call site, so there is no symbol-to-symbol edge anywhere |
+| **Code Health** | Hotspots with every input of the composite as its own column, ownership distributions, dead-code candidates in tiers, a weekly trend, and the blast radius of a chosen path | Not a verdict. Five dimensions are measured, five are named as not measured with the reason, and a dimension with no measurement is never counted as zero |
+| **Knowledge Graph** | Repository, directory, file and symbol levels on a Canvas 2D camera with continuous zoom, directory clusters whose counts come from the server, and a keyboard-navigable DOM mirror beside the canvas | Not a layout engine and not a 3D city. The grid is deterministic, so the same repository draws the same picture twice |
+
+The three views fetch when their tab is activated and when their own Refresh button is pressed.
+They never poll, because each one reads a snapshot tree, walks git history or parses manifests
+inside the request. The UI remains hand-written HTML, CSS and ES2020 with no npm, no bundler and
+no build step; `crates/engramd/ui/` holds five checked-in assets served from a compile-time
+allow-list, token-gated exactly as the page is.
+
+**What is still not a code map.** No call graph, no call-site analysis, no type resolution, no
+C4 views and no test impact ([DESIGN.md §4.3](DESIGN.md#43-structural-blast-radius--three-tiers)).
+Blast radius is still one question — what a path-scoped restore strands — answered in three
+tiers: burst co-change, resolved import edges and symbol-level narrowing.
 
 ## Design
 
@@ -77,14 +115,15 @@ unbuilt, and deliberately so ([DESIGN.md §4.3](DESIGN.md#43-structural-blast-ra
 |---|---|
 | [`DESIGN.md`](DESIGN.md) | Problem, prior art, strategic bet, phasing |
 | [`docs/DESIGN-PHASE1.md`](docs/DESIGN-PHASE1.md) | Phase 1 engineering design: architecture, snapshot/restore algorithms, capture policy, MCP, recorded decisions |
-| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the four diagrams embedded in these documents |
+| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the diagrams embedded in these documents, including [`codemap-views.mmd`](docs/diagrams/codemap-views.mmd) — where each view's numbers come from |
 | [`schema/0001_init.sql`](schema/0001_init.sql) | The data model, with the measurements that justify its shape |
 | [`schema/0002_notices.sql`](schema/0002_notices.sql) | `agent_notice` — telling an agent the tree moved under it |
 | [`schema/0003_imports.sql`](schema/0003_imports.sql) | `file_import`, `file_import_scan` — import edges |
 | [`schema/0004_import_symbols.sql`](schema/0004_import_symbols.sql) | `file_import.symbols` — what an import brings in |
+| [`schema/0005_scan_version.sql`](schema/0005_scan_version.sql) | `file_import_scan.scanner`, `file_import_scan.derived_seq` — the memo knows which scanner derived it, and which pass |
 | [`schema/smoke_0001.sql`](schema/smoke_0001.sql) | Executable documentation of the write order |
 
-Schema version 4, four migrations.
+Schema version 5, five migrations.
 
 The strategic bet, stated plainly because it drives every other decision: **the painkiller
 is restore, not visualisation.** CodeSee built the beautiful map, raised ~$10M, and shut
@@ -158,9 +197,15 @@ Worth stating, because every major coding agent now ships some form of restore:
   an agent host, so it tells the agent instead. That is weaker, and it is unreachable from
   outside an agent host rather than merely unbuilt.
 - **It does not branch.** The timeline is linear; you can go back, not sideways.
-- **It has no code map.** No call graph, no call-site analysis, no type resolution, no C4 views,
-  no architecture explorer, no test impact. Blast radius answers one question — what a
-  path-scoped restore strands — and nothing wider.
+- **It has no call graph.** No call-site analysis, no type resolution, no C4 views, no test
+  impact. There is an architecture view now, and its edges are import statements: Engram knows
+  which names a file brings in and which it declares, never which it calls. An import is not a
+  call, and the views say so where a reader would otherwise assume otherwise.
+- **Its analysis carries its own caveats, on screen.** Co-change is correlation from edit
+  history, not dependency. Dead code is a list of candidates in confidence tiers with the reason
+  for each, never a finding, and nothing in the UI deletes anything. Ownership is raw git
+  identity with no mailmap merging, so one person with two email addresses appears twice. Fix
+  history is a word match on commit subjects. Churn is counted in commits, never lines.
 - **It parses no code beyond import statements.** There is no tree-sitter and no language server
   in the tree. Symbols are names a file declares at its top level, and the edges are the ones
   that resolve to a file actually captured in the snapshot.
@@ -193,7 +238,7 @@ distrust the rest:
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 503 tests
+cargo test --workspace        # 807 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin engramd       # creates and migrates the index, then exits
 ```
@@ -209,12 +254,14 @@ Nine crates, three process roles.
 crates/engram-core     domain types; enums mirroring the SQL CHECK constraints
 crates/engram-store    the schema, the restore journal, retention, notices, co-change
 crates/engram-git      snapshot and restore against the git object database, unified diff
-crates/engram-graph    import edges: scan, resolve-or-drop, symbol extraction
+crates/engram-graph    import edges: scan, resolve-or-drop, symbol extraction; communities,
+                       manifests, entry points, dead-code tiers, health scoring, node ids
 crates/engram-watch    watching, burst detection, capture policy, secret scan
 crates/engram-intent   MCP server and attribution
 crates/engram-rpc      wire types and transport shared by daemon, CLI and MCP
-crates/engramd         the daemon: socket server, watch threads, single writer, web UI,
-                       session adapters for Claude Code and Cursor
+crates/engramd         the daemon: socket server, watch threads, single writer, web UI
+                       (index.html plus five checked-in assets under ui/), the views
+                       composition layer, session adapters for Claude Code and Cursor
 crates/engram-cli      the `engram` binary, and the MCP server entry point
 ```
 

@@ -1,0 +1,61 @@
+---
+title: Engram — the three views, and where every number comes from
+---
+graph TD
+    subgraph sources["data already held — no new data source"]
+        TREE["latest snapshot row<br/>the authoritative file set"]
+        EDGE["file_import rows (migrations 0003–0005)<br/>resolve-or-drop import edges"]
+        BURST["file_change grouped by burst_id<br/>Engram's own edit history"]
+        GITLOG["the repository's own git log<br/>read through engram-git"]
+        MANI["manifests in the snapshot tree<br/>five formats, declared names only"]
+        BLOB["tree blobs<br/>read inside the request, under a budget"]
+    end
+
+    subgraph analysis["pure analysis — engram-graph, no I/O, no SQL"]
+        COMM["communities<br/>label propagation, 20-iteration cap"]
+        SCORE["health composite<br/>five weighted dimensions, missing ones dropped"]
+        TIER["dead-code candidates<br/>tiers a/b/c plus excluded entry points"]
+        LEVELS["node-id grammar and level lifting<br/>repo: mod: file: sym:"]
+        SYMS["top-level declarations<br/>names a file declares"]
+    end
+
+    subgraph compose["composition — engramd::views, on demand, no cache"]
+        LEDGER["derivation ledger<br/>measured, or absent with a reason"]
+        NOTES["honesty statements as data<br/>subject · derived from · blind spot"]
+    end
+
+    subgraph surfaces["one answer, two renderers"]
+        CLI["engram architecture | health | graph<br/>nine command forms, --json, dot, mermaid"]
+        VIEWS["web UI: Architecture · Code Health · Knowledge Graph<br/>fetch on tab activation and Refresh only"]
+    end
+
+    TREE --> LEVELS
+    TREE --> TIER
+    EDGE --> COMM
+    EDGE --> TIER
+    EDGE --> LEVELS
+    BURST --> SCORE
+    GITLOG --> SCORE
+    MANI --> TIER
+    BLOB --> SYMS
+    BLOB --> TIER
+
+    COMM --> LEDGER
+    SCORE --> LEDGER
+    TIER --> LEDGER
+    LEVELS --> LEDGER
+    SYMS --> LEDGER
+
+    LEDGER --> NOTES
+    NOTES --> CLI
+    NOTES --> VIEWS
+
+    NOCALL["no call graph anywhere:<br/>Engram never sees a call site,<br/>so there is no symbol-to-symbol edge"]
+    CORR["co-change is correlation,<br/>bulk bursts excluded and counted"]
+    CAND["dead code is candidates requiring judgement,<br/>never a finding and never a deletion"]
+    NOTCOV["five dimensions not covered at all:<br/>coverage · security · performance ·<br/>doc drift · complexity — never zero-filled"]
+
+    VIEWS --- NOCALL
+    VIEWS --- CORR
+    VIEWS --- CAND
+    VIEWS --- NOTCOV
