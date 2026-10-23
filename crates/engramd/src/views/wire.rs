@@ -250,7 +250,7 @@ mod tests {
     use engram_graph::health::Inputs;
     use engram_graph::manifests::{DepKind, VersionSource};
     use engram_graph::symbols::Kind;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// The JSON keys a mirror serialises to.
     ///
@@ -628,6 +628,34 @@ mod tests {
             ])
         );
         assert!(!derivation(&d).complete);
+    }
+
+    #[test]
+    fn view_coverage_keys_agree_with_the_snapshot_row() {
+        // The last pair in §7.2.0's table: `store::queries::SnapshotRef` is mirrored by
+        // `ViewCoverage`'s `snapshot_id` / `tree` / `captured_at`. The conversion lives in
+        // `views::coverage_of` rather than here — it needs the tree listing and the scan rows,
+        // which no other mirror does — but the key agreement is asserted with the rest of the
+        // table, because this is where a wire rename is meant to fail.
+        let tree = crate::views::tests_support::tree_of(&["src/a.rs"]);
+        let got = crate::views::coverage_of(&tree, &BTreeMap::new(), 0, false);
+        assert_eq!(
+            keys!(&got),
+            expected(&[
+                "files_in_tree",
+                "files_scanned",
+                "unscanned_extensions",
+                "snapshot_id",
+                "tree",
+                "captured_at",
+                "scan_in_progress",
+                "scan_stale_files",
+                "scan_unscanned_files"
+            ])
+        );
+        assert_eq!(got.snapshot_id, tree.snapshot.id.to_string());
+        assert_eq!(got.tree, tree.snapshot.tree_sha);
+        assert_eq!(got.captured_at, tree.snapshot.created_at.0);
     }
 
     #[test]

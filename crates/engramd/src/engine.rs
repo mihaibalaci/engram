@@ -158,6 +158,38 @@ fn lens_tokens() -> String {
         .join(", ")
 }
 
+/// Resolve `lens` against the dimension that accepts it (§12).
+///
+/// `lens` names a component of the composite, and the hotspots dimension is the only one that
+/// publishes a composite. Quietly dropping it elsewhere would be a parameter accepted and
+/// ignored, which is a lie to the caller. A free function rather than a block inside
+/// `health_report`, because the rule is worth a test and the method around it needs a resolved
+/// repository before it reaches this point.
+fn parse_lens(
+    dimension: crate::views::health::HealthDimension,
+    lens: Option<&str>,
+) -> RpcResult<Option<engram_graph::Dimension>> {
+    use crate::views::health::HealthDimension;
+
+    match lens {
+        None => Ok(None),
+        Some(token) if dimension != HealthDimension::Hotspots => Err(invalid(format!(
+            "lens {token} applies to the hotspots dimension only: it names a component of the \
+             composite score, and hotspots is the only dimension that publishes one"
+        ))),
+        Some(token) => {
+            let covered = engram_graph::Dimensions::all();
+            if !covered.covers(token) {
+                return Err(invalid(format!(
+                    "unknown lens {token}: expected one of {}",
+                    lens_tokens()
+                )));
+            }
+            Ok(engram_graph::Dimension::parse(token))
+        }
+    }
+}
+
 /// Shared daemon state.
 pub struct Engine {
     store: Mutex<Store>,
@@ -2446,29 +2478,7 @@ impl Engine {
             })?,
         };
 
-        // `lens` names a component of the composite, and the hotspots dimension is the only one
-        // that publishes a composite. Quietly dropping it elsewhere would be a parameter
-        // accepted and ignored, which is a lie to the caller.
-        let lens = match lens {
-            None => None,
-            Some(token) if dimension != HealthDimension::Hotspots => {
-                return Err(invalid(format!(
-                    "lens {token} applies to the hotspots dimension only: it names a component \
-                     of the composite score, and hotspots is the only dimension that publishes \
-                     one"
-                )));
-            }
-            Some(token) => {
-                let covered = engram_graph::Dimensions::all();
-                if !covered.covers(token) {
-                    return Err(invalid(format!(
-                        "unknown lens {token}: expected one of {}",
-                        lens_tokens()
-                    )));
-                }
-                engram_graph::Dimension::parse(token)
-            }
-        };
+        let lens = parse_lens(dimension, lens)?;
 
         let window_days = match window_days {
             None | Some(0) => DEFAULT_WINDOW_DAYS,
@@ -2774,5 +2784,83 @@ fn tracked_paths(worktree: &Worktree) -> std::collections::HashSet<String> {
             .map(str::to_owned)
             .collect(),
         _ => std::collections::HashSet::new(),
+    }
+}
+
+#[cfg(test)]
+mod view_validation_tests {
+    //! §12's validation, for the parts of it that are a decision about the request rather than
+    //! a question for the store. These live here because §12 puts validation in the Engine
+    //! method so the CLI and the HTTP caller get one sentence for one mistake; they are
+    //! testable here because the decisions are free functions over their inputs.
+
+    use super::{
+        COUPLING_MAX_LIMIT, HEALTH_DEFAULT_LIMIT, HEALTH_MAX_LIMIT, parse_lens, view_limit,
+    };
+    use crate::views::health::HealthDimension;
+    use engram_rpc::ErrorKind;
+
+    #[test]
+    fn a_lens_belongs_to_the_one_dimension_that_publishes_a_composite() {
+        assert_eq!(
+            parse_lens(HealthDimension::Hotspots, Some("churn")).unwrap(),
+            Some(engram_graph::Dimension::Churn)
+        );
+        // Omitting it is not a default: no lens means no leading column was chosen.
+        assert_eq!(parse_lens(HealthDimension::Hotspots, None).unwrap(), None);
+
+        for dimension in [
+            HealthDimension::Ownership,
+            HealthDimension::DeadCode,
+            HealthDimension::Trend,
+        ] {
+            let e = parse_lens(dimension, Some("churn"))
+                .expect_err("a lens on a dimension with no composite is a mistake, not a no-op");
+            assert_eq!(e.kind, ErrorKind::InvalidArgument);
+            assert!(
+                e.message.contains("hotspots dimension only"),
+                "the message must name the one dimension that accepts it: {}",
+                e.message
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_lens_names_the_tokens_it_could_have_been() {
+        let e = parse_lens(HealthDimension::Hotspots, Some("complexity"))
+            .expect_err("a dimension this product does not cover is not a lens");
+        assert_eq!(e.kind, ErrorKind::InvalidArgument);
+        for token in engram_graph::Dimension::ALL.iter().map(|d| d.token()) {
+            assert!(
+                e.message.contains(token),
+                "the message must list {token}: {}",
+                e.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_limit_above_the_maximum_is_refused_and_never_quietly_clamped() {
+        // A client that asked for 10 000 and received 500 without being told has no way to know
+        // its answer is a page, which is why this errors rather than clamping.
+        let e = view_limit(Some(10_000), HEALTH_DEFAULT_LIMIT, HEALTH_MAX_LIMIT)
+            .expect_err("above the maximum");
+        assert_eq!(e.kind, ErrorKind::InvalidArgument);
+        assert!(e.message.contains("500"), "{}", e.message);
+
+        assert_eq!(
+            view_limit(None, HEALTH_DEFAULT_LIMIT, HEALTH_MAX_LIMIT).unwrap(),
+            HEALTH_DEFAULT_LIMIT
+        );
+        // Zero is a limit nobody can have meant, so it reads as absent rather than as "no rows".
+        assert_eq!(
+            view_limit(Some(0), HEALTH_DEFAULT_LIMIT, HEALTH_MAX_LIMIT).unwrap(),
+            HEALTH_DEFAULT_LIMIT
+        );
+        assert_eq!(
+            view_limit(Some(COUPLING_MAX_LIMIT), 500, COUPLING_MAX_LIMIT).unwrap(),
+            COUPLING_MAX_LIMIT,
+            "the maximum itself is allowed"
+        );
     }
 }
