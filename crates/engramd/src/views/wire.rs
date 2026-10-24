@@ -260,14 +260,11 @@ mod tests {
     macro_rules! keys {
         ($value:expr) => {
             match serde_json::to_value($value).expect("a mirror serialises") {
-                serde_json::Value::Object(map) => {
-                    map.keys().cloned().collect::<BTreeSet<String>>()
-                }
+                serde_json::Value::Object(map) => map.keys().cloned().collect::<BTreeSet<String>>(),
                 other => panic!("expected an object, got {other}"),
             }
         };
     }
-
 
     fn expected(list: &[&str]) -> BTreeSet<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -593,7 +590,11 @@ mod tests {
         let mut seen = BTreeSet::new();
         for kind in Kind::ALL {
             let token = kind.wire();
-            assert_eq!(Kind::parse(token), Some(kind), "{token} does not parse back");
+            assert_eq!(
+                Kind::parse(token),
+                Some(kind),
+                "{token} does not parse back"
+            );
             assert!(seen.insert(token), "duplicate kind token");
         }
     }

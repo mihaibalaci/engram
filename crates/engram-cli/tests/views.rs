@@ -844,6 +844,89 @@ fn a_symbol_index_too_large_to_derive_refuses_and_names_the_flags_that_narrow_it
     let r = &narrowed["arch_symbols"];
     assert_eq!(r["derivation"]["complete"], Value::Bool(true), "{r}");
     assert!(!r["symbols"].as_array().expect("symbols").is_empty(), "{r}");
+
+    // Narrowed *wide*, past the file budget, it pages. A filter matching more files than one
+    // request reads is the case the budget exists for, and the budget owes the caller both a
+    // reason and a next page: this used to answer "1 000 of 1 000, complete" with
+    // `next_cursor: null`, so the files beyond the budget were unreachable and unmentioned.
+    let first = h.json(&[
+        "architecture",
+        "symbols",
+        "--file",
+        "src/",
+        "--limit",
+        "5000",
+    ]);
+    let r = &first["arch_symbols"];
+    assert_eq!(
+        r["derivation"]["complete"],
+        Value::Bool(false),
+        "a page the budget stopped is not complete: {r}"
+    );
+    assert!(
+        r["derivation"]["files_needed"]
+            .as_u64()
+            .is_some_and(|n| n > 1_000),
+        "the denominator is the filter's own match count, not the budget: {}",
+        r["derivation"]
+    );
+    assert!(
+        r["derivation"]["files_over_budget"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "every file the budget refused must be counted: {}",
+        r["derivation"]
+    );
+
+    let mut triples = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = match &cursor {
+            None => h.json(&[
+                "architecture",
+                "symbols",
+                "--file",
+                "src/",
+                "--limit",
+                "5000",
+            ]),
+            Some(token) => h.json(&[
+                "architecture",
+                "symbols",
+                "--file",
+                "src/",
+                "--limit",
+                "5000",
+                "--cursor",
+                token,
+            ]),
+        };
+        let r = &page["arch_symbols"];
+        triples.extend(symbol_triples(r));
+        pages += 1;
+        assert!(pages < 10, "paging did not terminate");
+        match r["next_cursor"].as_str() {
+            Some(token) => cursor = Some(token.to_owned()),
+            None => break,
+        }
+    }
+    assert!(
+        pages > 1,
+        "1 002 scanned files over a 1 000-file budget is more than one page"
+    );
+    let mut ordered = triples.clone();
+    ordered.sort();
+    ordered.dedup();
+    assert_eq!(
+        ordered, triples,
+        "the pages must concatenate in order with no overlap and no gap"
+    );
+    let files: BTreeSet<&str> = triples.iter().map(|(f, _, _)| f.as_str()).collect();
+    assert!(
+        files.contains("src/m999.rs"),
+        "the last file in tree-path order is past the budget, so only a second page reaches it"
+    );
 }
 
 #[test]

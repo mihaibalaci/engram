@@ -1402,7 +1402,11 @@ impl ArchMapResult {
     pub fn to_dot(&self) -> String {
         let mut s = String::from("digraph arch_map {\n  rankdir=LR;\n  node [shape=box];\n");
         for n in &self.nodes {
-            s.push_str(&format!("  {} [label={}];\n", quote(&n.path), quote(&n.path)));
+            s.push_str(&format!(
+                "  {} [label={}];\n",
+                quote(&n.path),
+                quote(&n.path)
+            ));
         }
         for e in &self.edges {
             s.push_str(&format!(
@@ -1526,7 +1530,11 @@ impl GraphResult {
     pub fn to_dot(&self) -> String {
         let mut s = String::from("digraph knowledge_graph {\n  rankdir=LR;\n  node [shape=box];\n");
         for n in &self.nodes {
-            s.push_str(&format!("  {} [label={}];\n", quote(&n.id), quote(&n.label)));
+            s.push_str(&format!(
+                "  {} [label={}];\n",
+                quote(&n.id),
+                quote(&n.label)
+            ));
         }
         for e in &self.edges {
             s.push_str(&format!(

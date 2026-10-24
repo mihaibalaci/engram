@@ -156,7 +156,11 @@ mod tests {
 
     #[test]
     fn an_incomplete_derivation_drops_the_value_and_names_the_budget() {
-        let got = publishable(Some(42u32), &incomplete(), Absence::NoData("no git history"));
+        let got = publishable(
+            Some(42u32),
+            &incomplete(),
+            Absence::NoData("no git history"),
+        );
         match got {
             Err(Absence::NotDerived { reason }) => assert_eq!(reason, BUDGET_REACHED),
             other => panic!("a number built on a partial read must not be published: {other:?}"),
@@ -210,7 +214,10 @@ mod tests {
 
         d.note_unreadable("src/a.rs");
         d.settle();
-        assert!(!d.complete, "an unreadable file makes the answer incomplete");
+        assert!(
+            !d.complete,
+            "an unreadable file makes the answer incomplete"
+        );
         assert_eq!(d.unreadable_paths, vec!["src/a.rs".to_owned()]);
     }
 
@@ -221,6 +228,10 @@ mod tests {
             d.note_unreadable(&format!("src/f{i}.rs"));
         }
         assert_eq!(d.files_unreadable, 25, "the count is complete");
-        assert_eq!(d.unreadable_paths.len(), MAX_NAMED_UNREADABLE, "the list is not");
+        assert_eq!(
+            d.unreadable_paths.len(),
+            MAX_NAMED_UNREADABLE,
+            "the list is not"
+        );
     }
 }

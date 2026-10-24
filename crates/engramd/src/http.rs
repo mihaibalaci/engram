@@ -478,7 +478,6 @@ fn call_of(request: &Request) -> Result<Call, (u16, String)> {
     Ok(call)
 }
 
-
 fn restore_args(body: &str) -> Result<(String, bool, Vec<String>, bool), String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("malformed body: {e}"))?;
@@ -1418,8 +1417,8 @@ mod tests {
             // The table matches on `("GET", path)`, so anything else falls through to "no such
             // endpoint" rather than reaching the engine.
             for method in ["POST", "PUT", "DELETE"] {
-                let (status, body) = call_of(&view_request(method, path, query))
-                    .expect_err("only GET is routed");
+                let (status, body) =
+                    call_of(&view_request(method, path, query)).expect_err("only GET is routed");
                 assert_eq!(status, 404, "{method} {path}");
                 assert!(body.contains("no such endpoint"), "{body}");
             }
@@ -1503,12 +1502,7 @@ mod tests {
     #[test]
     fn a_missing_view_parameter_is_passed_through_as_absent_and_not_defaulted_here() {
         // Defaults belong to the Engine method, so the CLI and an HTTP caller get the same one.
-        let call = call_of(&request(
-            "GET",
-            "/api/health",
-            &[("Host", "localhost")],
-        ))
-        .unwrap();
+        let call = call_of(&request("GET", "/api/health", &[("Host", "localhost")])).unwrap();
         match call {
             Call::HealthReport {
                 path,

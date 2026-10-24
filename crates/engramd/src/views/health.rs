@@ -239,7 +239,11 @@ pub fn ownership_of(path: &str, history: &PathHistory) -> Ownership {
         })
         .collect();
     // Commits descending, then email, so the order is a fact rather than a map's iteration.
-    authors.sort_by(|a, b| b.commits.cmp(&a.commits).then_with(|| a.email.cmp(&b.email)));
+    authors.sort_by(|a, b| {
+        b.commits
+            .cmp(&a.commits)
+            .then_with(|| a.email.cmp(&b.email))
+    });
 
     let (bus_factor, reason) = if attributable == 0 {
         (
@@ -332,9 +336,12 @@ fn hotspots(
     let (dependents, fanout, observed_since) = engine.with_store(|s| {
         let dependents =
             engram_store::imports::dependents(s.conn(), w.repo_id).map_err(internal)?;
-        let fanout =
-            engram_store::churn::cochange_fanout(s.conn(), w.repo_id, fanout_options(params.window_days))
-                .map_err(internal)?;
+        let fanout = engram_store::churn::cochange_fanout(
+            s.conn(),
+            w.repo_id,
+            fanout_options(params.window_days),
+        )
+        .map_err(internal)?;
         let observed_since =
             engram_store::churn::observed_since(s.conn(), w.repo_id).map_err(internal)?;
         Ok((dependents, fanout, observed_since))
@@ -779,10 +786,8 @@ fn dead_code(
     params: &HealthParams,
     started: std::time::Instant,
 ) -> RpcResult<HealthResult> {
-    let dependents =
-        engine.with_store(|s| {
-            engram_store::imports::dependents(s.conn(), w.repo_id).map_err(internal)
-        })?;
+    let dependents = engine
+        .with_store(|s| engram_store::imports::dependents(s.conn(), w.repo_id).map_err(internal))?;
 
     let worktree = w.open_worktree()?;
     let blobs = WorktreeBlobs(&worktree);
@@ -1159,8 +1164,16 @@ mod tests {
         let own = ownership_from(&base, &BTreeMap::new(), &facts, 10, 0);
         let tr = trend_from(&base, &trend_of(&empty, 1_000_000), &facts, 10, 0);
         for other in [&own, &tr] {
-            assert!(other.weights.is_none(), "{}: no composite, no weights", other.dimension);
-            assert!(other.maxima.is_none(), "{}: no composite, no maxima", other.dimension);
+            assert!(
+                other.weights.is_none(),
+                "{}: no composite, no weights",
+                other.dimension
+            );
+            assert!(
+                other.maxima.is_none(),
+                "{}: no composite, no maxima",
+                other.dimension
+            );
         }
         assert!(own.history.is_some(), "ownership walks history");
         assert!(tr.history.is_some(), "so does the trend");
@@ -1300,10 +1313,13 @@ mod tests {
     #[test]
     fn an_unranked_row_sorts_after_every_ranked_one() {
         let mut inputs = BTreeMap::new();
-        inputs.insert("measured.rs".to_owned(), Inputs {
-            churn_commits: Some(1),
-            ..Inputs::default()
-        });
+        inputs.insert(
+            "measured.rs".to_owned(),
+            Inputs {
+                churn_commits: Some(1),
+                ..Inputs::default()
+            },
+        );
         inputs.insert("nothing.rs".to_owned(), Inputs::default());
         let page = hotspot_page(&inputs, 10);
         assert_eq!(page[0].0, "measured.rs");
@@ -1315,10 +1331,13 @@ mod tests {
     fn a_burst_count_of_zero_is_a_measurement_and_an_unwatched_repository_is_not() {
         let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
         let mut page_inputs = BTreeMap::new();
-        page_inputs.insert("src/a.rs".to_owned(), Inputs {
-            churn_commits: Some(1),
-            ..Inputs::default()
-        });
+        page_inputs.insert(
+            "src/a.rs".to_owned(),
+            Inputs {
+                churn_commits: Some(1),
+                ..Inputs::default()
+            },
+        );
         let empty = walked(vec![]);
         let facts = facts_for(&empty, 90);
         let assemble = |observed_since: Option<i64>, bursts: BTreeMap<String, u32>| {
@@ -1356,7 +1375,12 @@ mod tests {
             "nothing observed at all is the one reason this is unmeasured"
         );
         assert!(
-            never.history.as_ref().unwrap().engram_observed_since.is_none()
+            never
+                .history
+                .as_ref()
+                .unwrap()
+                .engram_observed_since
+                .is_none()
         );
     }
 
@@ -1376,7 +1400,13 @@ mod tests {
         };
         truncated.per_path.insert("src/a.rs".to_owned(), 7);
 
-        let inputs = hotspot_inputs(&base, &BTreeMap::new(), &BTreeMap::new(), &truncated, &facts);
+        let inputs = hotspot_inputs(
+            &base,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &truncated,
+            &facts,
+        );
         assert!(
             inputs.values().all(|i| i.cochange_fanout.is_none()),
             "a count that is short for an unknown subset is published for nobody"
@@ -1395,7 +1425,9 @@ mod tests {
             build_ms: 0,
         });
         assert!(
-            got.notes.iter().any(|n| n.blind_spot.contains("lower bound")),
+            got.notes
+                .iter()
+                .any(|n| n.blind_spot.contains("lower bound")),
             "and the response says why"
         );
     }
@@ -1410,7 +1442,13 @@ mod tests {
         );
         let empty = walked(vec![]);
         let facts = facts_for(&empty, 90);
-        let inputs = hotspot_inputs(&base, &BTreeMap::new(), &BTreeMap::new(), &no_fanout(), &facts);
+        let inputs = hotspot_inputs(
+            &base,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &no_fanout(),
+            &facts,
+        );
         assert_eq!(inputs["src/a.rs"].dependents, Some(0));
         assert!(
             !inputs.contains_key("Thing.java"),
@@ -1429,7 +1467,13 @@ mod tests {
             oldest_seen: None,
             unmeasured_reason: Some("no commits on HEAD".to_owned()),
         };
-        let inputs = hotspot_inputs(&base, &BTreeMap::new(), &BTreeMap::new(), &no_fanout(), &facts);
+        let inputs = hotspot_inputs(
+            &base,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &no_fanout(),
+            &facts,
+        );
         let row = &inputs["src/a.rs"];
         assert!(row.churn_commits.is_none() && row.fix_commits.is_none());
         assert_eq!(
@@ -1454,7 +1498,11 @@ mod tests {
             got.history_unmeasured_reason.as_deref(),
             Some("no commits on HEAD")
         );
-        assert!(got.notes.iter().any(|n| n.blind_spot.contains("no commits on HEAD")));
+        assert!(
+            got.notes
+                .iter()
+                .any(|n| n.blind_spot.contains("no commits on HEAD"))
+        );
     }
 
     #[test]
@@ -1505,7 +1553,11 @@ mod tests {
         );
         assert_eq!(got.authors[0].share_pct, 66);
         assert_eq!(got.attributable_commits, 3);
-        assert_eq!(got.bus_factor, Some(1), "two of three commits is already half");
+        assert_eq!(
+            got.bus_factor,
+            Some(1),
+            "two of three commits is already half"
+        );
     }
 
     #[test]
@@ -1530,7 +1582,10 @@ mod tests {
         assert_eq!(last.commits, 2, "the two non-bulk commits in the last week");
         assert_eq!(last.fix_commits, 1);
         assert_eq!(last.bulk_commits_excluded, 1);
-        assert_eq!(last.files_touched, 2, "the bulk commit's file is not counted");
+        assert_eq!(
+            last.files_touched, 2,
+            "the bulk commit's file is not counted"
+        );
         assert_eq!(
             got.buckets.iter().map(|b| b.commits).sum::<u32>(),
             2,
@@ -1584,7 +1639,9 @@ mod tests {
         });
         assert!(got.history.as_ref().unwrap().cap_hit);
         assert!(
-            got.notes.iter().any(|n| n.blind_spot.contains("lower bound")),
+            got.notes
+                .iter()
+                .any(|n| n.blind_spot.contains("lower bound")),
             "and the response says the window was truncated"
         );
     }
@@ -1595,13 +1652,16 @@ mod tests {
         // has `churn_commits: Some(0)` and the maximum is zero.
         let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
         let mut inputs = BTreeMap::new();
-        inputs.insert("src/a.rs".to_owned(), Inputs {
-            churn_commits: Some(0),
-            dependents: Some(0),
-            cochange_fanout: Some(0),
-            fix_commits: Some(0),
-            top_author_share: Some(0),
-        });
+        inputs.insert(
+            "src/a.rs".to_owned(),
+            Inputs {
+                churn_commits: Some(0),
+                dependents: Some(0),
+                cochange_fanout: Some(0),
+                fix_commits: Some(0),
+                top_author_share: Some(0),
+            },
+        );
         let empty = walked(vec![]);
         let got = hotspots_from(&HotspotAssembly {
             base: &base,
@@ -1616,11 +1676,19 @@ mod tests {
             build_ms: 0,
         });
         let row = &got.hotspots.as_ref().unwrap()[0];
-        let score = row.score.as_ref().expect("measured, so there is a composite");
+        let score = row
+            .score
+            .as_ref()
+            .expect("measured, so there is a composite");
         assert_eq!(score.weight_available_bp, engram_graph::WEIGHT_TOTAL_BP);
-        assert!(score.unmeasured.is_empty(), "uniform is measured, not missing");
         assert!(
-            got.notes.iter().any(|n| n.blind_spot.contains("no ranking information")),
+            score.unmeasured.is_empty(),
+            "uniform is measured, not missing"
+        );
+        assert!(
+            got.notes
+                .iter()
+                .any(|n| n.blind_spot.contains("no ranking information")),
             "and the view says a uniform dimension cannot rank anything"
         );
     }
@@ -1651,7 +1719,9 @@ mod tests {
         });
         let dead = got.dead_code.unwrap();
         assert!(
-            dead.excluded.iter().any(|e| e.path == "src/main.rs" && !e.reason.is_empty()),
+            dead.excluded
+                .iter()
+                .any(|e| e.path == "src/main.rs" && !e.reason.is_empty()),
             "an entry point is excluded with the rule that fired: {:?}",
             dead.excluded
         );
@@ -1673,7 +1743,9 @@ mod tests {
             java.reason
         );
         assert!(
-            got.notes.iter().any(|n| n.subject == "dead-code candidates"),
+            got.notes
+                .iter()
+                .any(|n| n.subject == "dead-code candidates"),
             "and the list is always qualified as candidates"
         );
     }
@@ -1894,12 +1966,7 @@ mod tests {
 
     #[test]
     fn language_coverage_is_a_share_per_language() {
-        let base = base_with(
-            &["a.rs", "b.rs", "c.py"],
-            &[("a.rs", scan_row())],
-            0,
-            false,
-        );
+        let base = base_with(&["a.rs", "b.rs", "c.py"], &[("a.rs", scan_row())], 0, false);
         let got = language_coverage(&base);
         assert_eq!(got.get("rust").copied(), Some(50));
         assert_eq!(got.get("python").copied(), Some(0));

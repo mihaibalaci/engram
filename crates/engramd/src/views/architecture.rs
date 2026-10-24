@@ -72,7 +72,10 @@ pub fn map_from(
         }
     }
 
-    let pairs: Vec<(String, String)> = kept.iter().map(|e| (e.from.clone(), e.to.clone())).collect();
+    let pairs: Vec<(String, String)> = kept
+        .iter()
+        .map(|e| (e.from.clone(), e.to.clone()))
+        .collect();
     let communities = engram_graph::detect(&pairs);
 
     // The node set is the edge set's endpoints. When there are none — an unscanned language, or
@@ -342,7 +345,9 @@ fn filtered_pair_options(limit: u32) -> PairOptions {
 /// The oldest moment a window includes.
 pub(super) fn window_start(window_days: u32) -> Micros {
     let days = i64::from(window_days);
-    Micros::now().saturating_sub(Micros(days.saturating_mul(86_400).saturating_mul(1_000_000)))
+    Micros::now().saturating_sub(Micros(
+        days.saturating_mul(86_400).saturating_mul(1_000_000),
+    ))
 }
 
 /// Build the coupling answer. Pure.
@@ -515,7 +520,14 @@ pub fn symbols(engine: &Engine, w: &Watched, params: &SymbolParams) -> RpcResult
         )));
     }
 
-    let page: Vec<(String, gix::ObjectId)> = scanned_files
+    // The `file` filter and the cursor **narrow** the scope; the budget **bounds** it, and the
+    // budget is the thing that reports what it refused. Taking `SYMBOL_FILES_PER_REQUEST` here
+    // instead would hide the rest from the ledger: `read_texts` sets `files_needed` from the
+    // slice it is given, so a filter matching 1 101 files published "1 000 of 1 000, complete"
+    // and `next_cursor: null` — a first page with no second, which is the same lie to the
+    // caller that the unnarrowed refusal above exists to prevent. `graph --level symbol` hands
+    // its whole scope to the budget already; these two surfaces agree now.
+    let scope: Vec<(String, gix::ObjectId)> = scanned_files
         .into_iter()
         .filter(|(p, _)| params.file.as_ref().is_none_or(|f| p.contains(f.as_str())))
         .filter(|(p, _)| {
@@ -524,12 +536,11 @@ pub fn symbols(engine: &Engine, w: &Watched, params: &SymbolParams) -> RpcResult
                 .as_ref()
                 .is_none_or(|(file, _)| p.as_str() >= file.as_str())
         })
-        .take(SYMBOL_FILES_PER_REQUEST as usize)
         .collect();
 
     let worktree = w.open_worktree()?;
     let (declarations, ledger) =
-        derive::derive_symbols(&page, Budget::symbols(), &WorktreeBlobs(&worktree));
+        derive::derive_symbols(&scope, Budget::symbols(), &WorktreeBlobs(&worktree));
 
     let targets: Vec<String> = declarations.keys().cloned().collect();
     let importers = engine.with_store(|s| {
@@ -590,7 +601,11 @@ pub fn symbols_from(
             if params.kind.is_some_and(|k| k != declaration.kind) {
                 continue;
             }
-            if params.symbol.as_ref().is_some_and(|s| s != &declaration.name) {
+            if params
+                .symbol
+                .as_ref()
+                .is_some_and(|s| s != &declaration.name)
+            {
                 continue;
             }
             if let Some((cursor_file, cursor_name)) = &params.cursor
@@ -600,9 +615,9 @@ pub fn symbols_from(
                 continue;
             }
             if u32::try_from(rows.len()).unwrap_or(u32::MAX) >= params.limit {
-                next_cursor = rows.last().map(|r: &engram_rpc::SymbolRow| {
-                    format!("{}\u{1f}{}", r.file, r.name)
-                });
+                next_cursor = rows
+                    .last()
+                    .map(|r: &engram_rpc::SymbolRow| format!("{}\u{1f}{}", r.file, r.name));
                 break 'files;
             }
             let imported_by: Vec<String> = match by_symbol
@@ -621,6 +636,18 @@ pub fn symbols_from(
                 unknown.get(file.as_str()).copied().unwrap_or(false),
             ));
         }
+    }
+
+    // Two things can stop this answer short, and both owe the caller a next page: the row limit
+    // above, and the file budget, which stops before the scope's later files are even read.
+    // Only the first used to set a cursor, so a page bounded by the budget ended with
+    // `next_cursor: null` while the ledger said `complete: false` — "there is more, and there is
+    // no way to ask for it". The cursor is the last row either way, so the next page resumes
+    // after it with no overlap and no gap.
+    if next_cursor.is_none() && !ledger.complete {
+        next_cursor = rows
+            .last()
+            .map(|r: &engram_rpc::SymbolRow| format!("{}\u{1f}{}", r.file, r.name));
     }
 
     let mut notes = vec![notes::symbol_index(), notes::import_symbols()];
@@ -668,7 +695,12 @@ mod tests {
     fn an_empty_map_under_a_running_scan_says_not_derived_yet() {
         // The failure this rules out: zero edges rendered as "this repository has no
         // dependencies" while the scan that would produce them is still running.
-        let base = base_with(&["src/a.rs", "src/b.rs"], &[("src/a.rs", scan_row())], 0, true);
+        let base = base_with(
+            &["src/a.rs", "src/b.rs"],
+            &[("src/a.rs", scan_row())],
+            0,
+            true,
+        );
         let got = map_from(&base, &[], &BTreeMap::new(), MapScope::Files, 20_000);
 
         assert!(got.edges.is_empty());
@@ -691,12 +723,7 @@ mod tests {
 
     #[test]
     fn an_empty_map_with_a_complete_graph_is_a_measured_emptiness() {
-        let base = base_with(
-            &["src/a.rs"],
-            &[("src/a.rs", scan_row())],
-            0,
-            false,
-        );
+        let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
         let got = map_from(&base, &[], &BTreeMap::new(), MapScope::Files, 20_000);
         assert!(!got.coverage.import_graph_incomplete());
         assert!(
@@ -706,7 +733,11 @@ mod tests {
             "nothing is being re-derived, so nothing should claim it is"
         );
         assert_eq!(got.nodes.len(), 1, "one file, one node");
-        assert_eq!(got.nodes[0].dependents, Some(0), "scanned and nothing imports it");
+        assert_eq!(
+            got.nodes[0].dependents,
+            Some(0),
+            "scanned and nothing imports it"
+        );
     }
 
     #[test]
@@ -730,7 +761,13 @@ mod tests {
             // `src/gone.rs` left the tree and its edges have not been pruned yet.
             edge("src/gone.rs", "src/b.rs"),
         ];
-        let got = map_from(&base, &edges, &dependents_of(&edges), MapScope::Files, 20_000);
+        let got = map_from(
+            &base,
+            &edges,
+            &dependents_of(&edges),
+            MapScope::Files,
+            20_000,
+        );
         assert_eq!(got.edges.len(), 1);
         assert_eq!(got.edges_dropped_stale, 1);
         assert!(
@@ -758,7 +795,9 @@ mod tests {
             "a repository-wide count over a truncated set would be a lower bound"
         );
         assert!(
-            got.notes.iter().any(|n| n.derived_from.contains("first 1 edges")),
+            got.notes
+                .iter()
+                .any(|n| n.derived_from.contains("first 1 edges")),
             "truncation is stated"
         );
     }
@@ -779,7 +818,13 @@ mod tests {
             e
         };
         let edges = vec![glob, named];
-        let got = map_from(&base, &edges, &dependents_of(&edges), MapScope::Files, 20_000);
+        let got = map_from(
+            &base,
+            &edges,
+            &dependents_of(&edges),
+            MapScope::Files,
+            20_000,
+        );
         let glob_row = got.edges.iter().find(|e| e.from == "src/a.rs").unwrap();
         let named_row = got.edges.iter().find(|e| e.from == "src/b.rs").unwrap();
         assert!(!glob_row.symbols_known, "empty is 'could not tell'");
@@ -864,7 +909,11 @@ mod tests {
             .iter()
             .find(|n| n.derived_from.contains("12"))
             .expect("a history of bulk edits must say so rather than reading as no coupling");
-        assert!(note.blind_spot.contains("cannot tell"), "{}", note.blind_spot);
+        assert!(
+            note.blind_spot.contains("cannot tell"),
+            "{}",
+            note.blind_spot
+        );
         assert!(
             quiet.notes.iter().any(|n| n.subject == "co-change"),
             "and correlation is never presented as dependency"
@@ -986,6 +1035,64 @@ mod tests {
     }
 
     #[test]
+    fn a_page_the_file_budget_stopped_offers_a_next_page_and_not_only_a_reason() {
+        // Every row the limit allows fits, so the limit sets no cursor — but the budget stopped
+        // before the scope's later files were read, which the ledger states. Without a cursor
+        // this is a first page with no second: the caller is told there is more and given no way
+        // to ask for it. The regression this guards was `engram architecture symbols --file src/`
+        // on a 1 101-file tree answering `1 000 of 1 000, complete` with `next_cursor: null`.
+        let base = base_with(&["src/a.rs", "src/b.rs"], &[], 0, false);
+        let mut declarations = BTreeMap::new();
+        declarations.insert("src/a.rs".to_owned(), vec![declaration("one", 1)]);
+        declarations.insert("src/b.rs".to_owned(), vec![declaration("two", 1)]);
+
+        let stopped = Derivation {
+            files_needed: 1_101,
+            files_read: 1_000,
+            files_over_budget: 101,
+            budget_files: SYMBOL_FILES_PER_REQUEST,
+            budget_ms: 1_200,
+            budget_exhausted: true,
+            complete: false,
+            ..Derivation::default()
+        };
+        let partial = symbols_from(
+            &base.coverage,
+            &declarations,
+            &[],
+            &stopped,
+            &SymbolParams {
+                limit: 500,
+                ..Default::default()
+            },
+        );
+        assert_eq!(partial.symbols.len(), 2, "the limit stopped nothing");
+        assert_eq!(
+            partial.next_cursor.as_deref(),
+            Some("src/b.rs\u{1f}two"),
+            "the cursor is the last row, so the next page resumes after it"
+        );
+        assert_eq!(partial.derivation.files_needed, 1_101);
+        assert_eq!(partial.derivation.files_over_budget, 101);
+
+        // The same answer with a complete ledger ends, because there is genuinely no more.
+        let whole = symbols_from(
+            &base.coverage,
+            &declarations,
+            &[],
+            &Derivation::nothing(),
+            &SymbolParams {
+                limit: 500,
+                ..Default::default()
+            },
+        );
+        assert!(
+            whole.next_cursor.is_none(),
+            "a complete answer must not offer a next page"
+        );
+    }
+
+    #[test]
     fn a_budget_stopped_symbol_page_names_the_budget() {
         let base = base_with(&["src/a.rs"], &[], 0, false);
         let mut declarations = BTreeMap::new();
@@ -1018,7 +1125,11 @@ mod tests {
             .iter()
             .find(|n| n.subject == "derivation budget")
             .expect("an incomplete page names its budget");
-        assert!(note.derived_from.contains("2 of 5"), "{}", note.derived_from);
+        assert!(
+            note.derived_from.contains("2 of 5"),
+            "{}",
+            note.derived_from
+        );
     }
 
     #[test]
@@ -1085,7 +1196,9 @@ mod tests {
         assert!(all.dependencies.iter().any(|d| d.name == "serde"));
         assert!(all.dependencies.iter().any(|d| d.name == "tempfile"));
         assert!(
-            all.notes.iter().any(|n| n.blind_spot.contains("transitive")),
+            all.notes
+                .iter()
+                .any(|n| n.blind_spot.contains("transitive")),
             "the view says it reads declarations and resolves nothing"
         );
 

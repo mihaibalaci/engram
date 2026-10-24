@@ -122,17 +122,21 @@ pub fn coverage_of(
     scan_stale_files: u32,
     scan_in_progress: bool,
 ) -> ViewCoverage {
-    let files_scanned = tree.paths.iter().filter(|p| scanned.contains_key(*p)).count();
+    let files_scanned = tree
+        .paths
+        .iter()
+        .filter(|p| scanned.contains_key(*p))
+        .count();
     let scan_unscanned_files = tree
         .paths
         .iter()
         .filter(|p| engram_graph::Lang::of(p).is_some() && !scanned.contains_key(*p))
         .count();
 
-    let census = engram_store::churn::unscanned_census(
-        tree.paths.iter().map(String::as_str),
-        |p| engram_graph::Lang::of(p).is_some(),
-    );
+    let census =
+        engram_store::churn::unscanned_census(tree.paths.iter().map(String::as_str), |p| {
+            engram_graph::Lang::of(p).is_some()
+        });
 
     ViewCoverage {
         files_in_tree: u32::try_from(tree.paths.len()).unwrap_or(u32::MAX),
@@ -495,8 +499,8 @@ pub mod notes {
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::{Base, TreeSource};
-    use engram_rpc::Note;
     use engram_core::{Micros, SnapshotId};
+    use engram_rpc::Note;
     use engram_store::ScanRow;
     use engram_store::queries::SnapshotRef;
     use std::collections::BTreeMap;
@@ -746,7 +750,10 @@ mod tests {
         // of numbers for one question, so the health view's blast tab reuses that call and this
         // grep is what stops the alternative being written.
         let cochange = [concat!("cochange", "::"), concat!("pairs", "(")];
-        let imports = [concat!("imports::all_", "edges"), concat!("dependents", "(")];
+        let imports = [
+            concat!("imports::all_", "edges"),
+            concat!("dependents", "("),
+        ];
         for (name, text) in VIEW_SOURCES {
             for body in function_bodies(production(text)) {
                 let code: String = code_lines(&body).map(|(_, l)| format!("{l}\n")).collect();
@@ -948,13 +955,23 @@ mod tests {
         ];
         for n in &all {
             assert!(!n.subject.is_empty(), "a statement without a subject");
-            assert!(!n.derived_from.is_empty(), "{}: nothing derived it", n.subject);
-            assert!(!n.blind_spot.is_empty(), "{}: nothing it cannot see", n.subject);
+            assert!(
+                !n.derived_from.is_empty(),
+                "{}: nothing derived it",
+                n.subject
+            );
+            assert!(
+                !n.blind_spot.is_empty(),
+                "{}: nothing it cannot see",
+                n.subject
+            );
         }
         assert!(tests_support::has_note(&all, "co-change"));
         assert!(!tests_support::has_note(&all, "coverage percentage"));
         assert!(
-            notes::symbol_index().blind_spot.contains("not a call graph"),
+            notes::symbol_index()
+                .blind_spot
+                .contains("not a call graph"),
             "the symbol index carries the statement verbatim"
         );
     }

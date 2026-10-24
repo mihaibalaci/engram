@@ -294,8 +294,7 @@ fn repo_level(i: &GraphInputs<'_>, modules: &[Module]) -> (Vec<GraphNode>, Vec<G
         parent: None,
         degree: 0,
         files_total,
-        descendants_total: files_total
-            + u32::try_from(modules.len()).unwrap_or(u32::MAX),
+        descendants_total: files_total + u32::try_from(modules.len()).unwrap_or(u32::MAX),
     }];
     for module in modules.iter().filter(|m| m.depth == 1) {
         nodes.push(module_node(module, Some(NodeId::Repo.to_wire())));
@@ -323,11 +322,10 @@ fn module_level(i: &GraphInputs<'_>, modules: &[Module]) -> (Vec<GraphNode>, Vec
         _ => (None, 1),
     };
 
-    let parent_id = parent_dir
-        .as_ref()
-        .map_or_else(|| NodeId::Repo.to_wire(), |d| {
-            NodeId::Module(d.clone()).to_wire()
-        });
+    let parent_id = parent_dir.as_ref().map_or_else(
+        || NodeId::Repo.to_wire(),
+        |d| NodeId::Module(d.clone()).to_wire(),
+    );
     let nodes: Vec<GraphNode> = modules
         .iter()
         .filter(|m| m.depth == depth)
@@ -671,10 +669,18 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            inside.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            inside
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["mod:crates/a", "mod:crates/b"]
         );
-        let a = inside.nodes.iter().find(|n| n.id == "mod:crates/a").unwrap();
+        let a = inside
+            .nodes
+            .iter()
+            .find(|n| n.id == "mod:crates/a")
+            .unwrap();
         assert_eq!(a.parent.as_deref(), Some("mod:crates"));
         assert_eq!(a.files_total, 2, "repository-wide subtree count");
         assert_eq!(
@@ -709,14 +715,27 @@ mod tests {
 
         let one = GraphInputs {
             depth: 1,
-            ..inputs(&base, &all, Level::File, Some(NodeId::File("a.rs".to_owned())))
+            ..inputs(
+                &base,
+                &all,
+                Level::File,
+                Some(NodeId::File("a.rs".to_owned())),
+            )
         };
         let ids = |r: &GraphResult| r.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(&graph_from(&one).unwrap()), vec!["file:a.rs", "file:b.rs"]);
+        assert_eq!(
+            ids(&graph_from(&one).unwrap()),
+            vec!["file:a.rs", "file:b.rs"]
+        );
 
         let two = GraphInputs {
             depth: 2,
-            ..inputs(&base, &all, Level::File, Some(NodeId::File("a.rs".to_owned())))
+            ..inputs(
+                &base,
+                &all,
+                Level::File,
+                Some(NodeId::File("a.rs".to_owned())),
+            )
         };
         assert_eq!(
             ids(&graph_from(&two).unwrap()),
@@ -823,7 +842,12 @@ mod tests {
         let got = graph_from(&GraphInputs {
             declarations,
             derivation: Some(Derivation::nothing()),
-            ..inputs(&base, &all, Level::Symbol, Some(NodeId::File("b.rs".to_owned())))
+            ..inputs(
+                &base,
+                &all,
+                Level::Symbol,
+                Some(NodeId::File("b.rs".to_owned())),
+            )
         })
         .unwrap();
 
@@ -842,7 +866,9 @@ mod tests {
         assert_eq!(imports.from, "file:a.rs");
         assert_eq!(imports.to, "sym:b.rs#beta");
         assert!(
-            got.notes.iter().any(|n| n.blind_spot.contains("not a call graph")),
+            got.notes
+                .iter()
+                .any(|n| n.blind_spot.contains("not a call graph")),
             "and the statement travels with the answer"
         );
         assert!(got.derivation.is_some(), "the symbol level reads blobs");
@@ -887,7 +913,10 @@ mod tests {
         let ids: Vec<&str> = once.nodes.iter().map(|n| n.id.as_str()).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
-        assert_eq!(ids, sorted, "sorted by wire id, so the client's layout is pure");
+        assert_eq!(
+            ids, sorted,
+            "sorted by wire id, so the client's layout is pure"
+        );
     }
 
     #[test]

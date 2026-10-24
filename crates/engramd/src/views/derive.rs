@@ -17,9 +17,9 @@
 
 use std::collections::BTreeMap;
 
+use engram_graph::Lang;
 use engram_graph::entrypoints::ContentFlags;
 use engram_graph::symbols::Declaration;
-use engram_graph::Lang;
 
 use super::ledger::Derivation;
 
@@ -147,8 +147,8 @@ pub fn read_texts(
 
     for (i, (path, oid)) in files.iter().enumerate() {
         let out_of_files = ledger.files_read >= budget.max_files;
-        let out_of_time = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
-            >= budget.max_ms;
+        let out_of_time =
+            u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX) >= budget.max_ms;
         if out_of_files || out_of_time {
             ledger.budget_exhausted = true;
             ledger.files_over_budget += u32::try_from(files.len() - i).unwrap_or(u32::MAX);
@@ -270,7 +270,10 @@ mod tests {
             files: entries
                 .iter()
                 .map(|(p, size, text)| {
-                    ((*p).to_owned(), (*size, text.map(std::borrow::ToOwned::to_owned)))
+                    (
+                        (*p).to_owned(),
+                        (*size, text.map(std::borrow::ToOwned::to_owned)),
+                    )
                 })
                 .collect(),
             sizeless: vec![],
@@ -327,7 +330,10 @@ mod tests {
 
         let Texts { texts, ledger } = read_texts(&listing, budget(4), &reader);
         assert_eq!(ledger.files_read, 4, "four real files still fit");
-        assert!(texts.contains_key("src/d.rs"), "the last real file was not displaced");
+        assert!(
+            texts.contains_key("src/d.rs"),
+            "the last real file was not displaced"
+        );
         assert!(!texts.contains_key("vendor/bundle.js"));
         assert_eq!(ledger.files_over_budget, 1);
         assert!(!ledger.complete);
@@ -392,7 +398,11 @@ mod tests {
     fn flags_distinguish_examined_from_never_looked_at() {
         let reader = fake(&[
             ("src/clean.rs", 10, Some("pub fn f() {}")),
-            ("src/gated.rs", 10, Some("#[cfg(feature = \"x\")]\npub fn f() {}")),
+            (
+                "src/gated.rs",
+                10,
+                Some("#[cfg(feature = \"x\")]\npub fn f() {}"),
+            ),
             ("src/unread.rs", 10, Some("pub fn f() {}")),
         ]);
         let listing = listing(&["src/clean.rs", "src/gated.rs", "src/unread.rs"]);
