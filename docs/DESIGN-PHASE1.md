@@ -81,6 +81,13 @@ the import-edge refresh that runs off the same burst completion (`engramd::impor
 ninth crate, `engram-graph`, to hold the scanner (§12). The daemon is still the only writer and
 the actor-per-worktree shape is unchanged.
 
+Two more arrived with the Architecture, Code Health and Knowledge Graph views (§13b). The first is
+`engramd::views`, a composition layer inside the daemon that answers each view request on demand,
+inside the request, and reports what it derived in a ledger. It has no thread, no cache and no
+table of its own. The second is that the full import pass no longer runs on the watch thread: it
+moved to a one-shot thread per repository (`imports::spawn_full_scan`) and is fenced against the
+burst path's incremental refresh by a sequence number (§3, migration 0005).
+
 The crate-level view, including the dependency direction and the three process roles, is in
 §12. Source: [`diagrams/architecture.mmd`](diagrams/architecture.mmd).
 
@@ -159,6 +166,9 @@ This section documented migration 0001 only. The schema is now at `SCHEMA_VERSIO
 three later migrations each exist because a feature needed a fact the four original concepts could
 not hold.
 
+*Correction:* the schema is now at `SCHEMA_VERSION = 5`. Migration 0005 is described below, under
+"What migration 0005 added".
+
 | Migration | Adds | Because |
 |---|---|---|
 | `0002_notices.sql` | `agent_notice` | A restore the agent did not request has to survive the process that performed it. Held in memory, the fact dies with the short-lived `engram mcp` child (§9) |
@@ -178,6 +188,25 @@ Three details in those tables are load-bearing rather than incidental:
 - **`agent_notice.delivery_count`** is the enforcement mechanism for at-least-once delivery, and
   the cap of three lives in the server rather than the schema.
 
+#### What migration 0005 added
+
+| Migration | Adds | Because |
+|---|---|---|
+| `0005_scan_version.sql` | `file_import_scan.scanner`, `file_import_scan.derived_seq`, `meta.derive_seq` | The memo has to know which scanner produced a row, and the fenced full pass needs an order that a clock cannot give |
+
+The memo used to key on `blob_sha` alone, so an Engram upgrade that improved edge extraction never
+re-derived edges for a file whose content had not changed. `scanner` records the
+`engram_graph::SCANNER_VERSION` that derived each row, and the freshness test now needs both the
+blob and the scanner to match. Both new columns are `INTEGER NOT NULL DEFAULT 0`, so every row an
+upgrade inherits reads as older than any scanner this build ships, and the next full pass
+re-derives it once. `derived_seq` is allocated from `meta.derive_seq` inside the write
+transaction. The full pass writes or prunes a row only if the row is older than the sequence the
+pass took before it read anything, so a burst's fresher row is never overwritten by a pass that
+started earlier. A sequence was chosen over a timestamp because ordering is the correctness
+mechanism and a wall clock can step backwards. The case study "The scan memo never re-derived
+after an upgrade" in [`CASE-STUDIES.md`](CASE-STUDIES.md) has the history; §13b has the recorded
+decision.
+
 #### Known gap: `worktree_cache` is declared and never written
 
 The table exists in 0001 and nothing inserts into it. `engram-git`'s production cache is in-memory
@@ -187,10 +216,14 @@ makes unchanged files free "forever"; across a restart that is currently false. 
 rather than in a backlog, because a schema table with no writer is exactly the kind of thing a
 reader would otherwise assume works.
 
-#### Entity relationships at version 4
+#### Entity relationships at version 5
 
 Source: [`diagrams/schema-er.mmd`](diagrams/schema-er.mmd). `intent.before_snapshot_id` carries no
 foreign key on purpose — §8 explains why retention has to protect it by rule instead.
+
+This heading said "at version 4" until migration 0005. The diagram was updated in place: what
+changed from version 4 is `file_import_scan.scanner`, `file_import_scan.derived_seq`, and the
+`derive_seq` key in `meta`.
 
 ```mermaid
 erDiagram
@@ -217,7 +250,7 @@ erDiagram
     restore }o--o| restore : "undoes_restore_id"
 
     meta {
-        TEXT key PK
+        TEXT key PK "includes derive_seq, seeded by migration 0005"
         TEXT value
     }
     repo {
@@ -329,6 +362,8 @@ erDiagram
         TEXT lang
         TEXT blob_sha "unchanged blob needs no rescan"
         INTEGER edges
+        INTEGER scanner "SCANNER_VERSION that derived the row; 0 = before 0005"
+        INTEGER derived_seq "pass order, from meta.derive_seq"
     }
 ```
 
@@ -600,6 +635,14 @@ graph TD
 | `engram undo` | reverse the last restore, scoped to the paths it wrote. Itself snapshotted, so undo/redo composes |
 | `engram redo` | re-apply the restore the last undo reversed |
 | `engram extract <id> --into <dir>` | **not built.** materialise a snapshot elsewhere — the safety valve for "I just want to look" |
+
+*Correction:* `--paths` takes exact paths, not globs, one per flag (`--paths a --paths b`). The
+filter is a set of exact relative paths (`path_filter`, `crates/engramd/src/engine.rs`), so
+`--paths 'src/*.ts'` matches nothing and the plan reports "Nothing to restore". `--dry-run` is not a
+default: a plan over 200 operations (`CONFIRM_THRESHOLD`, `crates/engram-git/src/restore.rs`) asks
+for confirmation instead, and refuses on a non-terminal stdin without `--yes`. The full scope rules,
+including `restore <intent>` without `--before`, are in §13 under "What step 6 changed about restore
+semantics".
 
 #### `undo` is path-scoped, and that is a correction
 
@@ -1097,6 +1140,40 @@ engram ui | mcp
 `explain` subcommand, so `policy show` belongs in the not-built line where it already is, and
 `engram watch` does not exist as a subcommand — `init` attaches and starts watching.
 
+*Superseded in part:* the first block's `list [--since T]` was never built (`list` takes `--limit`
+and `--cursor`), and the "as built" block above predates the views and is itself out of date in
+three places. It lacks the nine view command forms (below). `--paths G...` should read exact paths,
+one per flag (`--paths P [--paths P ...]`), because the filter is a set of exact relative paths and a
+glob matches nothing. `restore` also takes `--force` (proceed mid-merge or mid-rebase), and
+`blast-radius` takes `--paths`, `--limit` and `--format text|dot|mermaid` as well as an id.
+
+#### The view commands, checked against the clap definitions
+
+As built at `801bc5f` (`crates/engram-cli/src/main.rs`, `ArchitectureCommand`, `Health`, `Graph`):
+
+```
+engram architecture map      [--scope files|communities] [--limit N] [--format text|dot|mermaid]
+engram architecture coupling [--limit N] [--format text|dot|mermaid]
+engram architecture deps     [--kind runtime|dev|build|optional|peer] [--manifest M] [--format text]
+engram architecture symbols  [--kind K] [--file SUBSTRING] [--symbol NAME] [--limit N] [--cursor C] [--format text]
+engram health [--hotspots | --ownership | --dead-code | --trend]
+              [--lens churn|dependents|cochange_fanout|fix_history|ownership] [--window DAYS]
+              [--limit N] [--format text|dot|mermaid]
+engram graph  [--level repo|module|file|symbol] [--focus file:P|mod:P|sym:P#NAME] [--depth N]
+              [--limit N] [--cursor C] [--format text|dot|mermaid]
+
+engramd [--version | --help]
+```
+
+Nine forms: four `architecture` subcommands, four `health` dimensions, and `graph`. `deps` and
+`symbols` accept `--format` and refuse `dot` and `mermaid` with a reason, as do the three `health`
+dimensions other than hotspots. `--json` is bypassed by `--format dot|mermaid`, as on
+`blast-radius`. Three flags are accepted and have no effect on some forms (known gap M4, review of
+`801bc5f`, README Known gaps): `--window` on `health --dead-code`, `--limit` on `health --trend`, and
+`--depth` everywhere except `graph --level file` with a `file:` or `sym:` focus. `--lens` has no
+effect on `--format dot|mermaid` (N2). `engramd` takes at most one argument; anything else exits 1
+before a path is resolved (§13b).
+
 Still not built, and each is a real hole rather than a rounding error:
 
 | Missing | Consequence |
@@ -1172,13 +1249,25 @@ against real checkouts. It is a separate crate because it depends on `engram-cor
 else — no SQL, no gitoxide, no filesystem — which is what keeps the resolve-or-drop rule testable
 without a repository.
 
+*Correction:* "holds the whole of it" describes `engram-graph` before the three views (§13b). It
+now also holds the pure analysis those views need: `community.rs` (label propagation),
+`levels.rs` (the `repo:`/`mod:`/`file:`/`sym:` node-id grammar and level lifting), `health.rs`
+(the composite score and the `NOT_COVERED` list), `entrypoints.rs` (dead-code tiers and the
+entry-point rules) and `manifests.rs` (five manifest formats). It still has no SQL, no gitoxide and
+no filesystem access. The rest of the views work went into existing crates: `engram-git` gained
+`history.rs`, a bounded first-parent revwalk; `engram-store` gained `churn.rs`, the co-change pair
+query and `queries::latest_snapshot`; and `engramd::views` composes them. No crate was added, and
+the crate count is still nine.
+
 The session adapters live in `engramd::adapters`, not `engram-intent` as this list implies:
 reading Cursor's state needs a SQLite driver and `engram-intent` is deliberately
 dependency-light (§7).
 
 ### Dependency direction and process roles
 
-Source: [`diagrams/architecture.mmd`](diagrams/architecture.mmd).
+Source: [`diagrams/architecture.mmd`](diagrams/architecture.mmd). Updated in place for the views
+work: the `engram-graph`, `engram-git` and `engram-store` labels name what each gained, and the
+`engramd::views` node with its three edges is new. Every earlier edge is unchanged.
 
 ```mermaid
 graph TD
@@ -1186,13 +1275,14 @@ graph TD
         CLIBIN["engram CLI<br/>thin JSON-RPC client"]
         MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
         DAEMON["engramd<br/>single writer"]
+        VIEWS["engramd::views<br/>composition, on demand, derivation ledger"]
     end
 
     subgraph crates["library crates"]
         CORE["engram-core<br/>domain types, ULIDs, policy, errors"]
-        STORE["engram-store<br/>migrations, queries, journal, retention"]
-        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore"]
-        GRAPH["engram-graph<br/>import scan, resolve, symbols"]
+        STORE["engram-store<br/>migrations, queries, journal, retention;<br/>churn, co-change pairs"]
+        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore;<br/>bounded history walk"]
+        GRAPH["engram-graph<br/>import scan, resolve, symbols;<br/>communities, levels, health, manifests, entry points"]
         WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
         INTENT["engram-intent<br/>MCP tools, approval, attribution"]
         RPC["engram-rpc<br/>wire types, UDS transport"]
@@ -1220,6 +1310,11 @@ graph TD
     DAEMON --> WATCH
     DAEMON --> INTENT
     DAEMON --> RPC
+    DAEMON --> VIEWS
+
+    VIEWS --> GRAPH
+    VIEWS --> STORE
+    VIEWS --> GIT
 
     STORE --> CORE
     STORE --> GIT
@@ -1453,6 +1548,50 @@ The two operations now mean different things, deliberately:
 | `engram restore <snapshot>` | make the worktree match that snapshot | whole worktree |
 | either, with `--paths` | narrow further | exactly those paths |
 
+*Correction:* the table leaves out one form and is loose about another. Checked against
+`resolve_tree` and `effective_filter` in `crates/engramd/src/engine.rs`, and run against a synthetic
+scratch repository for [`USER-GUIDE.md`](USER-GUIDE.md) §5:
+
+| Command | Target | Scope |
+|---|---|---|
+| `engram restore <intent>` (no `--before`) | the intent's most recent burst snapshot, its after-state. If that snapshot is gone, the before-snapshot, **with nothing in the output saying the target changed** | only the paths the intent touched |
+| any of the three, with `--paths p --paths q` | unchanged | exactly those paths, one per flag; replaces the intent scope rather than narrowing it. A glob is not expanded and matches nothing |
+
+The fallback in the first row is reachable. `engram gc` protects an intent's before-snapshot and
+does not protect its burst snapshots, and `burst.snapshot_id` is `ON DELETE SET NULL`
+(`schema/0001_init.sql:235`). In the scratch run, `restore <intent> --dry-run` printed "Nothing to
+restore" before a `gc --keep-days 0 --thin-days 0` sweep and "Restoring to snapshot 1C6CBEF9" after
+it. 1C6CBEF9 is the intent's `pre_intent` snapshot, so the command had quietly become
+`restore --before <intent>`. Found while writing the user guide, after the review of `801bc5f`, and
+listed in README's Known gaps.
+
+Source: [`diagrams/restore-decision.mmd`](diagrams/restore-decision.mmd).
+
+```mermaid
+graph TD
+    START{"What do you want back?"}
+
+    START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
+    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
+    START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
+    START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
+    UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
+
+    PATHS["any of the three restores + --paths p --paths q<br/>exact paths, one per flag, replaces the scope;<br/>a glob matches no path"]
+    BEFORE -.- PATHS
+    AFTER -.- PATHS
+    SNAP -.- PATHS
+
+    LOOK["look first: --dry-run prints the plan and touches nothing;<br/>engram diff &lt;id&gt; · engram blast-radius &lt;id&gt;"]
+    START -.- LOOK
+
+    NEVER["never touched by any of these:<br/>your branch · HEAD · staged changes"]
+    BEFORE --- NEVER
+    AFTER --- NEVER
+    SNAP --- NEVER
+    UNDO --- NEVER
+```
+
 **Mixed authorship: the limitation is real and is surfaced, not hidden.** Burst detection groups
 writes by time, so a developer editing alongside an agent lands in the same burst and is
 attributed to the agent's intent. §7's answer is `file_change.origin`, and it is now spent:
@@ -1534,6 +1673,13 @@ homepage is a vertical list of intents, newest first, and there is no graph anyw
 **Served by the daemon on loopback, at `/`.** `engram ui` prints or opens the URL. The page is a
 single self-contained HTML file embedded in the binary with `include_str!`.
 
+*Correction (views work, `afed9a4`):* the page is now `index.html` plus five checked-in assets
+under `crates/engramd/ui/` (`app.css`, `common.js` and one script per view), served from a
+compile-time exact-match allow-list (`asset_reply`, `crates/engramd/src/http.rs`) behind the same
+query token as the page. The CSP widened from "self-contained" to `'self'` for scripts and styles
+only: `default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';
+connect-src 'self'`. Still no npm, no bundler, no build step and no external request.
+
 ### Recorded decision: one HTML file, not React + Vite
 
 §4.9 nominated React, Vite, shadcn, React Flow and Sigma. This is one file with no build step, no
@@ -1555,7 +1701,10 @@ fits in two columns, and anything larger than that belongs in the user's own too
 ### Recorded decision: a hand-written HTTP server
 
 Everything beneath this layer is synchronous threads, so `axum` would mean adding Tokio to a process
-with no other use for it. Eight routes, one page, one user, loopback only. The tradeoff is explicit
+with no other use for it. Eight routes, one page, one user, loopback only. (*Correction:* the views
+added seven `GET` routes, six view routes plus `/api/blast-radius`, and the asset routes. All seven
+are read-only and sit in the `false` arms of `is_mutating` and `is_destructive`. A `POST` to one of
+them falls through to 404.) The tradeoff is explicit
 and stated in the module: it parses only what it needs, is not a general-purpose server, and must
 never be exposed beyond loopback — which is enforced by construction, since there is no option to
 bind anything else.
@@ -1579,6 +1728,232 @@ The token travels in the URL so a single click works, then the page moves it int
 it from the address bar, so it does not linger in history. A restrictive CSP (`default-src 'none'`)
 costs nothing because the page is entirely self-contained, and there is a test asserting it stays
 that way — an external reference would simply be blocked and break confusingly.
+
+*Correction:* "entirely self-contained" stopped being true with the five assets described at the
+top of this section, and the CSP gained `'self'` for scripts and styles to load them. The test
+still asserts `default-src 'none'`, so images, fonts, frames and objects remain blocked.
+
+Verified again for the user guide against a scratch daemon at `801bc5f`
+([`USER-GUIDE.md`](USER-GUIDE.md) §11): the page with the token `200`, without it `401`, with a
+foreign `Origin` `403`, `/api/status` without the bearer header `401`, and a `POST` to
+`/api/arch/map` `404`.
+
+### Recorded decision: views fetch on activation and Refresh only
+
+Each of the three views fetches when its tab is activated and when its own Refresh button is
+pressed, and at no other time. A view request reads a snapshot tree, walks git history or parses
+manifests inside the request, so a timer would turn an idle browser tab into steady background load
+on the daemon. The new assets contain no `setInterval` or `setTimeout`.
+
+This is a statement about the views, not the page. The timeline underneath still refreshes every
+5 s (`index.html`'s pre-existing interval) and keeps doing so while a view tab is showing; `main` is
+hidden, not stopped. README and DESIGN §4.9 said "never poll" / "never on a timer" without that
+qualifier until this correction (known item from the review of `801bc5f`).
+
+### Recorded decision: Canvas 2D with a deterministic grid, not a layout library
+
+The Knowledge Graph draws on a Canvas 2D context with a hand-written camera, a nested-grid layout
+computed from the node ids, and a spatial index for hit testing. A force-directed layout would draw
+the same repository differently on every load, and a layout library would be the first npm
+dependency in the product. Directory clusters carry counts that come from the server, so a
+zoomed-out cluster states a number the daemon measured rather than one the page counted from a
+partial page. A keyboard-navigable DOM list beside the canvas mirrors it, because a canvas has no
+accessibility tree. Measured frame times are in §13b.
+
+## 13b. Architecture, Code Health and Knowledge Graph views
+
+Built in `7958227` (pure analysis), `ea1f252` and `0b01d45` (the daemon's views layer), `8e6ebf0`
+(CLI), `afed9a4` (UI) and `801bc5f` (the symbol-index fix), with `d8e8032` first fixing two defects
+these views would otherwise have inherited. The three views are modelled on the dashboard
+[Repowise documents](https://github.com/repowise-dev/repowise/blob/main/docs/start/DASHBOARD.md)
+(architecture diagram, code health, knowledge graph), built over data Engram already held: import
+edges, its own edit bursts, the repository's git log and the snapshot tree. No new data source and
+no call graph. User-facing documentation: [`USER-GUIDE.md`](USER-GUIDE.md) §8–§11.
+
+A code review of `801bc5f` returned **NEEDS_CHANGES**: 2 HIGH, 6 MEDIUM, 4 LOW and 8 NIT findings,
+none fixed yet. README's "Known gaps in the views" defines each finding id used below.
+
+### Recorded decision: no new crate
+
+Every piece went into the crate that already owned its kind of work:
+
+| Kind of work | Where | What was added |
+|---|---|---|
+| Pure analysis, no I/O, no SQL | `engram-graph` | `community.rs`, `levels.rs`, `health.rs`, `entrypoints.rs`, `manifests.rs`; symbol kinds in `symbols.rs`; `SCANNER_VERSION` in `scan.rs` |
+| SQL | `engram-store` | `churn.rs`, the co-change pair query in `cochange.rs`, fenced memo writes in `imports.rs`, `queries::latest_snapshot` |
+| Git history | `engram-git` | `history.rs`, a first-parent revwalk capped at 2 000 commits that reports `cap_hit` |
+| Composition, budgets, ledger | `engramd::views` | `mod.rs`, `ledger.rs`, `derive.rs`, `wire.rs`, `architecture.rs`, `health.rs`, `graph.rs` |
+| Wire types and DOT/Mermaid emitters | `engram-rpc` | six `Call` variants and their responses, converted from the analysis types in `views/wire.rs` |
+
+`git diff` of `Cargo.lock` and every `Cargo.toml` over the range is empty: no dependency was added
+and no manifest line changed. A separate crate for the views would have needed `engram-store`,
+`engram-git` and `engram-graph` all at once, which is the daemon's position in the graph already.
+
+### Recorded decision: on demand, under a stated budget
+
+Every view computes its answer inside the request. There is no derived table, no in-memory cache
+and no background warm-up. The work a request may do is bounded by constants in
+`crates/engramd/src/views/derive.rs`:
+
+| Constant | Value | Bounds |
+|---|---|---|
+| `SYMBOL_FILES_PER_REQUEST` | 1 000 | blobs read for `architecture symbols` and `graph --level symbol` |
+| `DEADCODE_FILES_PER_REQUEST` | 500 | blobs read for `health --dead-code`; the row limit lowers it when smaller (50 by default) |
+| `DERIVE_BUDGET_MS` | 1 200 | wall clock spent reading blobs in one request |
+| `MAX_BLOB_BYTES` | 1 MiB | one blob; a larger one is counted as over budget without using up the file budget |
+
+The budget is checked before each read, and every path it refused is counted, so a request that
+ran out says how many files it did not read. A symbol index over a tree with more than 1 000
+scanned files and no `--file` or `--symbol` is refused outright with the flags that narrow it.
+
+~~Revision 3 of the views design had two content-keyed in-memory caches (`SymbolIndex`,
+`TreeFlagsCache`), a `HistoryDigest`, a `views/cache.rs` module and a warm-up on the repository's
+`Housekeeping` thread to fill them.~~ **Superseded before it was built.** Four of that revision's
+review findings were symptoms of the one decision: an incremental rebuild path that could not be
+implemented, an unstated blob set, unbounded cold work on the thread that closes bursts, and an
+unstated key source. The caches and the warm-up were deleted rather than patched. The evidence that
+nothing is cached is behavioural: no endpoint gets faster over three repeated requests (Measured,
+below).
+
+### Recorded decision: the derivation ledger
+
+Every number a view publishes is meant to be either measured or absent with a reason. A response
+carries a `Derivation` (files needed, files read, files over budget, whether the budget ran out,
+build time, `complete`) and notes that each name a subject, what it was derived from and what it
+cannot see. `views::ledger::publishable` is the single gate: an incomplete derivation drops the
+value and names the budget, and a missing value with a complete derivation becomes an absence with
+a reason. Renderers print `—` for a value the response marks absent.
+
+**The gate holds where it is used. Eight paths do not go through it**, and on each of them a view
+publishes something the ledger never saw (README, Known gaps in the views):
+
+- **H1.** The symbol index's "named by" list drops every importer that is itself in the request's
+  file scope (`importers_of` excludes `from_path IN targets`, `crates/engram-store/src/imports.rs:457`).
+  The scope is every scanned file matching `--file`, or every scanned file when `--file` is absent,
+  so `architecture symbols --symbol Client` prints "named by: no import statement in this tree" for
+  a struct two files import, and says `Complete`. Only `--file <one exact file>` gives a right
+  answer. The user guide's §8 shows both.
+- **H2.** `graph` loads at most 20 000 import edges (`MAP_MAX_EDGES`) and reports the truncated
+  count as the repository total, with no flag and no note.
+- **M1.** With no usable git history (an unborn branch), `health --trend` prints twelve weeks of
+  zero commits and `--ownership` prints "This answer read everything it needed, so that is a
+  measurement", while the same output says "History: not measured — no commits on HEAD".
+- **M2.** `Maxima::over` folds an unmeasured dimension into a zero maximum, and the
+  uniform-dimension note then says that dimension was "measured for every file in this answer, and
+  identical across all of them".
+- **M3.** Dead-code tiering skips a manifest it could not read or parse without saying so, so a
+  file declared only there as an entry point can become a tier `a` candidate.
+- **M6.** The Code Health page has no request sequencing and dispatches on the current tab, so a
+  slow response landing under another tab renders as a measured empty.
+- **L1.** `graph --level symbol` cannot page past the first 1 000 files of its focus; narrowing
+  `--focus` is the only way to reach the rest.
+- **L2.** `dependents` is printed as a confident number while the import graph is incomplete.
+
+The grep guard `views::tests::no_number_under_views_is_defaulted_to_zero`
+(`crates/engramd/src/views/mod.rs:677`) is narrower than it looks (N6). It searches seven files for
+three spellings (`unwrap_or(0)`, `unwrap_or(0.0)`, `unwrap_or_default()`), so it cannot see
+`match … None => 0`, the `unwrap_or(0)` in `engram-graph` that M2 comes from, the CLI, or the
+JavaScript. It runs only under a local `cargo test`: this repository has no CI configuration.
+
+### Recorded decision: version the scan memo (migration 0005)
+
+The views are built on import edges, and the import-scan memo keyed on blob SHA alone, so an
+upgrade that improved the scanner never re-derived an unchanged file. `SCANNER_VERSION` joined the
+memo key (`is_fresh(state, blob, SCANNER_VERSION)`, `crates/engramd/src/imports.rs`), and migration
+0005's `DEFAULT 0` makes every inherited row stale exactly once (§3). Two tests pin it:
+`a_scanner_bump_re_derives_edges_with_no_file_content_changing` and
+`a_database_at_version_four_upgrades_in_place_and_back_fills_the_scanner`.
+
+The full pass moved off the watch thread to `imports::spawn_full_scan`, once per process from
+`Housekeeping::tick`, so it now runs concurrently with the burst path's incremental refresh. It is
+fenced on `derived_seq`: it writes or prunes a row only if that row is older than the sequence the
+pass took before reading. Measured live on a 20 522-file corpus, release build: the pass logged
+`writes_declined=30`, one per file a burst had rewritten during the pass, and `scan_stale_files`
+settled to 0. `prunes_skipped` was never seen non-zero on a running daemon; the
+delete-then-recreate race it counts is covered by
+`imports::tests::the_full_prune_fences_a_path_it_wrote_on_its_own_write` only. While the pass runs,
+views report `scan_stale_files` and `scan_in_progress`.
+
+The burst path is not untouched (L3). `replace_for_file` now allocates a `derived_seq` (an upsert
+and a select on `meta`) per rescanned file inside its transaction, and the full pass and view SQL
+contend with it for the same store mutex.
+
+### Recorded decision: engramd parses argv strictly
+
+`engramd`'s `main()` never read its arguments, so `engramd --version` booted the daemon against the
+default state directory and once applied a migration to a live index out of order (case study 1 in
+[`CASE-STUDIES.md`](CASE-STUDIES.md)). `parse_args` is now the first statement in `main()`, before
+the tracing subscriber and before `Paths::resolve()`. It accepts nothing, `--version`/`-V` or
+`--help`/`-h`, and exits 1 with the usage text on anything else, including a second argument.
+Probed for the user guide with `ENGRAM_STATE_DIR` pointing at a directory that did not exist:
+`--version`, `-V`, `--help` and `-h` exit 0; `--bogus`, `-v` and `--version --help` exit 1; the
+directory was still absent afterwards. One edge remains (N5): a non-UTF-8 argument panics with exit
+101, still before any state is touched.
+
+### What is deliberately absent
+
+| Absent | Why |
+|---|---|
+| Call graph | Engram parses import statements and never sees a call site. Presenting an import as a call would be the most misleading thing these views could do, so the UI and CLI say "not a call graph" where a reader would assume one, and `architecture symbols` refuses `--format dot` because there are no call edges to draw |
+| Test coverage | no coverage format is parsed, so there is no coverage number to report |
+| Security findings | no static analysis and no secret scanning run here (the capture-time secret policy is a separate concern) |
+| Performance | no profile data exists, and a guess about hot code would be worse than silence |
+| Documentation drift | prose-to-code semantics are not modelled, so drift cannot be detected |
+| Complexity | there is no parser here, so no cyclomatic or cognitive metric is available |
+| Transitive dependency trees | only declared dependencies are read; resolving a lock graph is a package manager's job |
+| Registry or vulnerability data | the daemon makes no outbound request; a stale security claim is worse than none |
+| Build-system modelling | no `tsconfig` paths, no `sys.path`, no Cargo features: a resolver that guesses at configuration invents edges |
+
+The five middle rows are `engram_graph::health::NOT_COVERED` (`crates/engram-graph/src/health.rs:400`),
+a constant with no code path that could emit a number for any of them. Every health response
+prints them under "Not covered by Engram at all, and never counted as zero".
+
+### Measured
+
+From the views' verification record. Debug build on this workspace (166-file snapshot tree, 260
+import edges, 23 commits in the 90-day window): every endpoint answered in 11–91 ms except
+`/api/arch/symbols` at about 300 ms, which reads 96 blobs. The published edge count (260) equalled
+`SELECT COUNT(*) FROM file_import`.
+
+Release build, `crates/engram-cli/tests/perf.rs` (`#[ignore]`d), end-to-end CLI wall clock, three
+runs each, on a generated 20 522-file tree with 40 020 import edges and one commit:
+
+| Command | Slowest of three | Ledger |
+|---|---|---|
+| `architecture map --limit 20000` | 378 ms | `edges_truncated true` |
+| `architecture symbols --file sub00000` | 292 ms | 41/41 read, complete |
+| `health --hotspots` | **453 ms**, the slowest endpoint | — |
+| `health --dead-code` | 242 ms | complete |
+| `graph --level symbol --focus mod:src/mod0000` | 111 ms | 1000/1026 read, `complete false` |
+
+Every endpoint is inside the 2 s ceiling, and no endpoint gets faster across its three runs. On a
+600-file tree with 2 000 commits over 18 months, the history dimensions took 455–505 ms at the
+revwalk cap and reported `cap_hit true`; at the default 90 days, 435 commits and `cap_hit false`. No
+corpus was large in both files and history at once, so that case is extrapolated, not measured.
+
+Canvas: at the minimum zoom, 182 animation frames in three seconds of continuous pan and zoom, p50
+0.30–0.40 ms and p95 0.40–0.70 ms per frame. Diagrams: 16 `--format dot|mermaid` outputs through
+Graphviz 14.1.3 and mermaid-cli 12.0.0, and 12 documentation diagrams, all without errors.
+
+**The capture path.** The capture path was measured before and after on debug builds only. The
+`engram checkpoint` median moved from 83 ms to 101 ms and burst-to-snapshot from 1 339 ms to
+1 413 ms, with samples that overlap, so the data shows neither a regression nor its absence. A
+release run with a concurrent full pass and a concurrent view request (L3) has not been made.
+
+### What was not verified
+
+- No corpus large in both tree size and history (above).
+- `Housekeeping::tick`'s own duration before and after: structural only (the full scan was
+  replaced by a thread spawn), not timed.
+- `prunes_skipped` non-zero on a running daemon (above).
+- The incomplete-ledger sentence in the browser: the daemon has produced `complete: false`, but
+  nobody has looked at how the page renders it.
+- The Knowledge Graph's partial-page fallback ("count unavailable on a partial page") in a
+  browser. The browser run was against this workspace, where no response carried a cursor.
+- A screen reader. The DOM mirror was inspected, not used with assistive technology.
+- The capture-path timing in release (above).
+- The SSH tunnel to the UI. `engram ui --print` prints the `ssh -N -L` line; it was not run for
+  the user guide, because no sshd was listening on the machine that produced the examples.
 
 ## 14. Recorded decisions
 
@@ -1610,6 +1985,12 @@ Added after the original twelve, in the order they were taken:
 | 19 | Import edges scanned from the snapshot tree, not the worktree | Capture policy is already applied, so the scanner cannot open a file the policy refused; there are no races against a running agent; and the tree doubles as the existence check resolution needs. Re-deciding the policy question in a second place is how two answers eventually disagree (§6) |
 | 20 | One self-contained HTML file, hand-written HTTP server, loopback only | §13a. The surface is a list, a detail pane and a confirm dialog; the API is a remote file-deletion primitive, so there is no option to bind anything but `127.0.0.1` |
 | 21 | MCP approval token is a random handle, not an HMAC | A 256-bit index into a table this process owns carries no claims, so there is nothing to forge — a tampered token simply fails to resolve. HMAC would add a key to manage for no gain |
+| 22 | No new crate for the views | Pure analysis in `engram-graph`, SQL in `engram-store`, history in `engram-git`, composition in `engramd::views`. A views crate would need all three, which is where the daemon already sits (§13b) |
+| 23 | Views computed on demand under stated budgets, no cache and no warm-up | 1 000 symbol files, 500 dead-code files, 1 200 ms and 1 MiB per blob per request. Revision 3's caches and warm-up produced four review findings from one decision, so the decision was reversed (§13b) |
+| 24 | A derivation ledger on every view answer | A number is measured or absent with a reason, and `views::ledger::publishable` is the one gate. Paths that bypass it are open defects, listed in §13b and README |
+| 25 | Scan memo keyed on blob and `SCANNER_VERSION`; full pass fenced on a sequence, not a clock | An upgrade must re-derive edges for unchanged files, and two concurrent writers need an order a wall clock cannot promise (§3, §13b) |
+| 26 | `engramd` parses argv strictly, before any path is resolved | An ignored argument once made `engramd --version` migrate a live index. An argument the daemon does not understand means the caller wanted something it is not doing (§13b) |
+| 27 | Not-covered health dimensions are a constant, not stubs | `NOT_COVERED` lists test coverage, security findings, performance, documentation drift and complexity with reasons, and no code path can emit a number for them (§13b) |
 
 ---
 
@@ -1675,6 +2056,14 @@ read as closed:
 | A large burst is over the latency budget | None available: cost is one blob plus its tree path per file, and packing needs a pack-index writer gitoxide does not have | **≈1.7 s for 500 files, against a sub-second target** (§13) |
 | The web UI was built before step 7 ran | It is a list with no graph, loopback-only, and the HTTP API is the contract so the page is replaceable | The CodeSee risk is deferred rather than retired — nobody has used the CLI for a week (§13a, §17) |
 | Restore semantics differ between two commands that look alike | `--before` is path-scoped, a bare snapshot restore is whole-worktree, `undo` is path-scoped from `restore_op`; plans are printed and large ones require confirmation | A user who reads one as the other. This cost a real file once (§6) |
+
+Added with the views (§13b):
+
+| Risk | Mitigation | Residual |
+|---|---|---|
+| A view publishes a confident number the ledger never saw | `views::ledger::publishable` as the single gate; `—` for absences; notes that name each blind spot | **Open:** H1, H2, M1 and M2 (review of `801bc5f`) each publish a wrong or unmeasured answer as complete. Listed in README's Known gaps |
+| The zero-default grep guard is the only enforcement of "never zero-filled" | `no_number_under_views_is_defaulted_to_zero` and the file-list guard beside it | It covers three spellings in seven files and runs only under a local `cargo test`; this repository has no CI |
+| `restore <intent>` silently becomes `restore --before <intent>` | The plan names the target snapshot, and `engram show` names the before-snapshot | After `gc` drops an intent's burst snapshot, nothing in the output says the target changed (§13) |
 
 ---
 
@@ -1774,7 +2163,16 @@ read as closed:
   *method* rather than to the type its `impl` block describes, so an importer of the type is told
   nothing it used had changed. Brace-depth tracking is what keeps "top level" meaning top level,
   and `impl T` folds into `T` for change detection.
+- [x] **6d. Architecture, Code Health and Knowledge Graph views.** Commits `d8e8032`..`801bc5f`,
+  §13b. 808 tests passing, 5 ignored, clippy clean at `-D warnings`. Two defects the views would
+  otherwise have inherited were fixed on the way: the scan memo that never re-derived after an
+  upgrade (migration 0005) and `engramd`'s ignored argv. A third, the symbol index publishing
+  "1 000 of 1 000, complete" after dropping 101 files, was found by the large-corpus verification
+  and fixed in `801bc5f`. The code review of `801bc5f` returned NEEDS_CHANGES (2 HIGH, 6 MEDIUM),
+  and none of its findings is fixed yet.
 - [ ] **7. Use it for a week** before writing a single line of UI. This is the step the whole
   phase exists to reach. **Still not done**, and two things have now been built ahead of it — the
   web UI (§13a) and blast radius (§6). Each makes the eventual answer more expensive to act on,
   which is the cost of building out of order, recorded rather than argued away.
+
+  *Correction:* three things are now built ahead of it. The three views (§13b) are the third.

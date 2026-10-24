@@ -1,0 +1,25 @@
+---
+title: Engram — which restore to run
+---
+graph TD
+    START{"What do you want back?"}
+
+    START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
+    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
+    START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
+    START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
+    UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
+
+    PATHS["any of the three restores + --paths p --paths q<br/>exact paths, one per flag, replaces the scope;<br/>a glob matches no path"]
+    BEFORE -.- PATHS
+    AFTER -.- PATHS
+    SNAP -.- PATHS
+
+    LOOK["look first: --dry-run prints the plan and touches nothing;<br/>engram diff &lt;id&gt; · engram blast-radius &lt;id&gt;"]
+    START -.- LOOK
+
+    NEVER["never touched by any of these:<br/>your branch · HEAD · staged changes"]
+    BEFORE --- NEVER
+    AFTER --- NEVER
+    SNAP --- NEVER
+    UNDO --- NEVER

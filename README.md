@@ -23,7 +23,7 @@ engram redo                      # changed your mind again
 
 **Working, unpolished.** Implementation steps 1 through 6 of the
 [build order](docs/DESIGN-PHASE1.md#17-build-order) are done, plus the gap-closure, blast-radius
-and codemap-views work that followed them. 807 tests, including acceptance tests that drive the
+and codemap-views work that followed them. 808 tests (808 passed, 5 ignored), including acceptance tests that drive the
 real binaries against real git repositories; clippy clean at `-D warnings`. Step 7 — *use it for
 a week before building any UI* — is **not** done, and it is the step the whole phase exists to
 reach.
@@ -52,10 +52,10 @@ Structure and triage, from the same data and no new data source:
 
 ```sh
 engram architecture map              # the import graph, grouped into communities
-engram architecture map --scope communities --format dot
+engram architecture map --scope communities   # the communities and the edges between them
 engram architecture coupling         # files that change together (correlation, not dependency)
 engram architecture deps             # declared dependencies, verbatim from the manifests
-engram architecture symbols --file crates/engramd/src    # declarations, and who names them
+engram architecture symbols --file crates/engram-cli/src/client.rs   # one file's declarations, and who names them
 
 engram health --hotspots             # churn × dependents × co-change fan-out, plus a composite
 engram health --hotspots --lens churn --window 30
@@ -70,6 +70,30 @@ engram graph --level symbol --focus file:crates/engramd/src/http.rs
 `--format dot` and `--format mermaid` work on `architecture map`, `architecture coupling`,
 `health --hotspots` and `graph`. The other forms carry the flag and refuse those two values with
 a reason rather than printing a graph of something that is not one.
+
+Four things about those forms that the output will not tell you:
+
+- **`named by` excludes importers inside the request's own file scope (H1).** The scope is every
+  scanned file matching `--file`, or every scanned file when `--file` is absent. So
+  `architecture symbols --symbol Client` prints "no import statement in this tree" for a struct
+  two files import, and says `Complete`. For one file's importers, pass that file itself to `--file`.
+- **On `architecture map`, the graph formats draw the file scope only.** With
+  `--scope communities`, `--format dot` prints an empty `digraph` (M5).
+- **`health --hotspots --format dot|mermaid` prints one node per row and no edges.** `--lens` has
+  no effect on those two formats (N2).
+- **Three flags are accepted and ignored on some forms (M4):** `--window` on `health --dead-code`,
+  `--limit` on `health --trend` (always twelve rows), and `--depth` everywhere except
+  `graph --level file` with a `file:` or `sym:` focus.
+
+The [user guide](docs/USER-GUIDE.md) shows each command with its real output.
+
+`restore --before <intent>` and `restore <intent>` are both scoped to the paths that intent
+touched; the first goes back to before the session, the second to the session's last burst (or,
+once `gc` has dropped that burst's snapshot, silently to before the session; see Known gaps).
+`restore <snapshot>` is whole-worktree and will delete files created after that snapshot.
+[USER-GUIDE §5](docs/USER-GUIDE.md#5-restore) has a decision diagram and real dry-runs of all three.
+Every id argument must be the full 26-character id: the 8-character short ids that `list` and
+`snapshots` print are rejected as malformed.
 
 `undo` and `redo` are scoped to the paths the restore touched, not the whole worktree. That
 distinction matters: the pre-image was captured immediately before the restore, so a
@@ -95,12 +119,13 @@ commands above print:
 | View | What it shows | What it is not |
 |---|---|---|
 | **Architecture** | The import graph as a map with community grouping, co-change pairs, declared dependencies, and the symbol index | Not a call graph. Engram parses import statements and never sees a call site, so there is no symbol-to-symbol edge anywhere |
-| **Code Health** | Hotspots with every input of the composite as its own column, ownership distributions, dead-code candidates in tiers, a weekly trend, and the blast radius of a chosen path | Not a verdict. Five dimensions are measured, five are named as not measured with the reason, and a dimension with no measurement is never counted as zero |
+| **Code Health** | Hotspots with every input of the composite as its own column, ownership distributions, dead-code candidates in tiers, a weekly trend, and the blast radius of a chosen path | Not a verdict. Five dimensions are measured, five are named as not measured with the reason, and a dimension with no measurement is never counted as zero, except on a repository with no usable history, where trend prints zero-commit weeks and the uniform-dimension note calls unmeasured dimensions measured (M1, M2) |
 | **Knowledge Graph** | Repository, directory, file and symbol levels on a Canvas 2D camera with continuous zoom, directory clusters whose counts come from the server, and a keyboard-navigable DOM mirror beside the canvas | Not a layout engine and not a 3D city. The grid is deterministic, so the same repository draws the same picture twice |
 
 The three views fetch when their tab is activated and when their own Refresh button is pressed.
-They never poll, because each one reads a snapshot tree, walks git history or parses manifests
-inside the request. The UI remains hand-written HTML, CSS and ES2020 with no npm, no bundler and
+The three views never poll, because each one reads a snapshot tree, walks git history or parses
+manifests inside the request. The timeline under them still refreshes every 5 s, including while a
+view is showing. The UI remains hand-written HTML, CSS and ES2020 with no npm, no bundler and
 no build step; `crates/engramd/ui/` holds five checked-in assets served from a compile-time
 allow-list, token-gated exactly as the page is.
 
@@ -109,13 +134,21 @@ C4 views and no test impact ([DESIGN.md §4.3](DESIGN.md#43-structural-blast-rad
 Blast radius is still one question — what a path-scoped restore strands — answered in three
 tiers: burst co-change, resolved import edges and symbol-level narrowing.
 
+## Using it
+
+| Document | Contents |
+|---|---|
+| [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md) | One section per capability, from attach to doctor, each with commands and their real output |
+| [`docs/USE-CASES.md`](docs/USE-CASES.md) | Five scenarios: the need, the commands in order, what to read in the output, what to watch out for |
+| [`docs/CASE-STUDIES.md`](docs/CASE-STUDIES.md) | Defects found while building Engram: what happened, the mechanism, the fix and what is guaranteed now |
+
 ## Design
 
 | Document | Contents |
 |---|---|
 | [`DESIGN.md`](DESIGN.md) | Problem, prior art, strategic bet, phasing |
 | [`docs/DESIGN-PHASE1.md`](docs/DESIGN-PHASE1.md) | Phase 1 engineering design: architecture, snapshot/restore algorithms, capture policy, MCP, recorded decisions |
-| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the diagrams embedded in these documents, including [`codemap-views.mmd`](docs/diagrams/codemap-views.mmd) — where each view's numbers come from |
+| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the diagrams embedded in these documents, including [`codemap-views.mmd`](docs/diagrams/codemap-views.mmd) — where each view's numbers come from — and [`restore-decision.mmd`](docs/diagrams/restore-decision.mmd) — which restore to run |
 | [`schema/0001_init.sql`](schema/0001_init.sql) | The data model, with the measurements that justify its shape |
 | [`schema/0002_notices.sql`](schema/0002_notices.sql) | `agent_notice` — telling an agent the tree moved under it |
 | [`schema/0003_imports.sql`](schema/0003_imports.sql) | `file_import`, `file_import_scan` — import edges |
@@ -233,15 +266,88 @@ distrust the rest:
   `refs/engram/*` until `engram forget --purge` exists. Rewriting history to remove a secret is
   not complete without it.
 
+Found while writing the [user guide](docs/USER-GUIDE.md), each reproduced there with its output:
+
+- **G1. Short ids are printed and refused.** `list`, `snapshots` and `show` print 8-character ids,
+  and `show` even suggests `engram restore --before <short id>`, but every command that takes an id
+  answers a short one with "malformed id". Use the full id from `engram show` or `--json`.
+- **G2. `restore <intent>` can silently become `restore --before <intent>`.** It targets the
+  intent's last burst snapshot, falling back to the before-snapshot when there is none. `gc`
+  protects the before-snapshot and not the burst snapshots, and `burst.snapshot_id` is
+  `ON DELETE SET NULL`, so after a sweep the same command restores to before the session. The plan
+  names the target snapshot and nothing else says it changed (`resolve_tree`,
+  `crates/engramd/src/engine.rs`).
+- **G3. Interactive `gc` without a terminal says "Re-run with --yes".** `gc` has no `--yes`; the
+  non-interactive form is `engram --json gc …`.
+- **G4. `health --ownership` and `--trend` always say "Engram has observed no burst here"**, even
+  where `--hotspots` on the same repository reports when the first burst was seen. Both pass
+  `None` for the first-burst time (`crates/engramd/src/views/health.rs:636`, `:748`).
+
+### Known gaps in the views (review of `801bc5f`)
+
+A code review of `801bc5f` returned NEEDS_CHANGES. None of these is fixed. The ids are the
+review's and are used across these documents.
+
+- **H1. The symbol index drops importers inside its own scope.** `importers_of` excludes
+  `from_path IN targets` (`crates/engram-store/src/imports.rs:457`), and the targets are every file
+  in the request's scope (`crates/engramd/src/views/architecture.rs:547`). `--file <directory>`,
+  `--symbol` and `--kind` without a one-file `--file` therefore print "named by: no import
+  statement in this tree" for names a file in that scope imports, and the answer says `Complete`.
+  Rows past the lookup's 5 000-row limit are also dropped without a flag.
+- **H2. The Knowledge Graph's edge cap is silent.** `graph` loads at most 20 000 import edges
+  (`crates/engramd/src/views/graph.rs:82`) and prints the remainder as "repository … edge(s) at
+  this level". `architecture map` reports the same cap as `edges_truncated`; `graph` does not.
+- **M1. Unmeasured history is published as zeros.** With no usable history (an unborn branch),
+  `health --trend` prints twelve zero-commit weeks and `health --ownership` says its empty answer
+  "is a measurement" (`crates/engramd/src/views/health.rs:667`, `:618`).
+- **M2. An unmeasured dimension is called "measured … and identical".** `Maxima::over` treats
+  `None` as 0 (`crates/engram-graph/src/health.rs:141`), and the uniform-dimension note then lists
+  the dimension as measured. Seen on an unborn branch for churn, fix history and ownership, and on
+  a freshly attached repository for co-change fan-out, which prints 0 while `bursts` prints `—`.
+- **M3. Dead-code tiering ignores manifests it could not read or parse**
+  (`crates/engramd/src/views/health.rs:806`). Entry points declared only in such a manifest lose
+  their exclusion and can reach tier `a`. `architecture deps` reports the same failures as
+  `manifests_failed`.
+- **M4. Three parameters are accepted and ignored:** `--window` on `health --dead-code`, `--limit`
+  on `health --trend`, and `--depth` except at `graph --level file` with a `file:` or `sym:` focus.
+  The web UI shows the window and limit controls on those tabs.
+- **M5. `architecture map --scope communities --format dot|mermaid` prints an empty diagram.**
+- **M6. The Code Health page can render a stale or wrong-dimension response as a measured
+  empty**: there is no request sequencing, and it dispatches on the current tab rather than the
+  response (`crates/engramd/ui/view-health.js:460`).
+- **L1. `graph --level symbol` cannot page past the first 1 000 files of its focus.** Use a
+  narrower `--focus` to reach the rest.
+- **L2. `dependents` is printed as a confident number while the import graph is incomplete**
+  (hotspots and the map; dead code already suppresses tier `a` for that reason).
+- **L3. The burst path gained work.** Its incremental import refresh allocates a `derived_seq` per
+  rescanned file inside its transaction, and contends for the store mutex with the full pass and
+  view queries. Not measured in a release build.
+- **L4. The DOT and Mermaid emitters strip no bidi or C1 characters and cap no label length**, and
+  their output does not mention truncation, `next_cursor` or absences.
+- **N6. The zero-default guard is narrow.** `no_number_under_views_is_defaulted_to_zero` covers
+  three spellings in seven files and runs only under a local `cargo test`; there is no CI here.
+
+Not verified at all, as opposed to verified and broken: the capture path was measured before and
+after on debug builds only, and its medians moved (checkpoint 83 → 101 ms, burst-to-snapshot
+1 339 → 1 413 ms) with overlapping samples, so neither a regression nor its absence is proven. The
+incomplete-ledger sentence has never been seen rendered in a browser. The Knowledge Graph's
+partial-page fallback has never been browser-tested. No screen reader has been used on the views.
+
 ## Building
 
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 807 tests
+cargo test --workspace        # 808 passed, 5 ignored
 cargo clippy --workspace --all-targets -- -D warnings
-cargo run --bin engramd       # creates and migrates the index, then exits
+target/release/engramd --version   # prints the version, opens nothing
 ```
+
+`engramd` is normally spawned by `engram` and serves until stopped or idle for 30 minutes; run with
+no argument, it opens the index in the default state directory. `ENGRAM_STATE_DIR` relocates all of
+its state (index, socket, lock, UI token), which is how every example in the user guide was run
+without touching a real index. An argument other than `--version`, `-V`, `--help` or `-h` exits 1
+before anything is opened.
 
 Phase 1 targets macOS and Linux. Windows needs named pipes, different mode and symlink
 semantics, and path-casing work; it buys no phase 1 learning.
@@ -252,8 +358,10 @@ Nine crates, three process roles.
 
 ```
 crates/engram-core     domain types; enums mirroring the SQL CHECK constraints
-crates/engram-store    the schema, the restore journal, retention, notices, co-change
-crates/engram-git      snapshot and restore against the git object database, unified diff
+crates/engram-store    the schema, the restore journal, retention, notices, co-change;
+                       churn, co-change pairs
+crates/engram-git      snapshot and restore against the git object database, unified diff,
+                       bounded first-parent history walk
 crates/engram-graph    import edges: scan, resolve-or-drop, symbol extraction; communities,
                        manifests, entry points, dead-code tiers, health scoring, node ids
 crates/engram-watch    watching, burst detection, capture policy, secret scan
@@ -273,13 +381,14 @@ graph TD
         CLIBIN["engram CLI<br/>thin JSON-RPC client"]
         MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
         DAEMON["engramd<br/>single writer"]
+        VIEWS["engramd::views<br/>composition, on demand, derivation ledger"]
     end
 
     subgraph crates["library crates"]
         CORE["engram-core<br/>domain types, ULIDs, policy, errors"]
-        STORE["engram-store<br/>migrations, queries, journal, retention"]
-        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore"]
-        GRAPH["engram-graph<br/>import scan, resolve, symbols"]
+        STORE["engram-store<br/>migrations, queries, journal, retention;<br/>churn, co-change pairs"]
+        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore;<br/>bounded history walk"]
+        GRAPH["engram-graph<br/>import scan, resolve, symbols;<br/>communities, levels, health, manifests, entry points"]
         WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
         INTENT["engram-intent<br/>MCP tools, approval, attribution"]
         RPC["engram-rpc<br/>wire types, UDS transport"]
@@ -307,6 +416,11 @@ graph TD
     DAEMON --> WATCH
     DAEMON --> INTENT
     DAEMON --> RPC
+    DAEMON --> VIEWS
+
+    VIEWS --> GRAPH
+    VIEWS --> STORE
+    VIEWS --> GIT
 
     STORE --> CORE
     STORE --> GIT

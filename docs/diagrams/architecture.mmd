@@ -6,13 +6,14 @@ graph TD
         CLIBIN["engram CLI<br/>thin JSON-RPC client"]
         MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
         DAEMON["engramd<br/>single writer"]
+        VIEWS["engramd::views<br/>composition, on demand, derivation ledger"]
     end
 
     subgraph crates["library crates"]
         CORE["engram-core<br/>domain types, ULIDs, policy, errors"]
-        STORE["engram-store<br/>migrations, queries, journal, retention"]
-        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore"]
-        GRAPH["engram-graph<br/>import scan, resolve, symbols"]
+        STORE["engram-store<br/>migrations, queries, journal, retention;<br/>churn, co-change pairs"]
+        GIT["engram-git<br/>gitoxide: trees, commits, refs, diff, restore;<br/>bounded history walk"]
+        GRAPH["engram-graph<br/>import scan, resolve, symbols;<br/>communities, levels, health, manifests, entry points"]
         WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
         INTENT["engram-intent<br/>MCP tools, approval, attribution"]
         RPC["engram-rpc<br/>wire types, UDS transport"]
@@ -40,6 +41,11 @@ graph TD
     DAEMON --> WATCH
     DAEMON --> INTENT
     DAEMON --> RPC
+    DAEMON --> VIEWS
+
+    VIEWS --> GRAPH
+    VIEWS --> STORE
+    VIEWS --> GIT
 
     STORE --> CORE
     STORE --> GIT

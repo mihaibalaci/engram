@@ -1,5 +1,5 @@
 ---
-title: Engram — index schema, version 4
+title: Engram — index schema, version 5
 ---
 erDiagram
     repo ||--o{ intent : "repo_id"
@@ -25,7 +25,7 @@ erDiagram
     restore }o--o| restore : "undoes_restore_id"
 
     meta {
-        TEXT key PK
+        TEXT key PK "includes derive_seq, seeded by migration 0005"
         TEXT value
     }
     repo {
@@ -137,4 +137,6 @@ erDiagram
         TEXT lang
         TEXT blob_sha "unchanged blob needs no rescan"
         INTEGER edges
+        INTEGER scanner "SCANNER_VERSION that derived the row; 0 = before 0005"
+        INTEGER derived_seq "pass order, from meta.derive_seq"
     }

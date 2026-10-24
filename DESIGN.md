@@ -117,6 +117,13 @@ magnitude more code on the graph than Engram spends on everything. That is the e
 §4.3's revision: the graph half is a real product, someone is already building it properly, and
 CodeSee made that bet with better funding.
 
+*Since:* Engram's three read-only views (§4.9) were modelled on the dashboard
+[Repowise documents](https://github.com/repowise-dev/repowise/blob/main/docs/start/DASHBOARD.md):
+an architecture diagram, code health and a knowledge graph. They are built over Engram's own data
+(import edges, edit bursts, the git log, the snapshot tree), with no call graph, no health
+detectors beyond five scored dimensions, and no test impact. Engram still has no call graph and
+still does not compete with Repowise on precision, so the complement this section describes stands.
+
 ### The gap
 
 Nobody joins these stages. CodeScene knows hotspots but nothing about which agent session
@@ -441,6 +448,12 @@ migrations in [`schema/`](schema): `0001_init.sql`, `0002_notices.sql` (the agen
 (`file_import.symbols`). The ER diagram is in
 [`docs/diagrams/schema-er.mmd`](docs/diagrams/schema-er.mmd) and embedded in DESIGN-PHASE1 §3.
 
+**Superseded:** "schema version 4" above. **As built now: schema version 5, five migrations.**
+`0005_scan_version.sql` adds `file_import_scan.scanner` and `file_import_scan.derived_seq` and seeds
+`meta.derive_seq`, so the import-scan memo knows which scanner version derived each row (an upgrade
+re-derives unchanged files once) and the concurrent full pass has an order that a wall clock cannot
+give it (DESIGN-PHASE1 §3, §13b).
+
 The FTS5 table exists and `engram search` does not, so "FTS5 covers search initially" is a
 statement about the schema and not about the product.
 
@@ -528,6 +541,14 @@ views compute on demand inside the request under a stated budget — no derived 
 nothing added to the capture path — and they fetch when a tab is activated or Refresh is pressed,
 never on a timer.
 
+*Correction:* two parts of that paragraph are too strong. "Never on a timer" is true of the three
+views and not of the page: the timeline underneath still refreshes every 5 s, including while a
+view tab is showing. "Nothing added to the capture path" is not quite true either: the burst path's
+incremental import refresh now allocates a `derived_seq` per rescanned file and contends for the
+store mutex with the full pass and with view queries (L3, review of `801bc5f`; see
+[README Known gaps](README.md#known-gaps-in-the-views-review-of-801bc5f)). Its cost was measured on
+debug builds only, and the data shows neither a regression nor its absence.
+
 Every number they publish is either measured or explicitly absent with a reason, which is the one
 discipline that makes them worth shipping at all. The limitations are on screen, not in a footnote:
 
@@ -544,6 +565,15 @@ discipline that makes them worth shipping at all. The limitations are on screen,
   security findings, performance, documentation drift, complexity), each with the reason it is
   absent. A dimension with no measurement is dropped from numerator *and* denominator, never
   counted as zero.
+
+*Correction:* "never counted as zero" has exceptions in the code at `801bc5f`, found by its review
+and reproduced for the user guide. On a repository with no usable git history, `health --trend`
+prints twelve weeks of zero commits and `health --ownership` calls its empty answer "a
+measurement" (M1). In hotspots, a dimension that no row measured gets a maximum of zero and a note
+saying it was "measured for every file … and identical" (M2). The Knowledge Graph loads at most
+20 000 import edges and labels the capped count as the repository's total (H2), and the symbol
+index's "named by" list drops importers that are inside the request's own file scope (H1). Each is
+in [README Known gaps](README.md#known-gaps-in-the-views-review-of-801bc5f) with its code location.
 
 **Security shape of that surface, since it rewrites files.** Bound to `127.0.0.1` with no option
 to bind anything else — `0.0.0.0` was rejected because the API is a remote file-deletion
@@ -578,7 +608,11 @@ that were not in the plan:
 | Gap closure after the §2 survey | built: retention + GC, agent notices, `redo` and path-scoped `undo`, session adapters, `engram diff` content |
 | Restore-scoped blast radius, three tiers | built — but it is *not* phase 3 as specified above (no tree-sitter, no test impact) |
 | A loopback web UI | built out of order, before step 7 |
+| Architecture, Code Health and Knowledge Graph views | built (commits `d8e8032`..`801bc5f`, DESIGN-PHASE1 §13b); the review of `801bc5f` found 2 HIGH and 6 MEDIUM issues, all open |
 | Phase 2 (VS Code), phase 4 (GitHub), phase 5 (team) | not started |
+
+**Superseded:** "503 tests" above was the count at step 6c. At `801bc5f` the suite is 808 passed,
+0 failed, 5 ignored.
 
 Phase 3 as written in that table remains unbuilt, and §2's Repowise entry is the argument for
 leaving it that way.
@@ -619,6 +653,19 @@ The 500-file figure is a real miss, and is stated rather than smoothed over. Cap
 tree path as loose objects per changed file, so a large burst is linear and expensive; writing
 fewer objects means packing, and gitoxide cannot yet write a pack index. Recorded as a known
 limit, not a plan.
+
+**Measured for the views** (release build, `crates/engram-cli/tests/perf.rs`, end-to-end CLI wall
+clock, slowest of three runs; detail in DESIGN-PHASE1 §13b). On a generated 20 522-file tree with
+40 020 import edges, every view command answered inside the 2 s ceiling, and the slowest was
+`health --hotspots` at 453 ms. `architecture map --limit 20000` reported `edges_truncated true`
+rather than truncating silently. On a 600-file tree with 2 000 commits, the history dimensions took
+455–505 ms at the revwalk cap and reported `cap_hit true`. No endpoint got faster across its three
+runs, which is what a design with no cache should show.
+
+The capture path was measured before and after the views work on debug builds only. The
+`engram checkpoint` median moved from 83 ms to 101 ms and burst-to-snapshot from 1 339 ms to
+1 413 ms, with samples that overlap, so the data shows neither a regression nor its absence. A
+release run with a concurrent full pass and a concurrent view request has not been made.
 
 ---
 
@@ -687,8 +734,10 @@ yet a fact.
 - ~~Structural blast radius: how much precision is worth paying for~~ **Answered, by narrowing
   the question.** Three tiers are built and none is the tier this document specified: burst
   co-change, resolved import edges, and symbol-level narrowing, all scoped to "what does this
-  restore strand". A call graph, test impact, type resolution and an architecture map are
-  rejected rather than deferred — see §4.3 and the Repowise entry in §2.
+  restore strand". A call graph, test impact, type resolution ~~and an architecture map~~ are
+  rejected rather than deferred — see §4.3 and the Repowise entry in §2. **Superseded in part:**
+  an architecture map was built, over import edges and Engram's own edit history (§4.9). A call
+  graph, test impact and type resolution stay rejected.
 - Whether intent should be a first-class object pushed to the remote (team visibility) or stay
   local-only (privacy, simplicity)
 - Multi-repo / monorepo boundaries for blast radius
@@ -709,7 +758,8 @@ The next step is the one that has been skipped twice: **use it for a week.** Not
 bet this document opens with — that the painkiller is restore — has not been settled by anything
 built so far, and every additional surface built before it is settled makes the eventual answer
 more expensive to act on. A web UI and three tiers of blast radius exist; a week of daily use
-does not.
+does not. *Since:* so do the Architecture, Code Health and Knowledge Graph views (§4.9). Step 7 is
+still not done.
 
 Known gaps that should be closed on the way, each stated in DESIGN-PHASE1 rather than hidden:
 `worktree_cache` is declared and never written, so the stat cache dies with the daemon;
