@@ -7,6 +7,11 @@ invocation of the same command, and their comments say which one.
 `<intent>` and `<snapshot>` stand for full 26-character ids; the short ids `engram list` prints are
 refused (G1, [README Known gaps](../README.md#known-gaps)).
 
+Use cases 1 and 2 are why Engram exists. Cases 3 to 5 use the read-only views, which are a
+convenience. For when Engram adds little and another tool fits better, see
+[When to use something else](#when-to-use-something-else) at the end, and the README's
+["Why use it"](../README.md#why-use-it).
+
 ## 1. An agent's edit went wrong and you want the tree back
 
 **Need.** An agent session changed several files, something broke, and you want to put back what
@@ -176,3 +181,14 @@ import edge already explains are filtered out, and the `pairs` line counts both.
 - The pairs come from bursts Engram watched, not from git history. A clone attached a minute ago
   answers "No usable edit history yet" ([guide §8](USER-GUIDE.md#architecture-coupling-files-that-change-together-without-importing-each-other)).
 - Co-change is correlation, not dependency.
+
+## When to use something else
+
+- **One agent, good built-in checkpoints, frequent commits.** The agent's own undo (Claude Code
+  `/rewind`, Cursor checkpoints) plus `git` covers most of what Engram would. `/rewind` also
+  rewinds the conversation, which Engram cannot. Engram still adds value here when the agent
+  changes files through bash commands, which `/rewind` does not cover.
+- **History shared across a team.** Engram's index is local to one machine; nothing syncs it.
+- **A call graph, test impact or deep code-health analysis.** Engram's views are built from import
+  edges, edit bursts and the git log, with no call sites. Use
+  [Repowise](https://github.com/repowise-dev/repowise) for that.

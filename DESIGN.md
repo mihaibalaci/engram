@@ -141,6 +141,20 @@ a vitamin, not a painkiller. People admire a map once and never reopen it.
 The painkiller here is the **restore** half, not the map half. Build the time machine, earn the
 visualisation. When choosing between a prettier map and a faster restore, pick restore.
 
+### Where the value rests, as built (2026-10)
+With restore commoditised, Engram's value rests on four things the tools above do not combine:
+capture from the filesystem, so shell-driven and non-agent writes are covered; restore scoped to
+one intent's paths rather than to a point in time; a storage invariant that makes every restore
+undoable, with HEAD, the index and the stash never touched; and blast radius before a partial
+revert. The three views built since (§4.9) are a convenience that overlaps Repowise, not the
+reason to use Engram. This still follows the warning above.
+
+The second point carries most of the weight and is the least proven. Intent grouping depends on
+session adapters that have been tested only against fixtures, and step 7, real use for a week,
+has not happened. Without intents, Engram is a filesystem snapshotter with a good undo. The full
+statement, with when *not* to use Engram, is in the README's
+["Why use it"](README.md#why-use-it).
+
 ---
 
 ## 3. Core architectural decision

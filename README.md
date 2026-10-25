@@ -19,6 +19,55 @@ engram undo                      # and that was reversible too
 engram redo                      # changed your mind again
 ```
 
+## Why use it
+
+Engram's value is recovery from AI agent changes that works no matter which tool made them. It
+works at the level of "what that agent was asked to do", and it never touches your git state or
+your own work. Everything else in this repository supports that.
+
+1. **It covers changes that in-agent checkpoints miss.** Engram watches the filesystem, not one
+   tool's edit history. Claude Code's `/rewind` does not cover changes made by bash commands it
+   ran; Cursor's checkpoints cover only Cursor. Engram captures writes to the working tree from
+   any agent, a script, or you, apart from gitignored files and files the secret scan refuses,
+   and keeps the history after the agent session ends
+   ([DESIGN.md §2](DESIGN.md#restore-has-been-commoditised-since-this-was-written)).
+2. **You undo a task, not a point in time.** `restore --before <intent>` reverts only the files
+   that one agent session touched. A whole-tree rollback, `git reset` or `/rewind` would also take
+   out unrelated work done in the meantime. Engram shipped that bug twice, and both fixes made
+   restore path-scoped ([case studies 3 and 4](docs/CASE-STUDIES.md#3-restore---before-deleted-an-unrelated-notes-file)).
+3. **A restore cannot make things worse.** Engram never touches HEAD, the index or the stash.
+   Every restore can be undone, because the database will not record one without a snapshot of
+   what it replaced. Secrets are filtered out before capture. An agent connected over MCP is told
+   when someone else restored files under it.
+4. **You see what a partial revert will break before you do it.** Blast radius lists files that
+   usually change together with the target, files that import it, and whether they use the
+   specific symbols being reverted. Rolling back one file and leaving its importers broken is the
+   usual way a partial revert fails ([use case 2](docs/USE-CASES.md#2-you-want-to-restore-one-file-and-need-to-know-what-else-breaks)).
+
+The Architecture, Code Health and Knowledge Graph views help you get oriented and find risky files.
+They overlap with [Repowise](https://github.com/repowise-dev/repowise), which goes much deeper,
+so they are a convenience, not the reason to use Engram.
+
+**Where it adds little:**
+
+- You use one agent with good built-in checkpoints and commit often.
+- You need history shared across a team. Engram is local-only today.
+- You need a call graph or test-impact analysis. Use Repowise.
+
+**The value is still a hypothesis.** Engram has not been used for real work yet; that is step 7
+of the [build order](docs/DESIGN-PHASE1.md#17-build-order). Grouping changes by intent is the main
+difference from other tools, and it depends on session adapters that have been tested only
+against fixtures, never against a live Claude Code or Cursor installation
+([Known gaps](#known-gaps)). Without that grouping, Engram is a careful filesystem snapshotter
+with a good undo. That is useful, but easier to replace.
+
+A week of real use would settle it. What to count:
+
+- how often you restored
+- how long recovery took compared with doing it in git
+- whether intents matched what the agents actually did
+- how many blast-radius warnings were right, and how many were noise
+
 ## Status
 
 **Working, unpolished.** Implementation steps 1 through 6 of the
