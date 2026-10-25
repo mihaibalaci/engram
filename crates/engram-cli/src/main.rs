@@ -14,6 +14,10 @@
 #![forbid(unsafe_code)]
 
 mod client;
+// The unit and plist renderers land before the installer that writes them (plan item 5), so
+// nothing in the binary calls them yet; their tests are what uses them.
+#[allow(dead_code)]
+mod install;
 mod mcp_backend;
 mod private_fs;
 mod render;

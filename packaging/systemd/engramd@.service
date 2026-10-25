@@ -1,0 +1,19 @@
+[Unit]
+Description=Engram daemon for %i
+After=local-fs.target
+
+[Service]
+Type=simple
+User=%i
+ExecStart={{BIN}}/engramd
+ExecStop={{BIN}}/engram stop
+Environment=ENGRAM_IDLE_TIMEOUT_SECS=0
+# ENGRAM_STATE_DIR comes from the per-instance drop-in written by the installer
+KillSignal=SIGTERM
+TimeoutStopSec=60
+SendSIGKILL=no
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

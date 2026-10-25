@@ -1,0 +1,18 @@
+[Unit]
+Description=Engram daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart={{BIN}}/engramd
+ExecStop={{BIN}}/engram stop
+Environment=ENGRAM_IDLE_TIMEOUT_SECS=0
+Environment=ENGRAM_STATE_DIR={{STATE}}
+KillSignal=SIGTERM
+TimeoutStopSec=60
+SendSIGKILL=no
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
