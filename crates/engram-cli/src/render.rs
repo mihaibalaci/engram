@@ -1217,7 +1217,9 @@ pub fn health_hotspots(h: &HealthResult) {
 
     println!("Hotspots — ranked by churn × dependents × co-change fan-out, over the factors that");
     println!("were measured for each file.");
-    println!("  limit            {}", h.limit_applied);
+    if let Some(limit) = h.limit_applied {
+        println!("  limit            {limit}");
+    }
     if let Some(w) = &h.weights {
         println!(
             "  weights          churn {}% · dependents {}% · co-change fan-out {}% · fix history \
@@ -1358,7 +1360,9 @@ pub fn health_ownership(h: &HealthResult) {
 
     println!("Ownership — the author distribution of each file's commits. A distribution, not a");
     println!("judgement about who understands the code.");
-    println!("  limit            {}", h.limit_applied);
+    if let Some(limit) = h.limit_applied {
+        println!("  limit            {limit}");
+    }
 
     if rows.is_empty() {
         println!();
@@ -1418,7 +1422,9 @@ pub fn health_dead_code(h: &HealthResult) {
 
     println!("Dead-code candidates — files with no inbound import edge, once known entry points");
     println!("are excluded. Every row is a candidate for a person to judge, never a conclusion.");
-    println!("  limit            {}", h.limit_applied);
+    if let Some(limit) = h.limit_applied {
+        println!("  limit            {limit}");
+    }
     // Iterated rather than spelled out, so a tier this build does not produce is not invented
     // here with a zero beside it.
     let counts: Vec<String> = dc
@@ -1563,7 +1569,10 @@ fn graph_cap_line(g: &GraphResult) -> Option<String> {
 pub fn graph_level(g: &GraphResult, invocation: &str) {
     println!("Knowledge graph — the {} level.", g.level);
     if let Some(focus) = &g.focus {
-        println!("  focus            {focus}, {} hop(s) out", g.depth);
+        match g.depth {
+            Some(depth) => println!("  focus            {focus}, {depth} hop(s) out"),
+            None => println!("  focus            {focus}"),
+        }
     }
     println!(
         "  this page        {} node(s), {} edge(s)",

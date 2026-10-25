@@ -230,15 +230,15 @@ fn every_command_form_answers_with_its_documented_keys() {
             vec![dimension],
             "exactly one dimension field is Some per response: {filled:?}"
         );
-        for key in [
-            "dimensions",
-            "limit_applied",
-            "derivation",
-            "notes",
-            "coverage",
-        ] {
+        for key in ["dimensions", "derivation", "notes", "coverage"] {
             assert!(!r[key].is_null(), "{dimension} has no {key}");
         }
+        // Trend is always twelve weekly buckets and refuses a limit, so it applies none.
+        assert_eq!(
+            r["limit_applied"].is_null(),
+            dimension == "trend",
+            "limit_applied on the wrong dimension: {dimension}"
+        );
         // Both lists, always: a composite of five that did not name the five it cannot see
         // would read as a judgement of the whole.
         assert!(
@@ -272,9 +272,10 @@ fn every_command_form_answers_with_its_documented_keys() {
     }
 
     let graph = &h.json(&["graph"])["graph"];
+    // An unfocused file level has no walk for a depth to bound.
+    assert!(graph["depth"].is_null(), "{}", graph["depth"]);
     for key in [
         "level",
-        "depth",
         "nodes",
         "edges",
         "totals",
@@ -918,6 +919,54 @@ fn a_broken_manifest_keeps_its_target_out_of_tier_a() {
         text.contains("package.json"),
         "the CLI names the failure:\n{text}"
     );
+}
+
+#[test]
+fn a_parameter_with_no_effect_is_refused_naming_where_it_applies() {
+    // M4. `window` on dead_code, `limit` on trend and `depth` anywhere but a file-level file:/sym:
+    // focus were validated and then ignored. The same class of defect as `--repo` silently
+    // dropped on three subcommands: a parameter accepted and not acted on.
+    let h = fixture();
+    attach_and_scan(&h);
+
+    let e = must_fail(&h, &["health", "--dead-code", "--window", "7"]);
+    assert!(
+        e.contains("window applies to hotspots, ownership and trend"),
+        "{e}"
+    );
+    let e = must_fail(&h, &["health", "--trend", "--limit", "5"]);
+    assert!(e.contains("limit does not apply to trend"), "{e}");
+    let e = must_fail(&h, &["graph", "--level", "module", "--depth", "2"]);
+    assert!(e.contains("depth 2 applies only at the file level"), "{e}");
+    let e = must_fail(
+        &h,
+        &[
+            "graph",
+            "--level",
+            "symbol",
+            "--focus",
+            "file:src/a.rs",
+            "--depth",
+            "2",
+        ],
+    );
+    assert!(e.contains("depth 2 applies only at the file level"), "{e}");
+
+    // Where they apply they are still applied, and echoed.
+    let g = &h.json(&["graph", "--focus", "file:src/a.rs", "--depth", "2"])["graph"];
+    assert_eq!(g["depth"], 2, "{g}");
+    let g = &h.json(&["graph", "--level", "module"])["graph"];
+    assert!(g["depth"].is_null(), "no depth was applied: {}", g["depth"]);
+    let t = &h.json(&["health", "--trend"])["health"];
+    assert!(
+        t["limit_applied"].is_null(),
+        "trend has no row limit: {}",
+        t["limit_applied"]
+    );
+    let d = &h.json(&["health", "--dead-code", "--limit", "3"])["health"];
+    assert_eq!(d["limit_applied"], 3);
+    let o = &h.json(&["health", "--ownership", "--window", "30"])["health"];
+    assert_eq!(o["history"]["window_days"], 30);
 }
 
 fn symbol_triples(r: &Value) -> Vec<(String, String, u64)> {

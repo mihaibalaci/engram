@@ -1354,7 +1354,9 @@ pub struct HealthResult {
     /// The window of the data returned. `None` where no walk happened: on `dead_code`, which
     /// walks no history, and on every history dimension when `history_unmeasured_reason` is set.
     pub history: Option<HistoryMeta>,
-    pub limit_applied: u32,
+    /// The row limit applied. `None` on `trend`, which always returns 12 weekly buckets and
+    /// refuses a `limit`.
+    pub limit_applied: Option<u32>,
     pub derivation: Derivation,
     pub notes: Vec<Note>,
     pub coverage: ViewCoverage,
@@ -1405,7 +1407,9 @@ pub struct GraphTotals {
 pub struct GraphResult {
     pub level: String,
     pub focus: Option<String>,
-    pub depth: u32,
+    /// The BFS depth applied. `Some` only at the file level with a `file:`/`sym:` focus, the
+    /// one place it changes the answer; `None` everywhere else.
+    pub depth: Option<u32>,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
     pub totals: GraphTotals,
@@ -2194,7 +2198,7 @@ mod tests {
             },
             history_unmeasured_reason: None,
             history: None,
-            limit_applied: 1,
+            limit_applied: Some(1),
             derivation: derivation(),
             notes: vec![],
             coverage: coverage(),
@@ -2202,7 +2206,7 @@ mod tests {
         let graph = GraphResult {
             level: "file".into(),
             focus: None,
-            depth: 1,
+            depth: Some(1),
             nodes: vec![GraphNode {
                 id: format!("file:{label}"),
                 label: label.clone(),

@@ -42,7 +42,9 @@ pub struct GraphParams {
     /// Absent with a `focus` present means "derive it from the focused id's own prefix".
     pub level: Option<Level>,
     pub focus: Option<NodeId>,
-    pub depth: u32,
+    /// `Some` exactly at the file level with a `file:`/`sym:` focus, where it bounds the walk;
+    /// the engine refuses it anywhere else.
+    pub depth: Option<u32>,
     pub limit: u32,
     /// The last node id the previous page emitted.
     pub cursor: Option<String>,
@@ -234,7 +236,8 @@ pub struct GraphInputs<'a> {
     pub edges: &'a [engram_store::ImportEdge],
     pub level: Level,
     pub focus: Option<NodeId>,
-    pub depth: u32,
+    /// See [`GraphParams::depth`].
+    pub depth: Option<u32>,
     pub limit: u32,
     pub cursor: Option<String>,
     /// Symbol level only.
@@ -483,9 +486,14 @@ fn file_level<'a>(
             .filter(|p| p.starts_with(&format!("{dir}/")))
             .map(String::as_str)
             .collect(),
-        Some(NodeId::File(path) | NodeId::Symbol { file: path, .. }) => {
-            reachable(path, edges, i.depth)
-        }
+        Some(NodeId::File(path) | NodeId::Symbol { file: path, .. }) => reachable(
+            path,
+            edges,
+            match i.depth {
+                Some(d) => d,
+                None => DEFAULT_DEPTH,
+            },
+        ),
         Some(NodeId::Repo) | None => i.base.tree.paths.iter().map(String::as_str).collect(),
     };
 
@@ -717,7 +725,7 @@ mod tests {
             edges,
             level,
             focus,
-            depth: DEFAULT_DEPTH,
+            depth: None,
             limit: DEFAULT_LIMIT,
             cursor: None,
             declarations: BTreeMap::new(),
@@ -844,7 +852,7 @@ mod tests {
         let all = vec![edge("a.rs", "b.rs"), edge("b.rs", "c.rs")];
 
         let one = GraphInputs {
-            depth: 1,
+            depth: Some(1),
             ..inputs(
                 &base,
                 &all,
@@ -859,7 +867,7 @@ mod tests {
         );
 
         let two = GraphInputs {
-            depth: 2,
+            depth: Some(2),
             ..inputs(
                 &base,
                 &all,

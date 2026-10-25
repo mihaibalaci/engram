@@ -1018,9 +1018,12 @@
     try {
       // A deep link sends `focus` and NO level: the daemon derives the level from the id's own
       // prefix, which keeps the Rust parser the only parser of this grammar.
+      // depth bounds the walk out from a file, so it is sent only at the file level with a file:
+      // or sym: focus; the daemon refuses it anywhere else, where it would change nothing.
+      const walks = req.level === "file" && /^(file|sym):/.test(req.focus || "");
       const params = req.deepLink
         ? { focus: req.focus, limit: G.limit }
-        : { level: req.level, focus: req.focus, depth: G.depth, limit: G.limit };
+        : { level: req.level, focus: req.focus, depth: walks ? G.depth : null, limit: G.limit };
       const r = await api("/api/graph" + query(params));
       const g = r.graph;
       G.data = g;

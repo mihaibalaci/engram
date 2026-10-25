@@ -59,19 +59,30 @@
     ownership: "top author",
   };
 
+  // Where each control changes the answer. The daemon refuses a parameter anywhere else, so the
+  // page neither shows nor sends it there: dead_code walks no history, and trend is always
+  // twelve weekly buckets.
+  const WINDOW_TABS = new Set(["hotspots", "ownership", "trend"]);
+  const LIMIT_TABS = new Set(["hotspots", "ownership", "dead_code"]);
+
   function controls() {
     const kids = [];
-    const win = el("input", { type: "number", min: "1", max: "3650", value: String(state.window) });
-    win.addEventListener("change", () => {
-      const n = Number(win.value);
-      if (Number.isFinite(n) && n > 0) { state.window = Math.floor(n); load(); }
-    });
-    const lim = el("input", { type: "number", min: "1", max: "500", value: String(state.limit) });
-    lim.addEventListener("change", () => {
-      const n = Number(lim.value);
-      if (Number.isFinite(n) && n > 0) { state.limit = Math.floor(n); load(); }
-    });
-    kids.push(el("label", {}, "window (days) ", win), el("label", {}, "limit ", lim));
+    if (WINDOW_TABS.has(state.tab)) {
+      const win = el("input", { type: "number", min: "1", max: "3650", value: String(state.window) });
+      win.addEventListener("change", () => {
+        const n = Number(win.value);
+        if (Number.isFinite(n) && n > 0) { state.window = Math.floor(n); load(); }
+      });
+      kids.push(el("label", {}, "window (days) ", win));
+    }
+    if (LIMIT_TABS.has(state.tab)) {
+      const lim = el("input", { type: "number", min: "1", max: "500", value: String(state.limit) });
+      lim.addEventListener("change", () => {
+        const n = Number(lim.value);
+        if (Number.isFinite(n) && n > 0) { state.limit = Math.floor(n); load(); }
+      });
+      kids.push(el("label", {}, "limit ", lim));
+    }
 
     if (state.tab === "hotspots") {
       // The lens applies to this dimension only — it names a component of the composite, and
@@ -479,8 +490,8 @@
     try {
       const r = await api("/api/health" + query({
         dimension: state.tab,
-        window: state.window,
-        limit: state.limit,
+        window: WINDOW_TABS.has(state.tab) ? state.window : null,
+        limit: LIMIT_TABS.has(state.tab) ? state.limit : null,
         lens: state.tab === "hotspots" ? state.lens : "",
       }));
       state.data = r.health;

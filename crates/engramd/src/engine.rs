@@ -190,6 +190,70 @@ fn parse_lens(
     }
 }
 
+/// Refuse `window` on the dimension that walks no history (M4).
+///
+/// The window bounds the git walk, and `dead_code` walks none (design parameter table), so a
+/// window there would be accepted and ignored. Same rule as [`parse_lens`].
+fn check_window(
+    dimension: crate::views::health::HealthDimension,
+    window_days: Option<u32>,
+) -> RpcResult<()> {
+    use crate::views::health::HealthDimension;
+    if dimension == HealthDimension::DeadCode && window_days.is_some() {
+        return Err(invalid(
+            "window applies to hotspots, ownership and trend, which walk git history; dead_code \
+             walks none",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse `limit` on the dimension it cannot change (M4).
+///
+/// Trend is always twelve weekly buckets (design §13), so a row limit has nothing to bound.
+fn check_limit(
+    dimension: crate::views::health::HealthDimension,
+    limit: Option<u32>,
+) -> RpcResult<()> {
+    use crate::views::health::HealthDimension;
+    if dimension == HealthDimension::Trend && limit.is_some() {
+        return Err(invalid(
+            "limit does not apply to trend, which always returns 12 weekly buckets",
+        ));
+    }
+    Ok(())
+}
+
+/// The BFS depth a graph request uses, or a refusal where it would change nothing (M4).
+///
+/// Depth bounds the walk out from a start node, and only the file level with a `file:` or
+/// `sym:` focus has one in its node set (design K-1): the repo, module and symbol node sets are
+/// fixed by containment, and an unfocused or `mod:`-focused file level lists its scope whole.
+/// So it is `Some` exactly there (the default when omitted), `None` elsewhere when omitted, and
+/// refused elsewhere when given.
+fn graph_depth(
+    level: engram_graph::Level,
+    focus: Option<&engram_graph::NodeId>,
+    depth: Option<u32>,
+) -> RpcResult<Option<u32>> {
+    use crate::views::graph::{DEFAULT_DEPTH, MAX_DEPTH};
+    use engram_graph::{Level, NodeId};
+    let walks =
+        level == Level::File && matches!(focus, Some(NodeId::File(_) | NodeId::Symbol { .. }));
+    match depth {
+        Some(d) if !walks => Err(invalid(format!(
+            "depth {d} applies only at the file level with a file: or sym: focus, where it bounds \
+             the walk out from that file"
+        ))),
+        Some(d) if d > MAX_DEPTH => Err(invalid(format!(
+            "depth {d} is more than the maximum of {MAX_DEPTH}"
+        ))),
+        Some(d) => Ok(Some(d)),
+        None if walks => Ok(Some(DEFAULT_DEPTH)),
+        None => Ok(None),
+    }
+}
+
 /// Shared daemon state.
 pub struct Engine {
     store: Mutex<Store>,
@@ -2494,6 +2558,8 @@ impl Engine {
         };
 
         let lens = parse_lens(dimension, lens)?;
+        check_window(dimension, window_days)?;
+        check_limit(dimension, limit)?;
 
         let window_days = match window_days {
             None | Some(0) => DEFAULT_WINDOW_DAYS,
@@ -2550,16 +2616,13 @@ impl Engine {
                 })?)
             }
         };
-        let depth = match depth {
-            None => graph_view::DEFAULT_DEPTH,
-            Some(depth) if depth > graph_view::MAX_DEPTH => {
-                return Err(invalid(format!(
-                    "depth {depth} is more than the maximum of {}",
-                    graph_view::MAX_DEPTH
-                )));
-            }
-            Some(depth) => depth,
-        };
+        let resolved = GraphParams {
+            level,
+            focus: focus.clone(),
+            ..GraphParams::default()
+        }
+        .resolved_level();
+        let depth = graph_depth(resolved, focus.as_ref(), depth)?;
         let cursor = match cursor {
             None => None,
             Some(cursor) => {
@@ -2819,10 +2882,92 @@ mod view_validation_tests {
     //! testable here because the decisions are free functions over their inputs.
 
     use super::{
-        COUPLING_MAX_LIMIT, HEALTH_DEFAULT_LIMIT, HEALTH_MAX_LIMIT, parse_lens, view_limit,
+        COUPLING_MAX_LIMIT, HEALTH_DEFAULT_LIMIT, HEALTH_MAX_LIMIT, check_limit, check_window,
+        graph_depth, parse_lens, view_limit,
     };
     use crate::views::health::HealthDimension;
     use engram_rpc::ErrorKind;
+
+    #[test]
+    fn a_window_on_dead_code_is_refused_naming_the_dimensions_that_walk_history() {
+        // M4: dead_code walks no history, so a window there was accepted and ignored.
+        let e = check_window(HealthDimension::DeadCode, Some(7)).expect_err("no walk to bound");
+        assert_eq!(e.kind, ErrorKind::InvalidArgument);
+        assert!(
+            e.message.contains("hotspots, ownership and trend"),
+            "{}",
+            e.message
+        );
+        assert!(check_window(HealthDimension::DeadCode, None).is_ok());
+        for d in [
+            HealthDimension::Hotspots,
+            HealthDimension::Ownership,
+            HealthDimension::Trend,
+        ] {
+            assert!(check_window(d, Some(7)).is_ok(), "{d:?} walks history");
+        }
+    }
+
+    #[test]
+    fn a_limit_on_trend_is_refused() {
+        let e = check_limit(HealthDimension::Trend, Some(5)).expect_err("12 buckets, always");
+        assert_eq!(e.kind, ErrorKind::InvalidArgument);
+        assert!(e.message.contains("12 weekly buckets"), "{}", e.message);
+        assert!(check_limit(HealthDimension::Trend, None).is_ok());
+        for d in [
+            HealthDimension::Hotspots,
+            HealthDimension::Ownership,
+            HealthDimension::DeadCode,
+        ] {
+            assert!(check_limit(d, Some(5)).is_ok(), "{d:?} has rows to limit");
+        }
+    }
+
+    #[test]
+    fn depth_is_refused_where_it_cannot_change_the_answer() {
+        use engram_graph::{Level, NodeId};
+        let file = NodeId::File("src/a.rs".to_owned());
+        let sym = NodeId::Symbol {
+            file: "src/a.rs".to_owned(),
+            name: "f".to_owned(),
+        };
+        let module = NodeId::Module("src".to_owned());
+        // Accepted, and defaulted when omitted, exactly where a walk has a start node.
+        assert_eq!(
+            graph_depth(Level::File, Some(&file), Some(2)).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            graph_depth(Level::File, Some(&sym), Some(3)).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            graph_depth(Level::File, Some(&file), None).unwrap(),
+            Some(crate::views::graph::DEFAULT_DEPTH)
+        );
+        // Omitted elsewhere: nothing applied, and the response says so with `None`.
+        assert_eq!(graph_depth(Level::Module, None, None).unwrap(), None);
+        // Refused elsewhere.
+        for (level, focus) in [
+            (Level::Repo, None),
+            (Level::Module, None),
+            (Level::Module, Some(&module)),
+            (Level::File, None),
+            (Level::File, Some(&module)),
+            (Level::Symbol, Some(&file)),
+        ] {
+            let e = graph_depth(level, focus, Some(2)).expect_err("depth changes nothing here");
+            assert_eq!(e.kind, ErrorKind::InvalidArgument);
+            assert!(
+                e.message
+                    .contains("only at the file level with a file: or sym: focus"),
+                "{}",
+                e.message
+            );
+        }
+        // The maximum still holds where depth applies.
+        assert!(graph_depth(Level::File, Some(&file), Some(99)).is_err());
+    }
 
     #[test]
     fn a_lens_belongs_to_the_one_dimension_that_publishes_a_composite() {

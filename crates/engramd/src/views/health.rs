@@ -581,7 +581,7 @@ pub fn hotspots_from(a: &HotspotAssembly<'_>) -> HealthResult {
         dimensions: wire::dimensions(&Dimensions::all()),
         history_unmeasured_reason: a.history.unmeasured_reason.clone(),
         history: a.history.usable().then(|| a.history.meta(a.observed_since)),
-        limit_applied: a.limit,
+        limit_applied: Some(a.limit),
         derivation: wire::derivation(&derivation),
         notes: response_notes,
         coverage: a.base.coverage.clone(),
@@ -647,7 +647,7 @@ pub fn ownership_from(
         dimensions: wire::dimensions(&Dimensions::all()),
         history_unmeasured_reason: facts.unmeasured_reason.clone(),
         history: facts.usable().then(|| facts.meta(None)),
-        limit_applied: limit,
+        limit_applied: Some(limit),
         derivation: wire::derivation(&derivation),
         notes: response_notes,
         coverage: base.coverage.clone(),
@@ -666,7 +666,6 @@ fn trend(
         base,
         &trend_of(&walked, now),
         &facts,
-        params.limit,
         elapsed_ms(started),
     ))
 }
@@ -733,13 +732,7 @@ pub fn trend_of(walked: &Walked, now_seconds: i64) -> Trend {
 
 /// Build the trend response. Pure.
 #[must_use]
-pub fn trend_from(
-    base: &Base,
-    trend: &Trend,
-    facts: &HistoryFacts,
-    limit: u32,
-    build_ms: u32,
-) -> HealthResult {
+pub fn trend_from(base: &Base, trend: &Trend, facts: &HistoryFacts, build_ms: u32) -> HealthResult {
     let derivation = Derivation {
         build_ms,
         ..Derivation::nothing()
@@ -761,7 +754,8 @@ pub fn trend_from(
         dimensions: wire::dimensions(&Dimensions::all()),
         history_unmeasured_reason: facts.unmeasured_reason.clone(),
         history: facts.usable().then(|| facts.meta(None)),
-        limit_applied: limit,
+        // Trend refuses `limit`: it always returns twelve weekly buckets.
+        limit_applied: None,
         derivation: wire::derivation(&derivation),
         notes: response_notes,
         coverage: base.coverage.clone(),
@@ -1018,7 +1012,7 @@ pub fn dead_code_from(i: &DeadCodeInputs<'_>) -> HealthResult {
         // as a measurement of history.
         history_unmeasured_reason: None,
         history: None,
-        limit_applied: i.limit,
+        limit_applied: Some(i.limit),
         derivation: wire::derivation(i.ledger),
         notes: response_notes,
         coverage: i.base.coverage.clone(),
@@ -1197,7 +1191,7 @@ mod tests {
         assert!(hot.history.is_some());
 
         let own = ownership_from(&base, &BTreeMap::new(), &facts, 10, 0);
-        let tr = trend_from(&base, &trend_of(&empty, 1_000_000), &facts, 10, 0);
+        let tr = trend_from(&base, &trend_of(&empty, 1_000_000), &facts, 0);
         for other in [&own, &tr] {
             assert!(
                 other.weights.is_none(),
@@ -1561,13 +1555,7 @@ mod tests {
         // complete ledger read as measurements of a history nobody walked.
         let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
         let facts = no_commits_on_head();
-        let trend = trend_from(
-            &base,
-            &trend_of(&Walked::default(), 1_000_000),
-            &facts,
-            10,
-            0,
-        );
+        let trend = trend_from(&base, &trend_of(&Walked::default(), 1_000_000), &facts, 0);
         assert!(trend.trend.is_none(), "no walk, no weeks");
         assert!(trend.history.is_none(), "no walk, no window");
         assert_eq!(
@@ -1586,15 +1574,9 @@ mod tests {
         // And with a usable history the same calls still publish their measurement.
         let usable = facts_for(&walked(vec![]), 90);
         assert!(
-            trend_from(
-                &base,
-                &trend_of(&Walked::default(), 1_000_000),
-                &usable,
-                10,
-                0
-            )
-            .trend
-            .is_some()
+            trend_from(&base, &trend_of(&Walked::default(), 1_000_000), &usable, 0)
+                .trend
+                .is_some()
         );
         assert!(
             ownership_from(&base, &BTreeMap::new(), &usable, 10, 0)
