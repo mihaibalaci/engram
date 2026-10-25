@@ -15,7 +15,7 @@ use engram_rpc::{
 };
 use engram_store::cochange::PairOptions;
 
-use super::derive::{self, Budget, MAX_BLOB_BYTES, SYMBOL_FILES_PER_REQUEST, WorktreeBlobs};
+use super::derive::{self, Budget, SYMBOL_FILES_PER_REQUEST, WorktreeBlobs};
 use super::ledger::Derivation;
 use super::{Base, notes, wire};
 use crate::engine::{Engine, RpcResult, internal, not_found, refused};
@@ -414,38 +414,9 @@ pub fn deps(engine: &Engine, w: &Watched, params: &DepsParams) -> RpcResult<Deps
         .map(|(p, oid)| (p.as_str(), *oid))
         .collect();
 
-    let mut texts: Vec<(String, String)> = Vec::new();
-    let mut unreadable: Vec<ManifestFailure> = Vec::new();
-    for (path, _kind) in &wanted {
-        let Some(oid) = oids.get(path.as_str()).copied() else {
-            continue;
-        };
-        match read_manifest(&blobs, path, oid) {
-            Ok(text) => texts.push((path.clone(), text)),
-            Err(reason) => unreadable.push(ManifestFailure {
-                manifest: path.clone(),
-                line: None,
-                reason,
-            }),
-        }
-    }
-
+    let (texts, unreadable) = derive::read_manifests(&blobs, &wanted, &oids);
     let facts = engram_graph::tree_facts(&texts, &base.tree.paths);
     Ok(deps_from(&base.coverage, &facts, &unreadable, params))
-}
-
-/// Read one manifest blob, refusing an over-size one rather than reading it.
-fn read_manifest(
-    blobs: &dyn derive::BlobReader,
-    path: &str,
-    oid: gix::ObjectId,
-) -> Result<String, String> {
-    let size = blobs.size(path, oid)?;
-    if size > MAX_BLOB_BYTES {
-        return Err(format!("blob larger than {MAX_BLOB_BYTES} bytes, not read"));
-    }
-    let bytes = blobs.read(path, oid)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Build the dependency answer. Pure.

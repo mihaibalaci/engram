@@ -684,6 +684,10 @@ pub struct TierFacts<'a> {
     /// makes every candidate `Unclassified`, because candidacy is a claim about a file's *inbound*
     /// edges, which other files' scans produce.
     pub import_graph_complete: bool,
+    /// Every manifest in the tree was read and parsed. `false` keeps every candidate out of tier
+    /// `a`: an entry point a failed manifest declares was never excluded, and its declaration may
+    /// resolve anywhere in the tree.
+    pub manifests_complete: bool,
 }
 
 const REASON_C_NO_SCANNER: &str = "never scanned, so there is no basis for a finding: Engram has no import scanner for this \
@@ -694,6 +698,8 @@ const REASON_UNCLASSIFIED_REDERIVING: &str =
     "the import graph is being re-derived; inbound edges for this file may not exist yet";
 const REASON_UNCLASSIFIED_UNREAD: &str =
     "this request did not read the file; re-run to classify it";
+const REASON_B_MANIFEST_FAILED: &str = "a manifest in this tree could not be read or parsed, so an entry point it declares may \
+     not have been excluded";
 const REASON_B_CFG_GATED: &str = "feature-gated: a cfg attribute means a build configuration this tool does not model may \
      reach it";
 const REASON_B_CFG_TEST_ONLY: &str =
@@ -722,8 +728,9 @@ const REASON_A: &str = "scanned, in a well-covered language, and nothing in this
 ///    about this file repairs a missing *inbound* edge.
 /// 3. The request did not read the file → **`Unclassified`**. Third, so every condition below can
 ///    trust that a `false` predicate means "looked and did not find".
-/// 4. `cfg_gated`, then `cfg_test_only`, then `generated`, then `framework_dir`, then coverage
-///    below [`TIER_A_COVERAGE_MIN`] → **`b`**, with the **first** matching condition named.
+/// 4. A failed manifest anywhere in the tree, then `cfg_gated`, then `cfg_test_only`, then
+///    `generated`, then `framework_dir`, then coverage below [`TIER_A_COVERAGE_MIN`] → **`b`**,
+///    with the **first** matching condition named.
 /// 5. Otherwise **`a`**.
 #[must_use]
 pub fn tier_for(path: &str, facts: &TierFacts<'_>) -> Option<Candidate> {
@@ -746,6 +753,9 @@ pub fn tier_for(path: &str, facts: &TierFacts<'_>) -> Option<Candidate> {
     }
     if !facts.flags.examined(path) {
         return candidate(Tier::Unclassified, REASON_UNCLASSIFIED_UNREAD);
+    }
+    if !facts.manifests_complete {
+        return candidate(Tier::B, REASON_B_MANIFEST_FAILED);
     }
     if facts.flags.cfg_gated(path) {
         return candidate(Tier::B, REASON_B_CFG_GATED);
@@ -864,6 +874,7 @@ path = "src/bin/helper.rs"
             flags: &flags,
             framework_dir: false,
             import_graph_complete: true,
+            manifests_complete: true,
         };
 
         let orphan = tier_for("src/orphan.rs", &base).unwrap();
@@ -888,6 +899,38 @@ path = "src/bin/helper.rs"
     }
 
     #[test]
+    fn incomplete_manifests_keep_a_candidate_out_of_tier_a() {
+        // M3: a target declared only in a failed manifest lost its entry-point exclusion and
+        // could reach tier a with no note.
+        let flags = flags_for(&[("tool.js", "module.exports = 1;\n")]);
+        let base = TierFacts {
+            scanned: Some("typescript"),
+            has_scanner: true,
+            language_coverage_pct: 100,
+            flags: &flags,
+            framework_dir: false,
+            import_graph_complete: true,
+            manifests_complete: true,
+        };
+        assert_eq!(tier_for("tool.js", &base).unwrap().tier, Tier::A);
+
+        let failed = TierFacts {
+            manifests_complete: false,
+            ..base
+        };
+        let got = tier_for("tool.js", &failed).unwrap();
+        assert_eq!(got.tier, Tier::B);
+        assert!(got.reason.contains("manifest"), "{}", got.reason);
+
+        // Ignorance about the file itself still comes first.
+        let unscanned = TierFacts {
+            scanned: None,
+            ..failed
+        };
+        assert_eq!(tier_for("tool.js", &unscanned).unwrap().tier, Tier::C);
+    }
+
+    #[test]
     fn the_decision_order_is_the_documented_one() {
         let flags = flags_for(&[(
             "src/migrations/0001.rs",
@@ -902,6 +945,7 @@ path = "src/bin/helper.rs"
             flags: &flags,
             framework_dir: true,
             import_graph_complete: false,
+            manifests_complete: true,
         };
         let c = tier_for("src/migrations/0001.rs", &miss).unwrap();
         assert_eq!(c.tier, Tier::C, "step 1 must precede step 2");
@@ -919,6 +963,7 @@ path = "src/bin/helper.rs"
         // coverage.
         let complete = TierFacts {
             import_graph_complete: true,
+            manifests_complete: true,
             ..rederiving
         };
         let b = tier_for("src/migrations/0001.rs", &complete).unwrap();
@@ -954,6 +999,7 @@ path = "src/bin/helper.rs"
             flags: &flags,
             framework_dir: false,
             import_graph_complete: true,
+            manifests_complete: true,
         };
         assert_eq!(tier_for("src/orphan.rs", &at_floor).unwrap().tier, Tier::A);
 
@@ -979,6 +1025,7 @@ path = "src/bin/helper.rs"
             flags: &gated,
             framework_dir: false,
             import_graph_complete: false,
+            manifests_complete: true,
         };
         for p in ["src/orphan.rs", "src/gated.rs"] {
             let t = tier_for(p, &incomplete).unwrap();
@@ -995,6 +1042,7 @@ path = "src/bin/helper.rs"
         // The same facts with a complete graph do produce tier a.
         let complete = TierFacts {
             import_graph_complete: true,
+            manifests_complete: true,
             ..incomplete
         };
         assert_eq!(tier_for("src/orphan.rs", &complete).unwrap().tier, Tier::A);
@@ -1012,6 +1060,7 @@ path = "src/bin/helper.rs"
             flags: &nothing,
             framework_dir: false,
             import_graph_complete: true,
+            manifests_complete: true,
         };
         let t = tier_for("src/would_be_clean.rs", &facts).unwrap();
         assert_eq!(t.tier, Tier::Unclassified);
@@ -1048,6 +1097,7 @@ path = "src/bin/helper.rs"
             flags: &flags,
             framework_dir: false,
             import_graph_complete: true,
+            manifests_complete: true,
         };
         // `TierFacts` is `Copy`, which it could not be if it owned file content.
         let copy = facts;

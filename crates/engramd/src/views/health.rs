@@ -23,7 +23,7 @@ use engram_graph::entrypoints::{ContentFlags, TierFacts, TreeFacts};
 use engram_graph::health::{Dimension, Dimensions, Inputs, Maxima, Weights};
 use engram_rpc::{DeadCode, HealthResult, HistoryMeta, HotspotRow, Note, Trend, TrendBucket};
 
-use super::derive::{self, BlobReader, Budget, WorktreeBlobs};
+use super::derive::{self, Budget, WorktreeBlobs};
 use super::ledger::{Absence, Derivation, publishable};
 use super::{Base, notes, wire};
 use crate::engine::{Engine, RpcResult, internal};
@@ -815,14 +815,10 @@ fn dead_code(
         .iter()
         .map(|(p, oid)| (p.as_str(), *oid))
         .collect();
-    let mut manifests: Vec<(String, String)> = Vec::new();
-    for (path, _kind) in engram_graph::manifests::manifest_paths(&base.tree.paths) {
-        if let Some(oid) = oids.get(path.as_str()).copied()
-            && let Ok(bytes) = blobs.read(&path, oid)
-        {
-            manifests.push((path, String::from_utf8_lossy(&bytes).into_owned()));
-        }
-    }
+    // A manifest that cannot be read or parsed is kept and named: an entry point it declares was
+    // not excluded, so its target must not reach a confident tier (see `dead_code_from`).
+    let wanted = engram_graph::manifests::manifest_paths(&base.tree.paths);
+    let (manifests, unreadable) = derive::read_manifests(&blobs, &wanted, &oids);
     let facts = engram_graph::tree_facts(&manifests, &base.tree.paths);
 
     // Step 1 and 2: SQL and path rules produce the candidate list, provisionally tiered, and the
@@ -844,6 +840,7 @@ fn dead_code(
         base,
         dependents: &dependents,
         facts: &facts,
+        unreadable_manifests: &unreadable,
         flags: &flags,
         ledger: &ledger,
         limit: params.limit,
@@ -892,6 +889,8 @@ pub struct DeadCodeInputs<'a> {
     pub base: &'a Base,
     pub dependents: &'a BTreeMap<String, u32>,
     pub facts: &'a TreeFacts,
+    /// Manifests whose blob could not be read. Parse failures are in `facts.failures`.
+    pub unreadable_manifests: &'a [engram_rpc::ManifestFailure],
     pub flags: &'a ContentFlags,
     pub ledger: &'a Derivation,
     pub limit: u32,
@@ -909,6 +908,19 @@ pub fn dead_code_from(i: &DeadCodeInputs<'_>) -> HealthResult {
     let coverage_pct = language_coverage(i.base);
     let complete = !i.base.coverage.import_graph_incomplete();
     let page = dead_code_page(i.base, i.dependents, i.facts, i.limit);
+
+    // Every manifest this answer could not use, read and parse failures alike, as `arch/deps`
+    // reports them. While any is present no candidate reaches tier a: a declaration can resolve
+    // anywhere in the tree (`tree_facts` accepts `..`), so the lost exclusion cannot be pinned to
+    // the failed manifest's own directory.
+    let mut manifest_failures: Vec<engram_rpc::ManifestFailure> = i
+        .facts
+        .failures
+        .iter()
+        .map(wire::manifest_failure)
+        .collect();
+    manifest_failures.extend(i.unreadable_manifests.iter().cloned());
+    let manifests_complete = manifest_failures.is_empty();
 
     // Every file nothing imports that is **not** a candidate, with the rule that says so. The
     // page cannot supply this list: the exclusions were filtered out of it before it was
@@ -948,6 +960,7 @@ pub fn dead_code_from(i: &DeadCodeInputs<'_>) -> HealthResult {
             flags: i.flags,
             framework_dir: engram_graph::entrypoints::in_framework_dir(path),
             import_graph_complete: complete,
+            manifests_complete,
         };
         if let Some(candidate) = engram_graph::tier_for(path, &facts) {
             *tier_counts
@@ -977,6 +990,11 @@ pub fn dead_code_from(i: &DeadCodeInputs<'_>) -> HealthResult {
     {
         response_notes.push(notes::language_under_covered());
     }
+    if !manifests_complete {
+        response_notes.push(notes::manifests_failed(
+            u32::try_from(manifest_failures.len()).unwrap_or(u32::MAX),
+        ));
+    }
 
     HealthResult {
         dimension: HealthDimension::DeadCode.token().to_owned(),
@@ -987,6 +1005,8 @@ pub fn dead_code_from(i: &DeadCodeInputs<'_>) -> HealthResult {
             excluded,
             tier_counts,
             entry_paths_dropped: i.facts.entry_paths_dropped,
+            manifests_failed: u32::try_from(manifest_failures.len()).unwrap_or(u32::MAX),
+            manifest_failures,
         }),
         trend: None,
         weights: None,
@@ -1204,6 +1224,7 @@ mod tests {
             base: &base,
             dependents: &BTreeMap::new(),
             facts: &facts,
+            unreadable_manifests: &[],
             flags: &ContentFlags::default(),
             ledger: &Derivation::nothing(),
             limit: 500,
@@ -1919,6 +1940,98 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_manifest_is_named_on_the_dead_code_response() {
+        // M3: the dead-code read loop dropped a failed manifest read silently.
+        struct Reader;
+        impl derive::BlobReader for Reader {
+            fn size(&self, _path: &str, _oid: gix::ObjectId) -> Result<u64, String> {
+                Ok(32)
+            }
+            fn read(&self, path: &str, _oid: gix::ObjectId) -> Result<Vec<u8>, String> {
+                if path == "Cargo.toml" {
+                    Err("object not found".to_owned())
+                } else {
+                    Ok(b"{}".to_vec())
+                }
+            }
+        }
+        let base = base_with(
+            &["Cargo.toml", "src/orphan.rs"],
+            &[("src/orphan.rs", scan_row())],
+            0,
+            false,
+        );
+        let oids: BTreeMap<&str, gix::ObjectId> = base
+            .tree
+            .entries
+            .iter()
+            .map(|(p, oid)| (p.as_str(), *oid))
+            .collect();
+        let wanted = engram_graph::manifests::manifest_paths(&base.tree.paths);
+        let (texts, unreadable) = derive::read_manifests(&Reader, &wanted, &oids);
+        assert!(texts.is_empty());
+        assert_eq!(unreadable.len(), 1);
+        let facts = engram_graph::tree_facts(&texts, &base.tree.paths);
+        let mut flags = ContentFlags::default();
+        flags.note_file("src/orphan.rs", "pub fn lonely() {}\n");
+        let got = dead_code_from(&DeadCodeInputs {
+            base: &base,
+            dependents: &BTreeMap::new(),
+            facts: &facts,
+            unreadable_manifests: &unreadable,
+            flags: &flags,
+            ledger: &Derivation::nothing(),
+            limit: 500,
+        });
+        let dead = got.dead_code.unwrap();
+        assert_eq!(dead.manifests_failed, 1);
+        assert_eq!(dead.manifest_failures[0].manifest, "Cargo.toml");
+        assert!(
+            dead.manifest_failures[0]
+                .reason
+                .contains("object not found"),
+            "{:?}",
+            dead.manifest_failures
+        );
+        assert!(got.notes.iter().any(|n| n.subject == "entry points"));
+    }
+
+    #[test]
+    fn a_failed_manifest_keeps_every_candidate_out_of_tier_a() {
+        let base = java_and_rust_tree();
+        // A truncated package.json: a parse failure lands in `facts.failures`.
+        let facts = engram_graph::tree_facts(
+            &[(
+                "package.json".to_owned(),
+                "{\"bin\": {\"t\": \"tool.js\"".to_owned(),
+            )],
+            &base.tree.paths,
+        );
+        assert!(!facts.failures.is_empty(), "the fixture must fail to parse");
+        let mut flags = ContentFlags::default();
+        flags.note_file("src/orphan.rs", "pub fn lonely() {}\n");
+        let got = dead_code_from(&DeadCodeInputs {
+            base: &base,
+            dependents: &BTreeMap::new(),
+            facts: &facts,
+            unreadable_manifests: &[],
+            flags: &flags,
+            ledger: &Derivation::nothing(),
+            limit: 500,
+        });
+        let dead = got.dead_code.unwrap();
+        assert!(dead.manifests_failed >= 1);
+        let orphan = dead
+            .candidates
+            .iter()
+            .find(|c| c.path == "src/orphan.rs")
+            .expect("still a candidate");
+        assert_eq!(orphan.tier.as_deref(), Some("b"), "{orphan:?}");
+        assert!(orphan.reason.contains("manifest"), "{}", orphan.reason);
+        assert!(!dead.tier_counts.contains_key("a"));
+    }
+
+    #[test]
     fn dead_code_excludes_entry_points_and_names_the_rule() {
         let base = java_and_rust_tree();
         let facts = engram_graph::tree_facts(&[], &base.tree.paths);
@@ -1929,6 +2042,7 @@ mod tests {
             base: &base,
             dependents: &BTreeMap::new(),
             facts: &facts,
+            unreadable_manifests: &[],
             flags: &flags,
             ledger: &Derivation::nothing(),
             limit: 500,
@@ -1985,6 +2099,7 @@ mod tests {
                 base,
                 dependents: &BTreeMap::new(),
                 facts: &facts,
+                unreadable_manifests: &[],
                 flags: &flags,
                 ledger: &Derivation::nothing(),
                 limit: 500,
@@ -2057,6 +2172,7 @@ mod tests {
             base: &base,
             dependents: &BTreeMap::new(),
             facts: &facts,
+            unreadable_manifests: &[],
             flags: &ContentFlags::default(),
             ledger: &Derivation::nothing(),
             limit: 500,
@@ -2104,6 +2220,7 @@ mod tests {
             base: &base,
             dependents: &BTreeMap::new(),
             facts: &facts,
+            unreadable_manifests: &[],
             flags: &flags,
             ledger: &ledger,
             limit: 500,
@@ -2147,6 +2264,7 @@ mod tests {
                 base: &base,
                 dependents: &BTreeMap::new(),
                 facts: &facts,
+                unreadable_manifests: &[],
                 flags: &flags,
                 ledger,
                 limit: 500,
@@ -2196,6 +2314,7 @@ mod tests {
             base: &base,
             dependents: &BTreeMap::new(),
             facts: &facts,
+            unreadable_manifests: &[],
             flags: &ContentFlags::default(),
             ledger: &Derivation::nothing(),
             limit: 500,
@@ -2248,6 +2367,7 @@ mod tests {
             base: &base,
             dependents: &BTreeMap::new(),
             facts: &facts,
+            unreadable_manifests: &[],
             flags: &ContentFlags::default(),
             ledger: &Derivation::nothing(),
             limit: 500,
@@ -2264,6 +2384,7 @@ mod tests {
             base: &base,
             dependents: &BTreeMap::new(),
             facts: &facts,
+            unreadable_manifests: &[],
             flags: &flags,
             ledger: &Derivation::nothing(),
             limit: 500,

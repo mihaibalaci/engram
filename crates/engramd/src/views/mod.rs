@@ -361,6 +361,21 @@ pub mod notes {
         }
     }
 
+    /// The statement a dead-code answer with failed manifests requires (M3).
+    #[must_use]
+    pub fn manifests_failed(n: u32) -> Note {
+        Note {
+            subject: "entry points".to_owned(),
+            derived_from: format!(
+                "the manifests in this tree, of which {n} could not be read or parsed"
+            ),
+            blind_spot: "an entry point a failed manifest declares was not excluded, so every \
+                         candidate is at most tier b while any manifest failed; the failures are \
+                         listed in manifest_failures."
+                .to_owned(),
+        }
+    }
+
     /// The statement a knowledge graph drawn from a capped edge load requires (H2).
     #[must_use]
     pub fn graph_edges_truncated(limit: u32) -> Note {

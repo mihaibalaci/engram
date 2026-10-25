@@ -870,6 +870,56 @@ fn a_repository_with_no_commits_reports_history_as_not_measured() {
     }
 }
 
+#[test]
+fn a_broken_manifest_keeps_its_target_out_of_tier_a() {
+    // M3. `package.json` declares `tool.js` as a bin, but it is truncated, so the parse fails and
+    // the entry-point exclusion is lost. Dead-code tiering skipped the failure silently, and
+    // `tool.js` reached tier a — the most confident tier — with no note.
+    let h = Harness::new();
+    h.write(
+        "package.json",
+        "{\"name\": \"t\", \"bin\": {\"t\": \"tool.js\"",
+    );
+    h.write("tool.js", "module.exports = function () { return 1; };\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "a tool with a broken manifest"]);
+    attach_and_scan(&h);
+
+    let r = &h.json(&["health", "--dead-code"])["health"];
+    let dc = &r["dead_code"];
+    assert!(
+        dc["manifests_failed"].as_u64().is_some_and(|n| n >= 1),
+        "the failed manifest must be named on the response: {dc}"
+    );
+    assert!(
+        dc["manifest_failures"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|m| m["manifest"] == "package.json")),
+        "{dc}"
+    );
+    let tool = dc["candidates"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["path"] == "tool.js"))
+        .unwrap_or_else(|| panic!("tool.js is imported by nothing: {dc}"));
+    assert_ne!(
+        tool["tier"], "a",
+        "its exclusion depended on the failed manifest: {tool}"
+    );
+    assert_eq!(tool["tier"], "b", "{tool}");
+    assert!(
+        tool["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("manifest")),
+        "{tool}"
+    );
+
+    let text = h.ok(&["health", "--dead-code"]);
+    assert!(
+        text.contains("package.json"),
+        "the CLI names the failure:\n{text}"
+    );
+}
+
 fn symbol_triples(r: &Value) -> Vec<(String, String, u64)> {
     r["symbols"]
         .as_array()

@@ -1440,6 +1440,19 @@ pub fn health_dead_code(h: &HealthResult) {
             dc.entry_paths_dropped
         );
     }
+    if dc.manifests_failed > 0 {
+        println!(
+            "  manifests        {} could not be read or parsed, so no candidate is tier a:",
+            dc.manifests_failed
+        );
+        for f in dc.manifest_failures.iter().take(10) {
+            let where_ = match f.line {
+                Some(line) => format!("line {line}"),
+                None => "no line reported".to_owned(),
+            };
+            println!("    {} ({where_}) — {}", f.manifest, f.reason);
+        }
+    }
 
     if dc.candidates.is_empty() {
         println!();

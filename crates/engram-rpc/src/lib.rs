@@ -1290,6 +1290,10 @@ pub struct DeadCode {
     pub tier_counts: std::collections::BTreeMap<String, u32>,
     /// Declared entry points that did not resolve to a path in the tree.
     pub entry_paths_dropped: u32,
+    /// Manifests that could not be read or parsed. While this is non-zero an entry point one of
+    /// them declares may not have been excluded, so no candidate is tier a.
+    pub manifests_failed: u32,
+    pub manifest_failures: Vec<ManifestFailure>,
 }
 
 /// One bucket of history.

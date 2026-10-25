@@ -296,6 +296,14 @@
         d.excluded.map((x) => el("tr", {},
           pathCell(x.path), el("td", {}, x.rule), el("td", {}, x.reason)))));
     }
+    if (d && d.manifests_failed > 0) {
+      out.push(el("p", { class: "caption" }, d.manifests_failed +
+        " manifest(s) could not be read or parsed, so an entry point one of them declares may not " +
+        "have been excluded, and no candidate is tier a:"));
+      out.push(el("ul", {}, ...d.manifest_failures.map((f) => el("li", { class: "caption" },
+        sanitiseLabel(f.manifest) + " (" + (f.line === null ? "no line reported" : "line " + f.line) +
+        ") — " + f.reason))));
+    }
     if (d && d.entry_paths_dropped > 0) {
       out.push(el("p", { class: "caption" }, d.entry_paths_dropped +
         " declared entry point(s) did not resolve to a path in the snapshot tree, so they could " +

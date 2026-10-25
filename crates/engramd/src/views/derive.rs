@@ -225,6 +225,46 @@ pub fn derive_flags(
     (flags, ledger)
 }
 
+/// Read every manifest in `wanted` from the snapshot tree, keeping what could not be read.
+///
+/// Shared by `arch/deps` and the dead-code dimension, so both name the same failures: a manifest
+/// that cannot be read declares nothing, and an answer built without it has to say so rather
+/// than skip it. Bounded by the manifest count, not by a request budget; an over-size blob is
+/// refused rather than read. A manifest path with no blob id in `oids` is not in the tree and is
+/// skipped.
+pub fn read_manifests(
+    blobs: &dyn BlobReader,
+    wanted: &[(String, engram_graph::manifests::ManifestKind)],
+    oids: &BTreeMap<&str, gix::ObjectId>,
+) -> (Vec<(String, String)>, Vec<engram_rpc::ManifestFailure>) {
+    let mut texts = Vec::new();
+    let mut unreadable = Vec::new();
+    for (path, _kind) in wanted {
+        let Some(oid) = oids.get(path.as_str()).copied() else {
+            continue;
+        };
+        match read_manifest(blobs, path, oid) {
+            Ok(text) => texts.push((path.clone(), text)),
+            Err(reason) => unreadable.push(engram_rpc::ManifestFailure {
+                manifest: path.clone(),
+                line: None,
+                reason,
+            }),
+        }
+    }
+    (texts, unreadable)
+}
+
+/// Read one manifest blob, refusing an over-size one rather than reading it.
+fn read_manifest(blobs: &dyn BlobReader, path: &str, oid: gix::ObjectId) -> Result<String, String> {
+    let size = blobs.size(path, oid)?;
+    if size > MAX_BLOB_BYTES {
+        return Err(format!("blob larger than {MAX_BLOB_BYTES} bytes, not read"));
+    }
+    let bytes = blobs.read(path, oid)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -489,6 +489,7 @@ mod tests {
             flags: &flags,
             framework_dir: false,
             import_graph_complete: true,
+            manifests_complete: true,
         };
         let got = engram_graph::tier_for("src/orphan.rs", &facts).unwrap();
         let row = candidate(&got);
