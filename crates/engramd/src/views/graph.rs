@@ -78,17 +78,7 @@ pub fn level(engine: &Engine, w: &Watched, params: &GraphParams) -> RpcResult<Gr
         ));
     }
 
-    let edges = engine.with_store(|s| {
-        engram_store::imports::all_edges(s.conn(), w.repo_id, engram_store::MAP_MAX_EDGES)
-            .map_err(internal)
-    })?;
-    // An edge whose endpoint is not in the tree has no node to attach to.
-    let edges: Vec<engram_store::ImportEdge> = edges
-        .into_iter()
-        .filter(|e| base.tree.paths.contains(&e.from) && base.tree.paths.contains(&e.to))
-        .collect();
-
-    let (declarations, derivation) = if level == Level::Symbol {
+    let (declarations, derivation, capped, edge_limit, full_edges) = if level == Level::Symbol {
         let files = symbol_scope(&base, params.focus.as_ref())?;
         let listing: Vec<(String, gix::ObjectId)> = base
             .tree
@@ -100,14 +90,56 @@ pub fn level(engine: &Engine, w: &Watched, params: &GraphParams) -> RpcResult<Gr
         let worktree = w.open_worktree()?;
         let (declarations, ledger) =
             derive::derive_symbols(&listing, Budget::symbols(), &WorktreeBlobs(&worktree));
-        (declarations, Some(ledger))
+        // Only the edges into the declared files: the symbol level draws nothing else, and a
+        // repository-wide edge cap would hide importers of a file that sorts late.
+        let targets: Vec<String> = declarations.keys().cloned().collect();
+        let into = engine.with_store(|s| {
+            engram_store::imports::edges_into(
+                s.conn(),
+                w.repo_id,
+                &targets,
+                engram_store::EDGES_INTO_LIMIT,
+            )
+            .map_err(internal)
+        })?;
+        let mut capped = cap_edges(into.edges, engram_store::EDGES_INTO_LIMIT, &base);
+        capped.truncated |= into.truncated;
+        (
+            declarations,
+            Some(ledger),
+            capped,
+            engram_store::EDGES_INTO_LIMIT,
+            None,
+        )
     } else {
-        (BTreeMap::new(), None)
+        // One row past the cap, so reaching it is known rather than guessed from the length.
+        let raw = engine.with_store(|s| {
+            engram_store::imports::all_edges(s.conn(), w.repo_id, engram_store::MAP_MAX_EDGES + 1)
+                .map_err(internal)
+        })?;
+        let capped = cap_edges(raw, engram_store::MAP_MAX_EDGES, &base);
+        // The totals describe the repository, so when the drawn set is capped they are counted
+        // from every edge. Two text columns, and only on this path.
+        let full_edges = if capped.truncated {
+            let pairs = engine.with_store(|s| {
+                engram_store::imports::edge_endpoints(s.conn(), w.repo_id).map_err(internal)
+            })?;
+            Some(pair_edges(pairs, &base))
+        } else {
+            None
+        };
+        (
+            BTreeMap::new(),
+            None,
+            capped,
+            engram_store::MAP_MAX_EDGES,
+            full_edges,
+        )
     };
 
     graph_from(&GraphInputs {
         base: &base,
-        edges: &edges,
+        edges: &capped.kept,
         level,
         focus: params.focus.clone(),
         depth: params.depth,
@@ -115,7 +147,53 @@ pub fn level(engine: &Engine, w: &Watched, params: &GraphParams) -> RpcResult<Gr
         cursor: params.cursor.clone(),
         declarations,
         derivation,
+        edges_truncated: capped.truncated,
+        edge_limit,
+        edges_dropped_stale: capped.dropped_stale,
+        full_edges: full_edges.as_deref(),
     })
+}
+
+/// An edge load cut to its cap and filtered to the tree.
+#[derive(Debug, Clone, Default)]
+pub struct CappedEdges {
+    pub kept: Vec<engram_store::ImportEdge>,
+    /// More edges existed than the cap.
+    pub truncated: bool,
+    /// Edges within the cap dropped because an endpoint is not in the tree, the same rule and
+    /// count as the architecture map's `edges_dropped_stale`.
+    pub dropped_stale: u32,
+}
+
+/// Cut `edges` (loaded with one row past `cap`) to `cap`, then drop and count stale edges. Pure.
+#[must_use]
+pub fn cap_edges(mut edges: Vec<engram_store::ImportEdge>, cap: u32, base: &Base) -> CappedEdges {
+    let truncated = edges.len() > cap as usize;
+    edges.truncate(cap as usize);
+    let before = edges.len();
+    // An edge whose endpoint is not in the tree has no node to attach to.
+    edges.retain(|e| base.tree.paths.contains(&e.from) && base.tree.paths.contains(&e.to));
+    CappedEdges {
+        dropped_stale: u32::try_from(before - edges.len()).unwrap_or(u32::MAX),
+        kept: edges,
+        truncated,
+    }
+}
+
+/// Every `(from, to)` pair as an attribute-less edge, filtered to the tree. For counting only.
+fn pair_edges(pairs: Vec<(String, String)>, base: &Base) -> Vec<engram_store::ImportEdge> {
+    pairs
+        .into_iter()
+        .filter(|(from, to)| base.tree.paths.contains(from) && base.tree.paths.contains(to))
+        .map(|(from, to)| engram_store::ImportEdge {
+            from,
+            to,
+            lang: String::new(),
+            how: String::new(),
+            confidence: 0,
+            symbols: Vec::new(),
+        })
+        .collect()
 }
 
 /// The files a symbol-level request is about.
@@ -164,6 +242,13 @@ pub struct GraphInputs<'a> {
     /// `Some` on the symbol level, which reads blobs; `None` on the three levels that do not.
     /// An absent ledger means nothing was derived, which is the honest statement for them.
     pub derivation: Option<Derivation>,
+    /// The edge load reached `edge_limit`, so `edges` is the first `edge_limit` of them.
+    pub edges_truncated: bool,
+    pub edge_limit: u32,
+    pub edges_dropped_stale: u32,
+    /// Every edge in the tree, when `edges` was capped: the totals are counted from this, so
+    /// they describe the repository rather than the capped subset. `None` when uncapped.
+    pub full_edges: Option<&'a [engram_store::ImportEdge]>,
 }
 
 /// Build one level of the graph. Pure.
@@ -173,28 +258,20 @@ pub fn graph_from(i: &GraphInputs<'_>) -> RpcResult<GraphResult> {
         check_focus(focus, i.base, &modules)?;
     }
 
-    let (mut nodes, mut edges) = match i.level {
-        Level::Repo => repo_level(i, &modules),
-        Level::Module => module_level(i, &modules),
-        Level::File => file_level(i),
-        Level::Symbol => symbol_level(i),
-    };
-
-    // Deterministic order, so the client's layout is a pure function of the node list.
-    nodes.sort_by(|a, b| a.id.cmp(&b.id));
-    nodes.dedup_by(|a, b| a.id == b.id);
-    edges.sort_by(|a, b| {
-        (a.from.as_str(), a.to.as_str(), a.kind.as_str()).cmp(&(
-            b.from.as_str(),
-            b.to.as_str(),
-            b.kind.as_str(),
-        ))
-    });
+    let (mut nodes, mut edges) = build_level(i, i.edges, &modules);
 
     // Repository-wide, before the page is taken. A cluster labelled with the page's own counts
-    // would describe the page and not the repository.
-    let totals_nodes = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
-    let totals_edges = u32::try_from(edges.len()).unwrap_or(u32::MAX);
+    // would describe the page and not the repository — and nor may a capped edge set: when the
+    // load was capped, the same level is built once more over every edge, for its counts only.
+    let (totals_nodes, totals_edges) = match i.full_edges {
+        Some(full) => {
+            let (n, e) = build_level(i, full, &modules);
+            (n.len(), e.len())
+        }
+        None => (nodes.len(), edges.len()),
+    };
+    let totals_nodes = u32::try_from(totals_nodes).unwrap_or(u32::MAX);
+    let totals_edges = u32::try_from(totals_edges).unwrap_or(u32::MAX);
 
     if let Some(cursor) = &i.cursor {
         nodes.retain(|n| n.id.as_str() > cursor.as_str());
@@ -243,6 +320,15 @@ pub fn graph_from(i: &GraphInputs<'_>) -> RpcResult<GraphResult> {
             ledger.budget_files,
         ));
     }
+    if i.edges_truncated {
+        // The symbol level loads only the edges into its own files, so its cut is the importer
+        // lookup's, and its totals are not recounted.
+        response_notes.push(if i.level == Level::Symbol {
+            notes::importers_truncated(i.edge_limit)
+        } else {
+            notes::graph_edges_truncated(i.edge_limit)
+        });
+    }
 
     Ok(GraphResult {
         level: i.level.as_str().to_owned(),
@@ -258,10 +344,39 @@ pub fn graph_from(i: &GraphInputs<'_>) -> RpcResult<GraphResult> {
         edges,
         limit_applied: i.limit,
         next_cursor,
+        edges_truncated: i.edges_truncated,
+        edge_limit_applied: i.edge_limit,
+        edges_dropped_stale: i.edges_dropped_stale,
         derivation: i.derivation.as_ref().map(wire::derivation),
         notes: response_notes,
         coverage: i.base.coverage.clone(),
     })
+}
+
+/// One level's nodes and edges over `edges`, sorted and deduplicated.
+fn build_level(
+    i: &GraphInputs<'_>,
+    edges: &[engram_store::ImportEdge],
+    modules: &[Module],
+) -> (Vec<GraphNode>, Vec<GraphEdge>) {
+    let (mut nodes, mut out) = match i.level {
+        Level::Repo => repo_level(i, edges, modules),
+        Level::Module => module_level(i, edges, modules),
+        Level::File => file_level(i, edges),
+        Level::Symbol => symbol_level(i, edges),
+    };
+
+    // Deterministic order, so the client's layout is a pure function of the node list.
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    nodes.dedup_by(|a, b| a.id == b.id);
+    out.sort_by(|a, b| {
+        (a.from.as_str(), a.to.as_str(), a.kind.as_str()).cmp(&(
+            b.from.as_str(),
+            b.to.as_str(),
+            b.kind.as_str(),
+        ))
+    });
+    (nodes, out)
 }
 
 /// A focus must name something that exists, and say so with the id when it does not.
@@ -285,7 +400,11 @@ fn check_focus(focus: &NodeId, base: &Base, modules: &[Module]) -> RpcResult<()>
 ///
 /// Root-level files are children too. Leaving them out would make an edge that touches one an
 /// arrow into nothing, and "the repository has files at its root" is a fact about it.
-fn repo_level(i: &GraphInputs<'_>, modules: &[Module]) -> (Vec<GraphNode>, Vec<GraphEdge>) {
+fn repo_level(
+    i: &GraphInputs<'_>,
+    edges: &[engram_store::ImportEdge],
+    modules: &[Module],
+) -> (Vec<GraphNode>, Vec<GraphEdge>) {
     let files_total = u32::try_from(i.base.tree.paths.len()).unwrap_or(u32::MAX);
     let mut nodes = vec![GraphNode {
         id: NodeId::Repo.to_wire(),
@@ -303,8 +422,7 @@ fn repo_level(i: &GraphInputs<'_>, modules: &[Module]) -> (Vec<GraphNode>, Vec<G
         nodes.push(file_node(path, Some(NodeId::Repo.to_wire())));
     }
 
-    let pairs: Vec<(String, String)> = i
-        .edges
+    let pairs: Vec<(String, String)> = edges
         .iter()
         .map(|e| (e.from.clone(), e.to.clone()))
         .collect();
@@ -316,7 +434,11 @@ fn repo_level(i: &GraphInputs<'_>, modules: &[Module]) -> (Vec<GraphNode>, Vec<G
 }
 
 /// Directory nodes one level below the focus, with the file edges lifted to them.
-fn module_level(i: &GraphInputs<'_>, modules: &[Module]) -> (Vec<GraphNode>, Vec<GraphEdge>) {
+fn module_level(
+    i: &GraphInputs<'_>,
+    edges: &[engram_store::ImportEdge],
+    modules: &[Module],
+) -> (Vec<GraphNode>, Vec<GraphEdge>) {
     let (parent_dir, depth) = match &i.focus {
         Some(NodeId::Module(dir)) => (Some(dir.clone()), dir.split('/').count() + 1),
         _ => (None, 1),
@@ -336,8 +458,7 @@ fn module_level(i: &GraphInputs<'_>, modules: &[Module]) -> (Vec<GraphNode>, Vec
         .map(|m| module_node(m, Some(parent_id.clone())))
         .collect();
 
-    let pairs: Vec<(String, String)> = i
-        .edges
+    let pairs: Vec<(String, String)> = edges
         .iter()
         .map(|e| (e.from.clone(), e.to.clone()))
         .collect();
@@ -349,7 +470,10 @@ fn module_level(i: &GraphInputs<'_>, modules: &[Module]) -> (Vec<GraphNode>, Vec
 }
 
 /// File nodes in scope, with the import edges among them.
-fn file_level(i: &GraphInputs<'_>) -> (Vec<GraphNode>, Vec<GraphEdge>) {
+fn file_level<'a>(
+    i: &'a GraphInputs<'_>,
+    edges: &'a [engram_store::ImportEdge],
+) -> (Vec<GraphNode>, Vec<GraphEdge>) {
     let scope: BTreeSet<&str> = match &i.focus {
         Some(NodeId::Module(dir)) => i
             .base
@@ -360,7 +484,7 @@ fn file_level(i: &GraphInputs<'_>) -> (Vec<GraphNode>, Vec<GraphEdge>) {
             .map(String::as_str)
             .collect(),
         Some(NodeId::File(path) | NodeId::Symbol { file: path, .. }) => {
-            reachable(path, i.edges, i.depth)
+            reachable(path, edges, i.depth)
         }
         Some(NodeId::Repo) | None => i.base.tree.paths.iter().map(String::as_str).collect(),
     };
@@ -376,8 +500,7 @@ fn file_level(i: &GraphInputs<'_>) -> (Vec<GraphNode>, Vec<GraphEdge>) {
         })
         .collect();
 
-    let edges: Vec<GraphEdge> = i
-        .edges
+    let edges: Vec<GraphEdge> = edges
         .iter()
         .filter(|e| scope.contains(e.from.as_str()) && scope.contains(e.to.as_str()))
         .map(|e| GraphEdge {
@@ -396,7 +519,10 @@ fn file_level(i: &GraphInputs<'_>) -> (Vec<GraphNode>, Vec<GraphEdge>) {
 }
 
 /// Symbol nodes for the files in scope, their parent file nodes, and the two edge kinds.
-fn symbol_level(i: &GraphInputs<'_>) -> (Vec<GraphNode>, Vec<GraphEdge>) {
+fn symbol_level(
+    i: &GraphInputs<'_>,
+    import_edges: &[engram_store::ImportEdge],
+) -> (Vec<GraphNode>, Vec<GraphEdge>) {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
 
@@ -444,7 +570,7 @@ fn symbol_level(i: &GraphInputs<'_>) -> (Vec<GraphNode>, Vec<GraphEdge>) {
             )
         })
         .collect();
-    for edge in i.edges {
+    for edge in import_edges {
         let Some(names) = declared.get(edge.to.as_str()) else {
             continue;
         };
@@ -596,6 +722,10 @@ mod tests {
             cursor: None,
             declarations: BTreeMap::new(),
             derivation: None,
+            edges_truncated: false,
+            edge_limit: engram_store::MAP_MAX_EDGES,
+            edges_dropped_stale: 0,
+            full_edges: None,
         }
     }
 
@@ -916,6 +1046,101 @@ mod tests {
         assert_eq!(
             ids, sorted,
             "sorted by wire id, so the client's layout is pure"
+        );
+    }
+
+    #[test]
+    fn a_capped_edge_set_reports_truncation_and_totals_count_every_edge() {
+        // H2: the totals said "edges at this level in this repository" while counting only the
+        // capped load.
+        let base = tree();
+        let all = edges();
+        let capped = cap_edges(all.clone(), 1, &base);
+        assert!(capped.truncated);
+        assert_eq!(capped.kept.len(), 1);
+        assert_eq!(capped.dropped_stale, 0);
+        assert!(
+            !cap_edges(all.clone(), 2, &base).truncated,
+            "exactly the cap is not a cut"
+        );
+
+        let got = graph_from(&GraphInputs {
+            edges_truncated: capped.truncated,
+            edge_limit: 1,
+            full_edges: Some(&all),
+            ..inputs(&base, &capped.kept, Level::File, None)
+        })
+        .unwrap();
+        assert_eq!(got.totals.edges_at_level, 2, "every edge, not the capped one");
+        assert_eq!(got.totals.edges_returned, 1, "while only the capped one is drawn");
+        assert!(got.edges_truncated);
+        assert_eq!(got.edge_limit_applied, 1);
+        let note = got
+            .notes
+            .iter()
+            .find(|n| n.derived_from.contains("the first 1 import edges"))
+            .expect("a capped graph must say so");
+        assert!(note.derived_from.contains("totals"), "{}", note.derived_from);
+
+        let whole = graph_from(&inputs(&base, &all, Level::File, None)).unwrap();
+        assert!(!whole.edges_truncated);
+        assert!(
+            !whole
+                .notes
+                .iter()
+                .any(|n| n.derived_from.contains("import edges in (from_path")),
+            "an uncapped graph carries no cap note"
+        );
+    }
+
+    #[test]
+    fn an_edge_whose_endpoint_left_the_tree_is_counted_not_hidden() {
+        let base = tree();
+        let mut all = edges();
+        all.push(edge("crates/a/src/gone.rs", "crates/a/src/lib.rs"));
+        all.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+        let capped = cap_edges(all, 10, &base);
+        assert_eq!(capped.dropped_stale, 1);
+        assert_eq!(capped.kept.len(), 2);
+        let got = graph_from(&GraphInputs {
+            edges_dropped_stale: capped.dropped_stale,
+            ..inputs(&base, &capped.kept, Level::File, None)
+        })
+        .unwrap();
+        assert_eq!(got.edges_dropped_stale, 1);
+    }
+
+    #[test]
+    fn a_truncated_symbol_lookup_is_stated_as_the_importer_cap() {
+        // The symbol level loads only the edges into its declared files (edges_into), so a cut
+        // there is the importer lookup's and its totals are not claimed to count every edge.
+        let base = base_with(&["a.rs", "b.rs"], &[], 0, false);
+        let mut named = edge("a.rs", "b.rs");
+        named.symbols = vec!["beta".to_owned()];
+        let into = vec![named];
+        let mut declarations = BTreeMap::new();
+        declarations.insert("b.rs".to_owned(), vec![declaration("beta")]);
+        let got = graph_from(&GraphInputs {
+            declarations,
+            derivation: Some(Derivation::nothing()),
+            edges_truncated: true,
+            edge_limit: 1,
+            ..inputs(
+                &base,
+                &into,
+                Level::Symbol,
+                Some(NodeId::File("b.rs".to_owned())),
+            )
+        })
+        .unwrap();
+        assert!(got.edges_truncated);
+        assert!(got.edges.iter().any(|e| e.to == "sym:b.rs#beta"));
+        assert!(got.notes.iter().any(|n| n.subject == "import names"));
+        assert!(
+            !got.notes
+                .iter()
+                .any(|n| n.derived_from.contains("every edge in this repository")),
+            "the symbol level does not recount its totals"
         );
     }
 

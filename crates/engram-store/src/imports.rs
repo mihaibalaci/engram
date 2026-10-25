@@ -403,6 +403,21 @@ pub fn all_edges(conn: &Connection, repo: RepoId, limit: u32) -> Result<Vec<Impo
     Ok(rows)
 }
 
+/// Every edge's `(from_path, to_path)`, uncapped, in primary-key order.
+///
+/// For counting a whole level when [`all_edges`] reached its cap: two text columns per row and
+/// nothing else, so the knowledge graph's totals can describe the repository rather than the
+/// capped subset. Only called on that path, so an ordinary request pays nothing for it.
+pub fn edge_endpoints(conn: &Connection, repo: RepoId) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT from_path, to_path FROM file_import WHERE repo_id = ?1 ORDER BY from_path, to_path",
+    )?;
+    let rows = stmt
+        .query_map(params![repo], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// Inbound edge count per path — the dependents dimension.
 ///
 /// A path with edges pointing at it is in the map; a scanned path with none is **absent here and
@@ -700,6 +715,10 @@ mod tests {
         let exact = edges_into(s.conn(), r, &page, 3).unwrap();
         assert_eq!(exact.edges.len(), 3);
         assert!(!exact.truncated, "exactly the limit is not a cut");
+
+        let pairs = edge_endpoints(s.conn(), r).unwrap();
+        assert_eq!(pairs.len(), 3, "edge_endpoints is uncapped and repository-wide");
+        assert_eq!(pairs[0], ("src/a.rs".to_owned(), "src/b.rs".to_owned()));
     }
 
     #[test]

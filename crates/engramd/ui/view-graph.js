@@ -646,6 +646,13 @@
       "Edges: " + edgesDrawn + " drawn of " + edgesTotal + " in view, " + t.edges_returned +
       " loaded, " + t.edges_at_level + " at this level.",
     ];
+    if (G.data.edges_truncated) {
+      parts.push(G.data.level === "symbol"
+        ? "Importers were looked up from the first " + G.data.edge_limit_applied +
+          " import edges into these files (limit reached); later files may have more."
+        : "Import edges are drawn from the first " + G.data.edge_limit_applied +
+          " (limit reached); the totals count all of them.");
+    }
     if (set.kind === "clusters") {
       parts.push("Aggregated into directory clusters at depth " + set.depth +
         "; each cluster's count is the repository-wide file count, not a count of this page.");

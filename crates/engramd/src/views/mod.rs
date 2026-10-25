@@ -361,6 +361,22 @@ pub mod notes {
         }
     }
 
+    /// The statement a knowledge graph drawn from a capped edge load requires (H2).
+    #[must_use]
+    pub fn graph_edges_truncated(limit: u32) -> Note {
+        Note {
+            subject: "import edges".to_owned(),
+            derived_from: format!(
+                "the first {limit} import edges in (from_path, to_path) order for what is drawn; \
+                 every edge in this repository for the totals"
+            ),
+            blind_spot: "the edges drawn, and a focused file's neighbourhood, come from that \
+                         capped subset, so an edge past the cap is missing from the picture \
+                         while the totals still count it."
+                .to_owned(),
+        }
+    }
+
     /// The statement a symbol page's capped importer lookup requires (H1).
     #[must_use]
     pub fn importers_truncated(limit: u32) -> Note {

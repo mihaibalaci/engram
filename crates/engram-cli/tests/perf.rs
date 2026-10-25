@@ -602,3 +602,34 @@ fn a_restore_on_a_large_repository_is_prompt() {
         "// file 0\npub fn f0() -> usize { 0 }\n"
     );
 }
+
+#[test]
+#[ignore = "builds a 20k-file repository; run explicitly"]
+fn the_knowledge_graph_states_its_edge_cap_and_counts_every_edge() {
+    // H2. The graph loads at most MAP_MAX_EDGES (20 000) import edges. Its totals used to be
+    // computed from that capped set, so "edges at this level in this repository" could never
+    // exceed 20 000, and nothing said the cap had been reached.
+    let h = Harness::new();
+    let built = Instant::now();
+    build_linked_corpus(&h, FILES);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "corpus"]);
+    h.ok(&["init"]);
+    wait_for_scan(&h);
+    eprintln!("  corpus built and scanned in {:?}", built.elapsed());
+
+    let g = &h.json(&["graph", "--level", "file"])["graph"];
+    let total = g["totals"]["edges_at_level"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no totals: {}", g["totals"]));
+    eprintln!(
+        "  totals.edges_at_level {total}, edges_truncated {}, edge_limit_applied {}",
+        g["edges_truncated"], g["edge_limit_applied"]
+    );
+    assert!(
+        total > 20_000,
+        "the corpus has about 40 000 edges, so a total of {total} was counted from the capped set"
+    );
+    assert_eq!(g["edges_truncated"], true, "the cap was reached and must be stated");
+    assert_eq!(g["edge_limit_applied"], 20_000);
+}

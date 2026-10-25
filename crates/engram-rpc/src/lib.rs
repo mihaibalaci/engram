@@ -1397,6 +1397,14 @@ pub struct GraphResult {
     pub totals: GraphTotals,
     pub limit_applied: u32,
     pub next_cursor: Option<String>,
+    /// The edge load reached `edge_limit_applied`. At the repo, module and file levels the
+    /// drawn edges (and a focused file's neighbourhood) are the first `edge_limit_applied` in
+    /// `(from_path, to_path)` order while `totals` count every edge; at the symbol level the cap
+    /// is the importer lookup's, and the rows past it may be missing importers.
+    pub edges_truncated: bool,
+    pub edge_limit_applied: u32,
+    /// Edges within the cap dropped because an endpoint is not in the tree.
+    pub edges_dropped_stale: u32,
     /// `Some` on the symbol level, which reads blobs; `None` on the repo, module and file
     /// levels, which do not. An absent ledger means nothing was derived, which is itself the
     /// honest statement for those three levels.
@@ -2163,6 +2171,9 @@ mod tests {
             },
             limit_applied: 1,
             next_cursor: None,
+            edges_truncated: false,
+            edge_limit_applied: 1,
+            edges_dropped_stale: 0,
             derivation: None,
             notes: vec![],
             coverage: coverage(),

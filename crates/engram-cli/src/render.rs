@@ -1491,6 +1491,25 @@ pub fn health_trend(h: &HealthResult) {
     coverage(&h.coverage);
 }
 
+/// What the graph says when its edge load reached the cap (H2), or `None` when it did not.
+fn graph_cap_line(g: &GraphResult) -> Option<String> {
+    if !g.edges_truncated {
+        return None;
+    }
+    Some(if g.level == "symbol" {
+        format!(
+            "importers looked up from the first {} edges into these files (limit reached); \
+             later files may have more",
+            g.edge_limit_applied
+        )
+    } else {
+        format!(
+            "drawn from the first {} (limit reached); totals count all of them",
+            g.edge_limit_applied
+        )
+    })
+}
+
 pub fn graph_level(g: &GraphResult, invocation: &str) {
     println!("Knowledge graph — the {} level.", g.level);
     if let Some(focus) = &g.focus {
@@ -1505,6 +1524,15 @@ pub fn graph_level(g: &GraphResult, invocation: &str) {
         g.totals.nodes_at_level, g.totals.edges_at_level
     );
     println!("  limit            {}", g.limit_applied);
+    if let Some(line) = graph_cap_line(g) {
+        println!("  import edges     {line}");
+    }
+    if g.edges_dropped_stale > 0 {
+        println!(
+            "  stale edges      {} dropped: an endpoint is no longer in the tree",
+            g.edges_dropped_stale
+        );
+    }
 
     if g.nodes.is_empty() {
         println!();
