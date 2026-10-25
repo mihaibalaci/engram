@@ -15,7 +15,7 @@ graph TD
         MOD -.->|"ascend"| REPO
     end
 
-    PAGE["one page from the daemon: up to 2 000 nodes by default, 5 000 at most;<br/>built from at most 20 000 import edges, and the cap is not reported (H2)"]
+    PAGE["one page from the daemon: up to 2 000 nodes by default, 5 000 at most;<br/>repo, module and file levels drawn from at most 20 000 import edges, totals counted from all of them;<br/>the symbol level from at most 5 000 edges into its files; reaching either cap is reported"]
     levels --> PAGE
 
     subgraph canvas["on the canvas, inside the loaded level: camera scale 0.05 to 8.0"]

@@ -18,10 +18,10 @@ graph TD
     VALUE -->|"yes"| MEASURED["MEASURED<br/>the number is printed;<br/>an empty list reads 'No … This answer read<br/>everything it needed, so that is a measurement.'"]
     VALUE -->|"no"| NODATA["EXPLICITLY ABSENT: Absence::NoData(reason)<br/>— in the cell, never 0, with the reason beside it<br/>(no git history, a language with no scanner, …)"]
 
-    INCOMPLETE --> PARTIAL["INCOMPLETE: what was read is published as a lower bound<br/>architecture symbols: declarations of the files read, and a next cursor;<br/>graph --level symbol: nodes from the files read;<br/>health --dead-code: a file not read is Unclassified,<br/>'this request did not read the file; re-run to classify it'"]
-    PARTIAL --> SHOWN["each adds a budget note;<br/>'INCOMPLETE, so every count above is a lower bound';<br/>an empty list reads '… that is not a finding'"]
+    INCOMPLETE --> PARTIAL["INCOMPLETE: a count over the files read is published<br/>as a lower bound, with lower_bound: true on the wire<br/>architecture symbols: declarations of the files read, and a next cursor;<br/>graph --level symbol: the totals from the files read;<br/>health --dead-code: tiers a and b and the excluded list;<br/>a file not read is Unclassified,<br/>'this request did not read the file; re-run to classify it'"]
+    PARTIAL --> SHOWN["'at least N … — a lower bound: this answer did not read<br/>every file it needed' on the same line as the count;<br/>a budget note; 'INCOMPLETE, so every count above is a lower bound';<br/>an empty list reads '… that is not a finding'"]
 
-    GATE["views::ledger::publishable(value, ledger, reason)<br/>the gate: there is no Ok(None) outcome.<br/>Called only for the hotspot composite, whose ledger is always complete"]
-    NOTDERIVED["design only (G7): an incomplete ledger turns the value<br/>into Absence::NotDerived and drops it.<br/>No production path reaches this"]
+    GATE["views::ledger::publishable(value, ledger, reason)<br/>the gate for a value that is not a count: there is no Ok(None) outcome.<br/>Called only for the hotspot composite, whose ledger is always complete"]
+    NOTDERIVED["kept for a value that is not a count<br/>(a composite, a share, a denominator):<br/>an incomplete ledger drops it as Absence::NotDerived.<br/>No current response builds such a value from a partial read"]
     GATE -.- VALUE
     GATE -.- NOTDERIVED

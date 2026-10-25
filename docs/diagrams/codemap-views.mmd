@@ -20,7 +20,7 @@ graph TD
     end
 
     subgraph compose["composition — engramd::views, on demand, no cache"]
-        LEDGER["derivation ledger<br/>measured, or absent with a reason"]
+        LEDGER["derivation ledger<br/>measured, absent with a reason,<br/>or a count from a partial read labelled lower_bound"]
         NOTES["honesty statements as data<br/>subject · derived from · blind spot"]
     end
 
@@ -50,7 +50,7 @@ graph TD
     NOTES --> CLI
     NOTES --> VIEWS
 
-    GAPS["open ledger gaps (review of 801bc5f):<br/>H1 same-scope importers dropped ·<br/>H2 20 000-edge cap unreported ·<br/>M1/M2 unmeasured history shown as zero"]
+    GAPS["open ledger gaps (review of 801bc5f):<br/>L1 the graph's symbol level cannot page past 1 000 files ·<br/>L2 dependents printed as firm while the import graph is incomplete"]
     LEDGER -.- GAPS
 
     NOCALL["no call graph anywhere:<br/>Engram never sees a call site,<br/>so there is no symbol-to-symbol edge"]

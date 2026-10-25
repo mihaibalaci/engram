@@ -1094,6 +1094,16 @@ call". Run on the synthetic scratch repository while the diagrams were checked: 
 records `extension` or `hook` either, since no such client exists. Source of the diagram in
 [`USER-GUIDE.md`](USER-GUIDE.md) §12: [`diagrams/mcp-notice-loop.mmd`](diagrams/mcp-notice-loop.mmd).
 
+*Fixed (G6)* in `acb970b`, branch `fix/review-findings`; the correction above describes the code
+before it. `Call::RestoreApply` gained `#[serde(default)] requested_by:
+Option<RestoreRequester>`. `engram mcp` sends `Some(Mcp)`; the CLI and the HTTP route send nothing,
+which is recorded as `cli`, and the HTTP route never reads a requester from the request body.
+`undo` and `redo` stay `cli`, since MCP has no tool for either. Any local client of the user-only
+socket could claim `mcp`, and the only effect would be to suppress a notice to itself. Re-run on a
+fresh scratch repository: the approved `engram_restore` applied one file, `engram notices` then
+printed "No pending notices", the next `engram_list_intents` carried no `engram_notices`, and the
+`restore` row read `mcp|applied|1`. The diagram's MCP branch was redrawn to match.
+
 What this does **not** solve: conversation state. Claude Code's `/rewind`, Cursor's checkpoints and
 Copilot CLI's `/undo` all roll back chat history alongside files, and Engram cannot reach inside an
 agent host to do that. Telling the agent is strictly weaker than rewinding it, and that remains a
@@ -1193,6 +1203,9 @@ dimensions other than hotspots. `--json` is bypassed by `--format dot|mermaid`, 
 `--depth` everywhere except `graph --level file` with a `file:` or `sym:` focus. `--lens` has no
 effect on `--format dot|mermaid` (N2). `engramd` takes at most one argument; anything else exits 1
 before a path is resolved (§13b).
+*Superseded (M4, `50d40e6`):* the three flags are no longer accepted where they have no effect.
+Each is refused there, exit 1 (HTTP 400), with a sentence naming where it applies; see "What the
+review fixes changed" in §13b. `--lens` with a graph format (N2) is still accepted.
 
 Still not built, and each is a real hole rather than a rounding error:
 
@@ -1594,6 +1607,12 @@ begun and closed over MCP with no edits in between, then `LATER.txt` written by 
 planned `1 delete` for `LATER.txt`, a file the intent never saw. The diagram's `restore <intent>`
 box was updated in place to say so.
 
+*Fixed (G5)* in `5abd3a6`, branch `fix/review-findings`; the correction above is superseded. Both
+intent forms now refuse an intent that recorded no paths, so the exception is gone and "only the
+paths the intent touched" holds without one. The diagram's `restore <intent>` box no longer says
+"the whole worktree"; a box shared by both intent forms says they refuse. The rule and the re-run
+are under "What the review fixes changed" in §13b.
+
 Source: [`diagrams/restore-decision.mmd`](diagrams/restore-decision.mmd).
 
 ```mermaid
@@ -1601,10 +1620,14 @@ graph TD
     START{"What do you want back?"}
 
     START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
-    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it;<br/>an intent with no recorded paths:<br/>the whole worktree (G5)"]
+    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
     START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
     START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
     UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
+
+    EMPTY["an intent that recorded no file changes:<br/>both intent forms refuse and change nothing,<br/>and name engram restore &lt;snapshot&gt; for the whole tree"]
+    BEFORE -.- EMPTY
+    AFTER -.- EMPTY
 
     PATHS["any of the three restores + --paths p --paths q<br/>exact paths, one per flag, replaces the scope;<br/>a glob matches no path"]
     BEFORE -.- PATHS
@@ -1847,7 +1870,9 @@ below).
 How one request runs, from the command or the tab to the answer. Source:
 [`diagrams/view-request-sequence.mmd`](diagrams/view-request-sequence.mmd), drawn from
 `crates/engramd/src/server.rs` and `http.rs` (a thread per connection, the GET routes),
-`engine.rs` (`dispatch`), `views/mod.rs` (`base`, `tree_source`), `views/derive.rs` (the four
+`engine.rs` (`dispatch`, and `check_window`, `check_limit` and `graph_depth` for the refusal),
+`crates/engramd/ui/view-health.js` and `view-architecture.js` (the sequence counters that drop a
+late response), `views/mod.rs` (`base`, `tree_source`), `views/derive.rs` (the four
 constants and `read_texts`), `views/health.rs` with `crates/engram-git/src/history.rs` (the
 history walk and its 2 000-commit cap) and `crates/engramd/src/repo.rs` (what the watch thread
 runs, which is none of this).
@@ -1870,6 +1895,9 @@ sequenceDiagram
         C->>T: HTTP GET /api/arch/*, /api/health or /api/graph on 127.0.0.1, one thread per connection
     end
     T->>V: Engine::dispatch(Call)
+    alt --window on dead code, --limit on trend, or --depth anywhere but a file level with a file: or sym: focus
+        V-->>C: refused by Engine::dispatch before anything is read, naming where the parameter applies (HTTP 400)
+    end
     V->>S: newest snapshot row, scan rows, stale-scan count
     alt no snapshot captured yet
         V-->>C: refused: run engram checkpoint
@@ -1885,17 +1913,18 @@ sequenceDiagram
     V->>V: views::ledger: Derivation settles complete or incomplete
     V-->>T: answer + Derivation + honesty notes + coverage
     T-->>C: one response, rendered by either surface
+    Note over C: a Code Health or Architecture tab drops a response that arrives after you moved on,<br/>and shows a missing field as a bug in Engram, never as an empty measurement
     C-->>U: measured, absent with a reason (—), or INCOMPLETE as a lower bound
 
     Note over V,G: computed inside this request: no cache, no derived table, no warm-up
     Note over B: nothing above runs on the watch thread that closes bursts
 ```
 
-The diagram is the intended design. The review of `801bc5f` found places where the code does not
-yet match it (H1, H2, M1–M6): mostly answers that publish unmeasured or truncated data as measured,
-request parameters that are accepted and then ignored (M4), and an empty communities diagram in
-DOT and Mermaid (M5). They are listed in
-[README, Known gaps in the views](../README.md#known-gaps-in-the-views-review-of-801bc5f).
+The diagram draws what the code does on branch `fix/review-findings`. Two steps were added with the
+review fixes: the refusal of a parameter that cannot change the answer (M4, `50d40e6`), which
+happens in `Engine::dispatch` before anything is read, and the web UI tabs dropping a response that
+arrives after the user moved on (M6, `dbabd01`). What changed and why is under "What the review
+fixes changed", at the end of this section.
 
 ### Recorded decision: the derivation ledger
 
@@ -1934,17 +1963,17 @@ graph TD
     VALUE -->|"yes"| MEASURED["MEASURED<br/>the number is printed;<br/>an empty list reads 'No … This answer read<br/>everything it needed, so that is a measurement.'"]
     VALUE -->|"no"| NODATA["EXPLICITLY ABSENT: Absence::NoData(reason)<br/>— in the cell, never 0, with the reason beside it<br/>(no git history, a language with no scanner, …)"]
 
-    INCOMPLETE --> PARTIAL["INCOMPLETE: what was read is published as a lower bound<br/>architecture symbols: declarations of the files read, and a next cursor;<br/>graph --level symbol: nodes from the files read;<br/>health --dead-code: a file not read is Unclassified,<br/>'this request did not read the file; re-run to classify it'"]
-    PARTIAL --> SHOWN["each adds a budget note;<br/>'INCOMPLETE, so every count above is a lower bound';<br/>an empty list reads '… that is not a finding'"]
+    INCOMPLETE --> PARTIAL["INCOMPLETE: a count over the files read is published<br/>as a lower bound, with lower_bound: true on the wire<br/>architecture symbols: declarations of the files read, and a next cursor;<br/>graph --level symbol: the totals from the files read;<br/>health --dead-code: tiers a and b and the excluded list;<br/>a file not read is Unclassified,<br/>'this request did not read the file; re-run to classify it'"]
+    PARTIAL --> SHOWN["'at least N … — a lower bound: this answer did not read<br/>every file it needed' on the same line as the count;<br/>a budget note; 'INCOMPLETE, so every count above is a lower bound';<br/>an empty list reads '… that is not a finding'"]
 
-    GATE["views::ledger::publishable(value, ledger, reason)<br/>the gate: there is no Ok(None) outcome.<br/>Called only for the hotspot composite, whose ledger is always complete"]
-    NOTDERIVED["design only (G7): an incomplete ledger turns the value<br/>into Absence::NotDerived and drops it.<br/>No production path reaches this"]
+    GATE["views::ledger::publishable(value, ledger, reason)<br/>the gate for a value that is not a count: there is no Ok(None) outcome.<br/>Called only for the hotspot composite, whose ledger is always complete"]
+    NOTDERIVED["kept for a value that is not a count<br/>(a composite, a share, a denominator):<br/>an incomplete ledger drops it as Absence::NotDerived.<br/>No current response builds such a value from a partial read"]
     GATE -.- VALUE
     GATE -.- NOTDERIVED
 ```
 
-The diagram draws what the code does today, except the `NotDerived` box, which is marked "design
-only" (G7, explained below). Separately, the review of `801bc5f` found cases where the code breaks
+The diagram draws what the code does, including the `NotDerived` box, which was redrawn for the G7
+decision recorded below. Separately, the review of `801bc5f` found cases where the code breaks
 the ledger's rule: the eight paths below, also listed in
 [README, Known gaps in the views](../README.md#known-gaps-in-the-views-review-of-801bc5f). One more
 departure was found in the review of this diagram (G7, in
@@ -1952,37 +1981,76 @@ departure was found in the review of this diagram (G7, in
 The only production call to `publishable` passes the hotspot ledger, which is always complete, so
 the "drop the value" arm of the gate is reached only by its unit tests. The blob-reading surfaces
 publish the files they read as a lower bound instead, which is what the INCOMPLETE box draws.
+*Superseded* by the correction (G7) at the end of this section, which keeps that behaviour and
+makes it the rule for counts.
 
 **The gate holds where it is used. Eight paths do not go through it**, and on each of them a view
-publishes something the ledger never saw (README, Known gaps in the views):
+publishes something the ledger never saw (README, Known gaps in the views). *Superseded in part:*
+six of the eight are fixed on branch `fix/review-findings`, each marked below with its commit; L1
+and L2 are open.
 
 - **H1.** The symbol index's "named by" list drops every importer that is itself in the request's
   file scope (`importers_of` excludes `from_path IN targets`, `crates/engram-store/src/imports.rs:457`).
   The scope is every scanned file matching `--file`, or every scanned file when `--file` is absent,
   so `architecture symbols --symbol Client` prints "named by: no import statement in this tree" for
   a struct two files import, and says `Complete`. Only `--file <one exact file>` gives a right
-  answer. The user guide's §8 shows both.
+  answer. The user guide's §8 shows both. *Fixed in `13503b3`:* the index loads every edge into
+  the page's files with `imports::edges_into`, which has no `from_path` exclusion, and a lookup cut
+  at `EDGES_INTO_LIMIT` (5 000) is flagged per row (`importers_truncated`) and on the answer.
 - **H2.** `graph` loads at most 20 000 import edges (`MAP_MAX_EDGES`) and reports the truncated
-  count as the repository total, with no flag and no note.
+  count as the repository total, with no flag and no note. *Fixed in `85b4263`:* the cap is
+  reported (`edges_truncated`, `edge_limit_applied`, `edges_dropped_stale`), and when it is reached
+  the totals are recounted from every `(from, to)` pair.
 - **M1.** With no usable git history (an unborn branch), `health --trend` prints twelve weeks of
   zero commits and `--ownership` prints "This answer read everything it needed, so that is a
   measurement", while the same output says "History: not measured — no commits on HEAD".
+  *Fixed in `9743ba8`:* `trend`, `ownership` and `history` are `null` and the renderers print
+  "not measured — <reason>".
 - **M2.** `Maxima::over` folds an unmeasured dimension into a zero maximum, and the
   uniform-dimension note then says that dimension was "measured for every file in this answer, and
-  identical across all of them".
+  identical across all of them". *Fixed in `2adcfca`:* the maxima are `Option`, a part over an
+  unmeasured maximum has no denominator, and co-change fan-out is unmeasured until a burst exists.
 - **M3.** Dead-code tiering skips a manifest it could not read or parse without saying so, so a
-  file declared only there as an entry point can become a tier `a` candidate.
+  file declared only there as an entry point can become a tier `a` candidate. *Fixed in
+  `bc029c6`:* failures are listed as `manifest_failures`, and while any manifest failed every
+  candidate is at most tier `b`, because a declared path may resolve anywhere in the tree.
 - **M6.** The Code Health page has no request sequencing and dispatches on the current tab, so a
-  slow response landing under another tab renders as a measured empty.
+  slow response landing under another tab renders as a measured empty. *Fixed in `dbabd01`,* on
+  the Code Health and Architecture pages: a sequence counter drops a stale response, dispatch is
+  on the response's own dimension, and a missing field is reported as a bug.
 - **L1.** `graph --level symbol` cannot page past the first 1 000 files of its focus; narrowing
   `--focus` is the only way to reach the rest.
 - **L2.** `dependents` is printed as a confident number while the import graph is incomplete.
 
 The grep guard `views::tests::no_number_under_views_is_defaulted_to_zero`
-(`crates/engramd/src/views/mod.rs:677`) is narrower than it looks (N6). It searches seven files for
+(`crates/engramd/src/views/mod.rs:726`) is narrower than it looks (N6). It searches seven files for
 three spellings (`unwrap_or(0)`, `unwrap_or(0.0)`, `unwrap_or_default()`), so it cannot see
 `match … None => 0`, the `unwrap_or(0)` in `engram-graph` that M2 comes from, the CLI, or the
 JavaScript. It runs only under a local `cargo test`: this repository has no CI configuration.
+The two instances named here were removed by the M1 and M2 fixes; the guard is as narrow as
+before, and N6 stays open.
+
+*Correction (G7):* decided on branch `fix/review-findings`, in `c0e3958` with follow-ups
+`94926e9`, `61a03b1` and `6e21258`. For counts, this section's opening rule ("an incomplete
+derivation drops the value") is superseded. **A count built from an incomplete read is published
+with `lower_bound: true` beside it on the wire, and the CLI and the UI print "at least N … — a
+lower bound: this answer did not read every file it needed" on the same line as the number.** A
+count over the files read can only grow as more files are read, so a labelled lower bound is a true
+statement and more use than nothing. Dropping a budget-stopped page would also break
+`architecture symbols` paging, whose `next_cursor` exists to resume after a budget stop. **A value
+that is not a count, such as a composite, a share, a normalised value or a maximum used as a
+denominator, can be wrong rather than small on a partial read. It must go through `publishable`
+and is dropped as `Absence::NotDerived`.** `NotDerived` is kept for that case, with this reason in
+its doc comment. No current response builds such a value from a partial read, and
+`ledger::tests::an_incomplete_derivation_drops_the_value_and_names_the_budget` pins the gate. The
+fields: `SymbolsResult.lower_bound` (the rows on the page and their `imported_by` lists),
+`GraphTotals.lower_bound` (symbol level only, also set when the importer lookup was cut; the repo,
+module and file totals count every edge since H2) and `DeadCode.lower_bound` (tiers `a` and `b`
+and the excluded list; tier `c` and `unclassified` are exact, because tier `c` is decided without
+reading the file). The `derivation budget` note now reads "a count here covers only the files that
+were read, so it is a lower bound and says so (lower_bound: true); a value that is not a count is
+absent with a reason rather than computed from the part that was." The diagram's INCOMPLETE and
+`NotDerived` boxes were redrawn to this rule.
 
 ### Recorded decision: version the scan memo (migration 0005)
 
@@ -2129,6 +2197,90 @@ release run with a concurrent full pass and a concurrent view request (L3) has n
 - The SSH tunnel to the UI. `engram ui --print` prints the `ssh -N -L` line; it was not run for
   the user guide, because no sshd was listening on the machine that produced the examples.
 
+### What the review fixes changed
+
+Eleven findings were fixed on branch `fix/review-findings`, based on `c5b9080`, one commit per
+finding plus follow-ups: G5, G6, H1, H2, M5, M2, M1, M3, M4, G7 and M6, in that order. The suite
+went from 808 passed and 5 ignored to 844 passed and 6 ignored (the new ignored test is the
+20 000-file H2 perf test), clippy is clean at `-D warnings`, the schema stays at version 5 and no
+dependency was added. Three of the fixes changed a rule rather than a code path, and are recorded
+here.
+
+**An intent restore with no paths refuses (G5, `5abd3a6`).** `effective_filter` treated "no paths"
+as "no scope", and no scope meant the whole worktree, so `restore <intent>` on an intent that
+recorded nothing planned to delete every file created after its snapshot (§13, "Correction (G5)").
+It now returns `Refused` for both `restore <intent>` and `restore --before <intent>` when the intent
+recorded no file changes and no `--paths` was given. The `--before` form used to print "Nothing to
+restore"; it refuses the same way, so the two forms agree. The check runs before the pre-restore
+capture, so a refused plan writes no snapshot. `--paths` still replaces the scope, and
+`restore <snapshot>` is unchanged. Every surface goes through `effective_filter`: the CLI exits 1,
+`/api/plan` and `/api/restore` answer 409, `engram_restore` over MCP returns a JSON-RPC error, and
+the web UI's restore dialog shows the error. Re-run on a fresh scratch repository: an intent begun
+and ended over MCP with no edits, then `LATER.txt` written by hand:
+
+```text
+$ engram restore 01M5SX26TP1AJMA7F16ZPPZZ46 --yes
+engram: intent 01M5SX26TP1AJMA7F16ZPPZZ46 recorded no file changes, so a restore scoped to it has no paths and nothing was changed. To make the whole working tree match a snapshot, run `engram restore 01M5SX26THP47Y1Z895PDMRYK8`; it deletes files created after that snapshot.
+[exit 1]
+$ cat LATER.txt
+written after the intent closed
+[exit 0]
+```
+
+The snapshot the message names is the intent's before-snapshot. Test:
+`gap_features::an_intent_restore_with_no_recorded_paths_is_refused_and_deletes_nothing`, which
+fails on the old code with `LATER.txt` deleted.
+
+**A count from a partial read is a lower bound, and says so (G7).** Recorded in full as the
+correction (G7) under "the derivation ledger", above. In short: a count is published with
+`lower_bound: true` and "at least N … — a lower bound" on the same line; a value that is not a
+count is dropped as `Absence::NotDerived`. Two follow-ups came from checking the output rather than
+the code: tier `c` was at first labelled "at least" although it is decided without reading the
+file (`94926e9`), and the budget note still said every number from a partial read was absent, the
+opposite of the rule (`61a03b1`).
+
+**A parameter that cannot change the answer is rejected, not ignored (M4, `50d40e6`).** `--window`
+on `health --dead-code`, `--limit` on `health --trend` and `--depth` off the file level were
+accepted and had no effect, so a user could believe they had narrowed or widened an answer they
+had not. The views design gives `window` to the history walk, and dead code walks none; trend is
+always twelve weekly buckets, so a row limit cannot apply; and `depth` bounds a walk out from a
+start node, which only the file level with a `file:` or `sym:` focus has. So each is refused where
+it cannot apply, by three checks in `crates/engramd/src/engine.rs` next to `parse_lens`
+(`check_window`, `check_limit`, `graph_depth`). Because they sit in the engine, the CLI, RPC and
+HTTP give the same sentence; HTTP answers 400. The JSON stops echoing a value nothing used:
+`limit_applied` is `null` on trend, and `depth` is `null` wherever no walk happens. The web UI hides
+the window control on Dead-code and the limit control on Trend, and sends `depth` only where it
+applies. The sentences:
+
+```text
+$ engram health --dead-code --window 7
+engram: window applies to hotspots, ownership and trend, which walk git history; dead_code walks none
+[exit 1]
+$ engram health --trend --limit 3
+engram: limit does not apply to trend, which always returns 12 weekly buckets
+[exit 1]
+$ engram graph --level repo --depth 3
+engram: depth 3 applies only at the file level with a file: or sym: focus, where it bounds the walk out from that file
+[exit 1]
+```
+
+`--lens` with `--format dot|mermaid` (N2) is still accepted and has no effect; it was out of scope.
+
+The other eight, each recorded where its defect was described:
+
+- **G6** (`acb970b`): an agent's own MCP restore is recorded as `mcp` and leaves no notice (§9).
+- **H1** (`13503b3`), **H2** (`85b4263`), **M1** (`9743ba8`), **M2** (`2adcfca`), **M3**
+  (`bc029c6`), **M6** (`dbabd01`): marked fixed in the list under "the derivation ledger", above.
+- **M5** (`ae7ac13`): `architecture map --scope communities --format dot|mermaid` draws one node per
+  community and one undirected edge per pair, labelled with the number of file edges it stands for.
+  JSON gains `scope`.
+
+Not seen live: the H2 CLI line ("import edges drawn from the first 20000 (limit reached); totals
+count all of them"). The 40 000-edge corpus is built only by the ignored perf test, which asserts
+the JSON (`edges_at_level` 40 020, `edges_truncated` true); the CLI line is covered by a render
+unit test. The dead-code "at least" line has not been seen on a real budget-stopped page either,
+because the dead-code file budget equals the page size, so only the 1 200 ms clock can stop it.
+
 ## 14. Recorded decisions
 
 | # | Decision | Rationale |
@@ -2235,7 +2387,7 @@ Added with the views (§13b):
 
 | Risk | Mitigation | Residual |
 |---|---|---|
-| A view publishes a confident number the ledger never saw | `views::ledger::publishable` as the single gate; `—` for absences; notes that name each blind spot | **Open:** H1, H2, M1 and M2 (review of `801bc5f`) each publish a wrong or unmeasured answer as complete. Listed in README's Known gaps |
+| A view publishes a confident number the ledger never saw | `views::ledger::publishable` as the single gate; `—` for absences; notes that name each blind spot | ~~**Open:** H1, H2, M1 and M2 (review of `801bc5f`) each publish a wrong or unmeasured answer as complete.~~ Fixed on branch `fix/review-findings` (§13b, "What the review fixes changed"). **Open:** L1 (the graph's symbol level cannot page past 1 000 files) and L2 (`dependents` printed as firm while the import graph is incomplete). Listed in README's Known gaps |
 | The zero-default grep guard is the only enforcement of "never zero-filled" | `no_number_under_views_is_defaulted_to_zero` and the file-list guard beside it | It covers three spellings in seven files and runs only under a local `cargo test`; this repository has no CI |
 | `restore <intent>` silently becomes `restore --before <intent>` | The plan names the target snapshot, and `engram show` names the before-snapshot | After `gc` drops an intent's burst snapshot, nothing in the output says the target changed (§13) |
 
@@ -2343,7 +2495,9 @@ Added with the views (§13b):
   upgrade (migration 0005) and `engramd`'s ignored argv. A third, the symbol index publishing
   "1 000 of 1 000, complete" after dropping 101 files, was found by the large-corpus verification
   and fixed in `801bc5f`. The code review of `801bc5f` returned NEEDS_CHANGES (2 HIGH, 6 MEDIUM),
-  and none of its findings is fixed yet.
+  and none of its findings is fixed yet. *Superseded:* all eight, with G5–G7, are fixed on branch
+  `fix/review-findings` (`5abd3a6`..`6e21258`, §13b "What the review fixes changed"); 844 tests
+  passing, 6 ignored.
 - [ ] **7. Use it for a week** before writing a single line of UI. This is the step the whole
   phase exists to reach. **Still not done**, and two things have now been built ahead of it — the
   web UI (§13a) and blast radius (§6). Each makes the eventual answer more expensive to act on,

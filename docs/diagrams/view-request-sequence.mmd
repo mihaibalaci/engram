@@ -18,6 +18,9 @@ sequenceDiagram
         C->>T: HTTP GET /api/arch/*, /api/health or /api/graph on 127.0.0.1, one thread per connection
     end
     T->>V: Engine::dispatch(Call)
+    alt --window on dead code, --limit on trend, or --depth anywhere but a file level with a file: or sym: focus
+        V-->>C: refused by Engine::dispatch before anything is read, naming where the parameter applies (HTTP 400)
+    end
     V->>S: newest snapshot row, scan rows, stale-scan count
     alt no snapshot captured yet
         V-->>C: refused: run engram checkpoint
@@ -33,6 +36,7 @@ sequenceDiagram
     V->>V: views::ledger: Derivation settles complete or incomplete
     V-->>T: answer + Derivation + honesty notes + coverage
     T-->>C: one response, rendered by either surface
+    Note over C: a Code Health or Architecture tab drops a response that arrives after you moved on,<br/>and shows a missing field as a bug in Engram, never as an empty measurement
     C-->>U: measured, absent with a reason (—), or INCOMPLETE as a lower bound
 
     Note over V,G: computed inside this request: no cache, no derived table, no warm-up

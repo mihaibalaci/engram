@@ -29,12 +29,11 @@ sequenceDiagram
 
     Note over U,N: engram notices and the web UI only peek: they never spend a delivery
 
-    opt the agent restores through MCP itself (G6)
+    opt the agent restores through MCP itself
         A->>M: engram_restore, then the approved retry
-        M->>D: RestoreApply. The Call carries no requester
-        D->>D: recorded as requested_by = cli, so the requester != mcp check passes
-        D->>N: a notice IS recorded
+        M->>D: RestoreApply with requested_by = mcp
+        D->>D: recorded as requested_by = mcp, so no notice is recorded
         M-->>A: the restore result, with no notice attached
         A->>M: next tool call
-        M-->>A: "[engram] The user restored files …" about the agent's own restore
+        M-->>A: its result, with no notice about the agent's own restore
     end

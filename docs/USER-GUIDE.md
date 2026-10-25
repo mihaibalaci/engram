@@ -19,11 +19,22 @@ were used:
 Each run had its own `ENGRAM_STATE_DIR` under `/tmp`, so no real Engram index was opened.
 Relative times ("1m ago") and ids are the ones those runs printed.
 
+**Examples re-run for the review fixes.** Every example whose output changed on branch
+`fix/review-findings` was re-run with the debug binaries built from `6e21258` and replaced; each
+says "re-run at `6e21258`" where it is introduced. Those runs used a fresh copy of the scratch
+repository built by the script in §18 (same history, so the same rows, but without `AFTER.txt`
+from §6, so its coverage line says 9 files rather than 10), the same clone checked out at `801bc5f`,
+and four small repositories made for one example each: one whose intent recorded no paths (§5),
+one where an agent restores over MCP (§12), one with no commits and one with a broken
+`package.json` (§9), and one with 1 100 generated `.rs` files (§8, §10). Their ids and ages differ
+from the rest of the guide.
+
 Finding ids such as **H1** or **M4** refer to the code review of `801bc5f`, **G1–G4** to gaps
 found while writing this guide, and **G5–G7** to gaps found while checking its diagrams against
 the code. All of them are in
-[README, Known gaps](../README.md#known-gaps). The commands for one scenario at a time are in
-[`USE-CASES.md`](USE-CASES.md).
+[README, Known gaps](../README.md#known-gaps). G5–G7, H1, H2 and M1–M6 are fixed on branch
+`fix/review-findings`, and the sections below show the fixed behaviour; the others are open. The
+commands for one scenario at a time are in [`USE-CASES.md`](USE-CASES.md).
 
 ## Contents
 
@@ -405,10 +416,14 @@ graph TD
     START{"What do you want back?"}
 
     START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
-    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it;<br/>an intent with no recorded paths:<br/>the whole worktree (G5)"]
+    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
     START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
     START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
     UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
+
+    EMPTY["an intent that recorded no file changes:<br/>both intent forms refuse and change nothing,<br/>and name engram restore &lt;snapshot&gt; for the whole tree"]
+    BEFORE -.- EMPTY
+    AFTER -.- EMPTY
 
     PATHS["any of the three restores + --paths p --paths q<br/>exact paths, one per flag, replaces the scope;<br/>a glob matches no path"]
     BEFORE -.- PATHS
@@ -529,17 +544,44 @@ Restoring to snapshot 1C6CBEF9 would change 2 file(s):
 
 Compare the snapshot named in the first line of the plan with `restore to` in `engram show`.
 
-**Watch out (G5).** An intent that recorded no paths has no scope to restrict to, and
-`restore <intent>` then restores the **whole worktree**. On a second run of the scratch repository,
-an intent was begun and ended over MCP with no edits, and `LATER.txt` was written afterwards
-(transcript kept with the documentation work, outside the repository):
+### An intent that recorded no paths is refused
+
+An intent that recorded no file changes has no paths to scope a restore to. Both intent forms
+refuse it, with or without `--dry-run`, and change nothing (G5, fixed in `5abd3a6`). Before the
+fix, `restore <intent>` restored the **whole worktree** in that case and deleted files created after
+the intent's snapshot. Re-run at `6e21258`, on a fresh scratch repository: an intent begun and
+ended over MCP with no edits in between, then `LATER.txt` written by hand:
 
 ```text
-$ engram restore --before 01M5R6KFX8S9GAA6WJQKP73PG5 --dry-run
-Nothing to restore: the working tree already matches that snapshot.
+$ engram show 01M5SX26TP1AJMA7F16ZPPZZ46
+closed with no edits
+  id          01M5SX26TP1AJMA7F16ZPPZZ46
+  source      mcp
+  status      closed
+  started     21s ago
+  restore to  5PDMRYK8   (engram restore --before 6ZPPZZ46)
 [exit 0]
-$ engram restore 01M5R6KFX8S9GAA6WJQKP73PG5 --dry-run
-Restoring to snapshot RA2EEAVX would change 1 file(s):
+$ engram restore --before 01M5SX26TP1AJMA7F16ZPPZZ46 --dry-run
+engram: intent 01M5SX26TP1AJMA7F16ZPPZZ46 recorded no file changes, so a restore scoped to it has no paths and nothing was changed. To make the whole working tree match a snapshot, run `engram restore 01M5SX26THP47Y1Z895PDMRYK8`; it deletes files created after that snapshot.
+[exit 1]
+$ engram restore 01M5SX26TP1AJMA7F16ZPPZZ46 --dry-run
+engram: intent 01M5SX26TP1AJMA7F16ZPPZZ46 recorded no file changes, so a restore scoped to it has no paths and nothing was changed. To make the whole working tree match a snapshot, run `engram restore 01M5SX26THP47Y1Z895PDMRYK8`; it deletes files created after that snapshot.
+[exit 1]
+$ engram restore 01M5SX26TP1AJMA7F16ZPPZZ46 --yes
+engram: intent 01M5SX26TP1AJMA7F16ZPPZZ46 recorded no file changes, so a restore scoped to it has no paths and nothing was changed. To make the whole working tree match a snapshot, run `engram restore 01M5SX26THP47Y1Z895PDMRYK8`; it deletes files created after that snapshot.
+[exit 1]
+$ cat LATER.txt
+written after the intent closed
+[exit 0]
+```
+
+`engram show` has no file list for this intent, which is the sign. The id the refusal names is
+the intent's before-snapshot, and running it is a different operation: `restore <snapshot>` is
+whole-worktree, and its plan says it would delete `LATER.txt`:
+
+```text
+$ engram restore 01M5SX26THP47Y1Z895PDMRYK8 --dry-run
+Restoring to snapshot 5PDMRYK8 would change 1 file(s):
   0 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
 
   LATER.txt
@@ -548,7 +590,20 @@ Your branch, HEAD and staged changes are not touched. This is undoable.
 [exit 0]
 ```
 
-Check that `engram show <intent>` lists files before running `restore <intent>`.
+The other surfaces refuse with the same sentence. Over HTTP (`$TOKEN` is the token from
+`engram ui --print`, `PORT` its port), `/api/plan` answers 409, and so does `/api/restore`; over
+MCP, `engram_restore` returns a JSON-RPC error. `LATER.txt` was still there after both:
+
+```text
+# curl -s -w '\n%{http_code}\n' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"id":"01M5SX26TP1AJMA7F16ZPPZZ46"}' http://127.0.0.1:PORT/api/plan
+{"error":"intent 01M5SX26TP1AJMA7F16ZPPZZ46 recorded no file changes, so a restore scoped to it has no paths and nothing was changed. To make the whole working tree match a snapshot, run `engram restore 01M5SX26THP47Y1Z895PDMRYK8`; it deletes files created after that snapshot."}
+409
+$ printf '%s\n' '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{}}},"name":"engram_restore","arguments":{"id":"01M5SX26TP1AJMA7F16ZPPZZ46"}}}' | engram mcp
+{"error":{"code":-32010,"message":"intent 01M5SX26TP1AJMA7F16ZPPZZ46 recorded no file changes, so a restore scoped to it has no paths and nothing was changed. To make the whole working tree match a snapshot, run `engram restore 01M5SX26THP47Y1Z895PDMRYK8`; it deletes files created after that snapshot."},"id":9,"jsonrpc":"2.0"}
+[exit 0]
+```
+
+`/api/restore` was checked in the fixes' own browser run, not here.
 
 ### `--paths`: exact paths, one per flag
 
@@ -823,8 +878,9 @@ How one view request runs, inside its budget and with no cache, is drawn in
 [DESIGN-PHASE1 §13b, "on demand, under a stated budget"](DESIGN-PHASE1.md#recorded-decision-on-demand-under-a-stated-budget);
 what "complete", "incomplete" and `—` mean is drawn under
 ["the derivation ledger"](DESIGN-PHASE1.md#recorded-decision-the-derivation-ledger) in the same
-section. The first shows the intended design, which the findings marked in this guide depart
-from. The second shows current behaviour, apart from one box marked "design only" (G7).
+section. Both show current behaviour. A count built from a read the budget stopped is printed as
+"at least N … — a lower bound" on the same line as the number (G7, see
+[A page the budget stopped](#a-page-the-budget-stopped-counts-are-lower-bounds) below).
 
 ### `architecture map`: the import graph and its communities
 
@@ -944,16 +1000,37 @@ Coverage: 96 of 125 file(s) scanned for imports, from snapshot JAX79G74 taken 2m
 [exit 0]
 ```
 
-The communities are a visual grouping from label propagation, not module boundaries. The graph
-formats draw the file scope only. With `--scope communities` they print an empty diagram (M5):
+The communities are a visual grouping from label propagation, not module boundaries. With
+`--scope communities`, the graph formats draw one node per community and one undirected edge per
+pair of communities, labelled with the number of file edges it stands for (M5, fixed in `ae7ac13`;
+before it, both formats printed an empty diagram). Re-run at `6e21258` on the clone:
 
 ```text
 $ engram architecture map --scope communities --format dot
-digraph arch_map {
-  rankdir=LR;
+graph arch_communities {
   node [shape=box];
+  c0 [label="crates/engram-cli/src (4 files)"];
+  c1 [label="crates (62 files)"];
+  c2 [label="crates (20 files)"];
+  c0 -- c1 [label="5"];
+  c1 -- c2 [label="24"];
 }
 [exit 0]
+$ engram architecture map --scope communities --format mermaid
+flowchart LR
+  c0["crates/engram-cli/src (4 files)"]
+  c1["crates (62 files)"]
+  c2["crates (20 files)"]
+  c0 --- |5| c1
+  c1 --- |24| c2
+[exit 0]
+```
+
+Both outputs render: the Mermaid one through mermaid-cli and the DOT one through Graphviz's
+`dot -Tsvg`, with the three community labels in the SVG. Without `--scope`, the formats draw the
+file scope:
+
+```text
 $ engram architecture map --format mermaid
 flowchart LR
   n0["src/cli.ts"]
@@ -1060,11 +1137,13 @@ Flags: `--kind runtime|dev|build|optional|peer`, `--manifest <path>`, `--format 
 
 ### `architecture symbols`: declarations, and who names them
 
-For one file, the answer is right. Here `src/models.ts`, and `client.rs` on the clone:
+For one file: `src/models.ts`, and `client.rs` on the clone. Re-run at `6e21258`, which added the
+`declarations` line (G7):
 
 ```text
 $ engram architecture symbols --file src/models.ts
 Declarations, and the files whose import statements name each one.
+  declarations     2 on this page
   limit            500
 
   class          1  User   (src/models.ts)
@@ -1076,69 +1155,80 @@ Derivation: 1 of 1 file(s) this answer needed were read. Complete.
 
 [… 6 lines cut: the honesty notes]
 
-Coverage: 5 of 10 file(s) scanned for imports, from snapshot CRCRC3CA taken 2m ago.
-  no import scanner for: gitignore (1 of 1 file(s)), json (1 of 1 file(s)), md (1 of 1 file(s)), txt (2 of 2 file(s))
+Coverage: 5 of 9 file(s) scanned for imports, from snapshot NK87CAY2 taken 1m ago.
+  no import scanner for: gitignore (1 of 1 file(s)), json (1 of 1 file(s)), md (1 of 1 file(s)), txt (1 of 1 file(s))
 [exit 0]
 $ engram architecture symbols --file crates/engram-cli/src/client.rs
 Declarations, and the files whose import statements name each one.
+  declarations     8 on this page
   limit            500
 
   struct        11  Client   (crates/engram-cli/src/client.rs)
                     named by: crates/engram-cli/src/main.rs, crates/engram-cli/src/mcp_backend.rs
   enum          17  ClientError   (crates/engram-cli/src/client.rs)
                     named by: crates/engram-cli/src/main.rs, crates/engram-cli/src/mcp_backend.rs
-[… 17 lines cut]
-Coverage: 96 of 125 file(s) scanned for imports, from snapshot JAX79G74 taken 2m ago.
+[… 22 lines cut]
+Coverage: 96 of 125 file(s) scanned for imports, from snapshot 6EMXDGH2 taken 43s ago.
   no import scanner for: css (1 of 1 file(s)), gitignore (1 of 1 file(s)), html (1 of 1 file(s)), lock (1 of 1 file(s)), md (3 of 3 file(s)), mmd (5 of 5 file(s)), sql (6 of 6 file(s)), toml (11 of 11 file(s))
 [exit 0]
 ```
 
-**Watch out (H1).** "named by" leaves out every importer that is itself inside the request's file
-scope. The scope is every scanned file matching `--file`, or every scanned file when there is no
-`--file`. So a directory, a `--symbol` or a `--kind` query reports nobody for names that files in
-the tree import, and still says `Complete`:
+A directory, a `--symbol` or a `--kind` query names importers too, including files on the same
+page (H1, fixed in `13503b3`). Before the fix, "named by" left out every importer inside the
+request's own file scope, so the query below printed "no import statement in this tree" under all
+five names and still said `Complete`. Re-run at `6e21258`:
 
 ```text
 $ engram architecture symbols --file src/
 Declarations, and the files whose import statements name each one.
+  declarations     5 on this page
   limit            500
 
   function       2  handle   (src/handler.ts)
-                    named by: no import statement in this tree
+                    named by: src/cli.ts
   function       1  oldThing   (src/legacy.ts)
                     named by: no import statement in this tree
   class          1  User   (src/models.ts)
-                    named by: no import statement in this tree
+                    named by: src/handler.ts
   function       2  makeUser   (src/models.ts)
-                    named by: no import statement in this tree
+                    named by: src/cli.ts, src/report.ts
   function       2  report   (src/report.ts)
-                    named by: no import statement in this tree
+                    named by: src/cli.ts
 
 Derivation: 5 of 5 file(s) this answer needed were read. Complete.
 
 [… 6 lines cut: the honesty notes]
 
-Coverage: 5 of 10 file(s) scanned for imports, from snapshot CRCRC3CA taken 2m ago.
-  no import scanner for: gitignore (1 of 1 file(s)), json (1 of 1 file(s)), md (1 of 1 file(s)), txt (2 of 2 file(s))
+Coverage: 5 of 9 file(s) scanned for imports, from snapshot NK87CAY2 taken 1m ago.
+  no import scanner for: gitignore (1 of 1 file(s)), json (1 of 1 file(s)), md (1 of 1 file(s)), txt (1 of 1 file(s))
 [exit 0]
 $ engram architecture symbols --symbol Client
 Declarations, and the files whose import statements name each one.
+  declarations     1 on this page
   limit            500
 
   struct        11  Client   (crates/engram-cli/src/client.rs)
-                    named by: no import statement in this tree
+                    named by: crates/engram-cli/src/main.rs, crates/engram-cli/src/mcp_backend.rs
 
 Derivation: 96 of 96 file(s) this answer needed were read. Complete.
 
 [… 6 lines cut: the honesty notes]
 
-Coverage: 96 of 125 file(s) scanned for imports, from snapshot JAX79G74 taken 2m ago.
+Coverage: 96 of 125 file(s) scanned for imports, from snapshot 6EMXDGH2 taken 43s ago.
   no import scanner for: css (1 of 1 file(s)), gitignore (1 of 1 file(s)), html (1 of 1 file(s)), lock (1 of 1 file(s)), md (3 of 3 file(s)), mmd (5 of 5 file(s)), sql (6 of 6 file(s)), toml (11 of 11 file(s))
 [exit 0]
 ```
 
-Compare with the `client.rs` answer above, where `Client` is named by `main.rs` and
-`mcp_backend.rs`. To find who names a symbol, pass the exact file that declares it to `--file`.
+`oldThing` is the one name nothing imports, which is also why `health --dead-code` lists
+`src/legacy.ts` as a tier `a` candidate (§9).
+
+The importers come from one lookup of at most 5 000 import edges into the page's files. When the
+lookup stops at that limit, the header gains the line
+`importers        looked up from the first 5000 import edges into this page (limit reached); later files may have more`,
+and each row past the cut reads `named by: could not tell — the importer lookup stopped at its limit of 5000 edges before finishing this file`
+(or, when some importers were found, ends `… so this list is a lower bound`). No repository used
+for this guide has that many edges into one page, so those lines were not reproduced here; they
+are pinned by `render::tests::a_cut_importer_lookup_never_reads_as_nobody_names_it`.
 
 **Watch out (N8).** "Derivation: 0 of 0 file(s) this answer needed were read. Complete." does not
 tell two empties apart. A `--file` filter that matches only files in a language with no scanner
@@ -1159,6 +1249,67 @@ Graph formats apply to `architecture map`, `architecture coupling`, `health --ho
 
 Flags: `--kind <kind>`, `--file <substring>`, `--symbol <exact name>`, `--limit N` (default 500,
 maximum 5 000), `--cursor C`, `--format text`.
+
+### A page the budget stopped: counts are lower bounds
+
+A request reads at most 1 000 files and spends at most 1 200 ms reading them. When that budget
+stops it, the answer publishes what it read, and every count built from that read says on its own
+line that it is a lower bound (G7, decided in `c0e3958`): "at least N … — a lower bound: this
+answer did not read every file it needed". The JSON carries `lower_bound: true` beside the count.
+Re-run at `6e21258` on a generated repository of 1 100 `.rs` files, one function each. The whole
+tree is refused first, then a `--file` filter that matches all 1 100 files is read until the budget
+stops:
+
+```text
+$ engram architecture symbols
+engram: this tree has 1100 files in scanned languages, which is more than one request reads (1000); narrow it with `file` or `symbol`
+[exit 1]
+$ engram architecture symbols --file src/ --limit 5000
+Declarations, and the files whose import statements name each one.
+  declarations     at least 1000 on this page — a lower bound: this answer did not read every file it needed
+  limit            5000
+
+  function       1  f0000   (src/m0000.rs)
+                    named by: no import statement in this tree
+  function       1  f0001   (src/m0001.rs)
+                    named by: no import statement in this tree
+[… 116 lines cut]
+  ... and 940 more on this page
+
+Derivation: 1000 of 1100 file(s) this answer needed were read. INCOMPLETE, so every count above is a lower bound.
+  100 file(s) were not read: the budget of 1000 file(s) and 1200 ms stopped first.
+  Narrow the request — with --file, --symbol or --focus — to finish it.
+
+[… 6 lines cut: the honesty notes]
+derivation budget
+  from        1000 of 1100 files were read under a per-request budget of 1000
+  cannot see  a count here covers only the files that were read, so it is a lower bound and says so (lower_bound: true); a value that is not a count is absent with a reason rather than computed from the part that was.
+
+Coverage: 1100 of 1100 file(s) scanned for imports, from snapshot ZMKW3NTK taken 17m ago.
+
+-- more: engram architecture symbols --file src/ --limit 5000 --cursor 'src/m0999.rsf0999'
+[exit 0]
+```
+
+The `-- more:` line resumes after the last file read. The graph's symbol level does the same with
+its totals, on the same repository:
+
+```text
+$ engram graph --level symbol --focus mod:src --limit 5
+Knowledge graph — the symbol level.
+  focus            mod:src
+  this page        5 node(s), 0 edge(s)
+  repository       at least 2000 node(s), 1000 edge(s) at this level — a lower bound: this answer did not read every file it needed
+  limit            5
+[… 28 lines cut]
+-- more: engram graph --level symbol --focus mod:src --limit 5 --cursor file:src/m0004.rs
+[exit 0]
+```
+
+Dead code labels its tier `a` and `b` counts and its excluded list the same way
+(`counted by tier  a: at least N · …` and `Excluded as entry points (at least N — a lower bound: …)`).
+Its file budget equals the page size, so only the 1 200 ms clock can stop it; that was not
+reproduced for this guide.
 
 ## 9. Code Health
 
@@ -1247,7 +1398,7 @@ order of the rows.
 [exit 0]
 ```
 
-On the clone, top ten by the default ranking:
+On the clone, top ten by the default ranking. Re-run at `6e21258`:
 
 ```text
 $ engram health --limit 10
@@ -1255,29 +1406,42 @@ Hotspots — ranked by churn × dependents × co-change fan-out, over the factor
 were measured for each file.
   limit            10
   weights          churn 30% · dependents 25% · co-change fan-out 15% · fix history 20% · ownership 10%
-  normalised by    11 commit(s) · 30 dependents · 0 fan-out · 3 fix(es) · 100% top author
+  normalised by    11 commit(s) · 30 dependents · — fan-out · 3 fix(es) · 100% top author
 
     #     rank  score  churn  depts  fanout  bursts  fixes  top%  path
-    1    130.0     50      9     12       0       —      1   100  crates/engram-rpc/src/lib.rs
-    2    120.0     67     11      9       0       —      3   100  crates/engramd/src/engine.rs
-    3     96.0     37      7     11       0       —      0   100  crates/engram-git/src/lib.rs
-    4     93.0     40      2     30       0       —      0   100  crates/engram-core/src/lib.rs
-    5     64.0     41      7      7       0       —      1   100  crates/engram-store/src/lib.rs
-    6     48.0     42      5      7       0       —      2   100  crates/engramd/src/repo.rs
-    7     30.0     22      2      9       0       —      0   100  crates/engram-git/src/testing.rs
-    8     24.0     37      7      2       0       —      1   100  crates/engramd/src/http.rs
-    9     22.0     20      1     10       0       —      0   100  crates/engram-git/src/snapshot.rs
-   10     22.0     20      1     10       0       —      0   100  crates/engram-store/src/error.rs
-[… 19 lines cut]
+    1    130.0     59      9     12       —       —      1   100  crates/engram-rpc/src/lib.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+    2    120.0     79     11      9       —       —      3   100  crates/engramd/src/engine.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+    3     96.0     44      7     11       —       —      0   100  crates/engram-git/src/lib.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+    4     93.0     47      2     30       —       —      0   100  crates/engram-core/src/lib.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+    5     64.0     48      7      7       —       —      1   100  crates/engram-store/src/lib.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+    6     48.0     49      5      7       —       —      2   100  crates/engramd/src/repo.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+    7     30.0     26      2      9       —       —      0   100  crates/engram-git/src/testing.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+    8     24.0     43      7      2       —       —      1   100  crates/engramd/src/http.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+    9     22.0     24      1     10       —       —      0   100  crates/engram-git/src/snapshot.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+   10     22.0     24      1     10       —       —      0   100  crates/engram-store/src/error.rs
+       score over 85% of the weights; unmeasured here: cochange_fanout
+[… 36 lines cut]
 [exit 0]
 ```
 
-Two things in that output are wrong in ways the review recorded. `fanout` is 0 on every row while
-`bursts` is `—`: a clone Engram has just attached has no bursts, so co-change fan-out was not
-measured, yet it prints as 0 and the notes (cut here) say it was "measured for every file … and
-identical" (M2). And "Engram has observed no burst here" is printed by the ownership and trend
-dimensions even where bursts exist (G4); compare the scratch repository's hotspots output above,
-which says when the first burst was seen.
+A clone Engram has just attached has no bursts, so co-change fan-out is not measured: it prints `—`
+in every row and on the "normalised by" line, and each score says it is over the 85% of the weights
+that were measured (M2, fixed in `2adcfca`). Before the fix, fan-out printed 0 on every row and the
+notes called it "measured for every file … and identical". Leaving fan-out out of the score also
+changes the scores (`crates/engram-rpc/src/lib.rs` scored 50 with fan-out counted as 0, and scores
+59 now); the rank column is unchanged. Still open: "Engram has
+observed no burst here" is printed by the ownership and trend dimensions even where bursts exist
+(G4); compare the scratch repository's hotspots output above, which says when the first burst was
+seen.
 
 The graph formats print one node per row and no edges, and `--lens` changes nothing in them (N2):
 
@@ -1405,19 +1569,48 @@ are excluded. Every row is a candidate for a person to judge, never a conclusion
 The four `ui/*.js` files are loaded at run time by `index.html`, which creates a `<script>`
 element for each (`loadAsset`). No import scanner sees that: a real example of why every row is a candidate and never a verdict.
 
-**Watch out (M3).** A manifest that cannot be read or parsed is skipped without a word, and the
-entry points it declares lose their exclusion. `architecture deps` reports such manifests as
-unparsable. **M4:** `--window` is accepted and ignored here:
+**A manifest that could not be read or parsed keeps every candidate out of tier `a`** (M3, fixed
+in `bc029c6`). An entry point declared only in such a manifest cannot be excluded, so before the
+fix it could reach tier `a`. Now the answer lists each failure, and while any manifest failed,
+every candidate is at most tier `b`, with that reason. Re-run at `6e21258` on a three-file
+repository whose `package.json` is cut off after `{"bin": {"t": "tool.js"`:
 
 ```text
-$ engram health --dead-code --window 7
+$ engram health --dead-code
 Dead-code candidates — files with no inbound import edge, once known entry points
 are excluded. Every row is a candidate for a person to judge, never a conclusion.
   limit            50
-  counted by tier  a: 1 · c: 5
+  counted by tier  b: 2 · c: 1
+  manifests        1 could not be read or parsed, so no candidate is tier a:
+    package.json (no line reported) — expected , or } at byte 23
 
-[… 33 lines cut]
+  tier b   lib.js
+           a manifest in this tree could not be read or parsed, so an entry point it declares may not have been excluded
+  tier b   tool.js
+           a manifest in this tree could not be read or parsed, so an entry point it declares may not have been excluded
+  tier c   package.json
+           never scanned, so there is no basis for a finding: Engram has no import scanner for this file type
+
+[… 18 lines cut: the History line, the dimension lists, the derivation and two notes]
+entry points
+  from        the manifests in this tree, of which 1 could not be read or parsed
+  cannot see  an entry point a failed manifest declares was not excluded, so every candidate is at most tier b while any manifest failed; the failures are listed in manifest_failures.
+
+Coverage: 2 of 3 file(s) scanned for imports, from snapshot WECBCXNS taken just now.
+  no import scanner for: json (1 of 1 file(s))
 [exit 0]
+```
+
+`architecture deps` lists the same failure under its `manifests` line. Without the fix,
+`tool.js` here would be tier `a`, although the broken manifest declares it as a `bin`.
+
+`--window` is refused here, because dead code walks no history (M4, fixed in `50d40e6`; it used
+to be accepted and ignored). Re-run at `6e21258` on the scratch repository:
+
+```text
+$ engram health --dead-code --window 7
+engram: window applies to hotspots, ownership and trend, which walk git history; dead_code walks none
+[exit 1]
 ```
 
 ### Trend
@@ -1446,63 +1639,75 @@ Trend — 12 bucket(s) of 7 day(s), oldest first.
 ```
 
 Churn and fix history bucketed by week from git; dependents and co-change cannot be back-dated
-and are absent. **M4:** `--limit` is ignored, and the answer is always twelve weeks:
+and are absent. `--limit` is refused, because the answer is always twelve weekly buckets (M4,
+fixed in `50d40e6`; it used to be accepted and ignored). Re-run at `6e21258`:
 
 ```text
 $ engram health --trend --limit 3
-Trend — 12 bucket(s) of 7 day(s), oldest first.
-  commits          6 examined, against a cap of 2000
-
-     starting  commits  fixes  files  bulk excluded
-      84d ago        0      0      0               0
-      77d ago        0      0      0               0
-      70d ago        0      0      0               0
-      63d ago        0      0      0               0
-      56d ago        0      0      0               0
-      49d ago        0      0      0               0
-      42d ago        0      0      0               0
-      35d ago        0      0      0               0
-      28d ago        0      0      0               0
-      21d ago        0      0      0               0
-      14d ago        0      0      0               0
-       7d ago        6      2      8               0
-[… 18 lines cut]
-[exit 0]
+engram: limit does not apply to trend, which always returns 12 weekly buckets
+[exit 1]
 ```
 
-**Watch out (M1, M2).** On a repository with no commits, history is not measured, and the output
-says so and prints zeros anyway. From a synthetic repository with an unborn branch:
+**No usable history is reported as not measured** (M1 and M2, fixed in `9743ba8` and `2adcfca`).
+On a repository with no commits, trend and ownership say "not measured" and why, and print no
+weeks and no table. Before the fix, trend printed twelve zero-commit weeks and ownership called
+its empty answer "a measurement". Re-run at `6e21258` on a repository with an unborn branch and
+two TypeScript files:
 
 ```text
 $ engram health --trend
-Trend — 12 bucket(s) of 7 day(s), oldest first.
-  commits          0 examined, against a cap of 2000
+Trend: not measured — no commits on HEAD. There is no history to bucket, so no weeks are shown.
 
-     starting  commits  fixes  files  bulk excluded
-      84d ago        0      0      0               0
-      77d ago        0      0      0               0
-      70d ago        0      0      0               0
-      63d ago        0      0      0               0
-      56d ago        0      0      0               0
-      49d ago        0      0      0               0
-      42d ago        0      0      0               0
-      35d ago        0      0      0               0
-      28d ago        0      0      0               0
-      21d ago        0      0      0               0
-      14d ago        0      0      0               0
-       7d ago        0      0      0               0
+History: not measured — no commits on HEAD
 
-[… 15 lines cut]
+[… 14 lines cut: the dimension lists and two notes]
+churn
+  from        git commit metadata, which could not be read
+  cannot see  no commits on HEAD. The history dimensions are absent rather than zero, and the Engram burst count is shown as its own signal.
+
+Coverage: 2 of 2 file(s) scanned for imports, from snapshot ZDMB83SV taken 1m ago.
 [exit 0]
 $ engram health --ownership
-Ownership — the author distribution of each file's commits. A distribution, not a
-judgement about who understands the code.
-  limit            50
+Ownership: not measured — no commits on HEAD.
 
-No files with attributable commits. This answer read everything it needed, so that is a measurement.
-[… 16 lines cut]
+History: not measured — no commits on HEAD
+
+[… 11 lines cut: the dimension lists and a note]
+churn
+  from        git commit metadata, which could not be read
+  cannot see  no commits on HEAD. The history dimensions are absent rather than zero, and the Engram burst count is shown as its own signal.
+
+Coverage: 2 of 2 file(s) scanned for imports, from snapshot ZDMB83SV taken 1m ago.
 [exit 0]
 ```
+
+Hotspots keep the one dimension that was measured, dependents, and print `—` for the rest,
+including on the "normalised by" line. No dimension is called uniform:
+
+```text
+$ engram health
+Hotspots — ranked by churn × dependents × co-change fan-out, over the factors that
+were measured for each file.
+  limit            50
+  weights          churn 30% · dependents 25% · co-change fan-out 15% · fix history 20% · ownership 10%
+  normalised by    — commit(s) · 1 dependents · — fan-out · — fix(es) · —% top author
+
+    #     rank  score  churn  depts  fanout  bursts  fixes  top%  path
+    1      2.0    100      —      1       —       —      —     —  src/b.ts
+       score over 25% of the weights; unmeasured here: churn, cochange_fanout, fix_history, ownership
+    2      1.0      0      —      0       —       —      —     —  src/a.ts
+       score over 25% of the weights; unmeasured here: churn, cochange_fanout, fix_history, ownership
+  — is not measured in this answer, never zero; each absence has its reason above.
+
+History: not measured — no commits on HEAD
+
+[… 32 lines cut: the dimension lists, the derivation and the notes]
+Coverage: 2 of 2 file(s) scanned for imports, from snapshot ZDMB83SV taken 1m ago.
+[exit 0]
+```
+
+In the JSON, `trend`, `ownership` and `history` are `null` and `history_unmeasured_reason` says
+why; on trend, `limit_applied` is `null` too.
 
 ### Refusals
 
@@ -1584,7 +1789,9 @@ Coverage: 96 of 125 file(s) scanned for imports, from snapshot JAX79G74 taken 3m
 [exit 0]
 ```
 
-`--focus` scopes to one node and its neighbourhood. The symbol level needs one:
+`--focus` scopes to one node and its neighbourhood. The symbol level needs one. Re-run at
+`6e21258`, where the focus line no longer prints a hop count at this level, because `--depth`
+does not apply here (M4):
 
 ```text
 $ engram graph --level symbol
@@ -1592,7 +1799,7 @@ engram: the symbol level needs a focus: pass `focus` with a file or module id �
 [exit 1]
 $ engram graph --level symbol --focus file:src/models.ts
 Knowledge graph — the symbol level.
-  focus            file:src/models.ts, 1 hop(s) out
+  focus            file:src/models.ts
   this page        6 node(s), 5 edge(s)
   repository       6 node(s), 5 edge(s) at this level
   limit            2000
@@ -1618,31 +1825,32 @@ Derivation: 1 of 1 file(s) this answer needed were read. Complete.
 
 [… 9 lines cut: the honesty notes]
 
-Coverage: 5 of 10 file(s) scanned for imports, from snapshot CRCRC3CA taken 2m ago.
-  no import scanner for: gitignore (1 of 1 file(s)), json (1 of 1 file(s)), md (1 of 1 file(s)), txt (2 of 2 file(s))
+Coverage: 5 of 9 file(s) scanned for imports, from snapshot NK87CAY2 taken 1m ago.
+  no import scanner for: gitignore (1 of 1 file(s)), json (1 of 1 file(s)), md (1 of 1 file(s)), txt (1 of 1 file(s))
 [exit 0]
 ```
 
-Unlike `architecture symbols` (H1), the symbol level does show `cli.ts`, `handler.ts` and
-`report.ts` importing names from `models.ts`, because it builds those edges from the import table
-directly. A page cut by `--limit` prints the `-- more:` line to copy:
+The symbol level shows `cli.ts`, `handler.ts` and `report.ts` importing names from `models.ts`.
+Since the H1 fix, `architecture symbols --file src/` names the same importers (§8). A page cut by
+`--limit` prints the `-- more:` line to copy (re-run at `6e21258` on the clone):
 
 ```text
 $ engram graph --level symbol --focus file:crates/engramd/src/http.rs --limit 10
 Knowledge graph — the symbol level.
-  focus            file:crates/engramd/src/http.rs, 1 hop(s) out
+  focus            file:crates/engramd/src/http.rs
   this page        10 node(s), 9 edge(s)
   repository       25 node(s), 24 edge(s) at this level
   limit            10
-
-[… 31 lines cut]
+[… 40 lines cut]
 
 -- more: engram graph --level symbol --focus file:crates/engramd/src/http.rs --limit 10 --cursor 'sym:crates/engramd/src/http.rs#check_origin'
 [exit 0]
 ```
 
-`--depth` is hops out from the focus, and takes effect only at `--level file` with a `file:` or
-`sym:` focus (M4). Elsewhere it is accepted and ignored:
+`--depth` is hops out from the focus, and applies only at `--level file` with a `file:` or `sym:`
+focus, the one place a walk out from a start node happens. Anywhere else it is refused (M4, fixed
+in `50d40e6`; it used to be accepted and ignored), and the JSON's `depth` is `null` where no walk
+happens. Re-run at `6e21258`:
 
 ```text
 $ engram graph --level file --focus file:src/models.ts --depth 2
@@ -1672,15 +1880,18 @@ was derived, which is the honest statement rather than a ledger of zeros.
 
 [… 6 lines cut: the honesty notes]
 
-Coverage: 5 of 10 file(s) scanned for imports, from snapshot CRCRC3CA taken 2m ago.
-  no import scanner for: gitignore (1 of 1 file(s)), json (1 of 1 file(s)), md (1 of 1 file(s)), txt (2 of 2 file(s))
+Coverage: 5 of 9 file(s) scanned for imports, from snapshot NK87CAY2 taken 1m ago.
+  no import scanner for: gitignore (1 of 1 file(s)), json (1 of 1 file(s)), md (1 of 1 file(s)), txt (1 of 1 file(s))
 [exit 0]
 $ engram graph --level repo --depth 3
-Knowledge graph — the repo level.
-  this page        7 node(s), 0 edge(s)
-  repository       7 node(s), 0 edge(s) at this level
-[… 19 lines cut]
-[exit 0]
+engram: depth 3 applies only at the file level with a file: or sym: focus, where it bounds the walk out from that file
+[exit 1]
+$ engram graph --level module --depth 2
+engram: depth 2 applies only at the file level with a file: or sym: focus, where it bounds the walk out from that file
+[exit 1]
+$ engram graph --level symbol --focus file:src/models.ts --depth 2
+engram: depth 2 applies only at the file level with a file: or sym: focus, where it bounds the walk out from that file
+[exit 1]
 ```
 
 ```text
@@ -1714,7 +1925,7 @@ request, and zooming only changes how the loaded level is drawn. Source:
 `LOD_REPO_BELOW` 0.25, `LOD_MODULE_BELOW` 0.90, `MAX_NODES_PER_FRAME` 2000, `MAX_EDGES_PER_FRAME`
 4000, `MAX_LABELS_PER_FRAME` 300, `LABEL_MIN_SCALE` 0.60, `LABEL_MIN_PX` 36; `depthForScale`,
 `drawSet`, `paint`, `descend`, `ascend`) and `crates/engramd/src/views/graph.rs` (`DEFAULT_LIMIT`,
-`MAX_LIMIT`, `MAP_MAX_EDGES`). `view-graph.js` also declares `LOD_FILE_BELOW = 3.00`, and nothing
+`MAX_LIMIT`, `MAP_MAX_EDGES`, `EDGES_INTO_LIMIT`, `cap_edges`). `view-graph.js` also declares `LOD_FILE_BELOW = 3.00`, and nothing
 reads it.
 
 ```mermaid
@@ -1732,7 +1943,7 @@ graph TD
         MOD -.->|"ascend"| REPO
     end
 
-    PAGE["one page from the daemon: up to 2 000 nodes by default, 5 000 at most;<br/>built from at most 20 000 import edges, and the cap is not reported (H2)"]
+    PAGE["one page from the daemon: up to 2 000 nodes by default, 5 000 at most;<br/>repo, module and file levels drawn from at most 20 000 import edges, totals counted from all of them;<br/>the symbol level from at most 5 000 edges into its files; reaching either cap is reported"]
     levels --> PAGE
 
     subgraph canvas["on the canvas, inside the loaded level: camera scale 0.05 to 8.0"]
@@ -1762,14 +1973,22 @@ graph TD
 ```
 
 Flags: `--level repo|module|file|symbol`, `--focus file:P|mod:P|sym:P#NAME`, `--depth N` (default 1,
-maximum 4), `--limit N` (default 2 000, maximum 5 000), `--cursor C`, `--format text|dot|mermaid`.
+maximum 4, file level with a `file:` or `sym:` focus only), `--limit N` (default 2 000, maximum
+5 000), `--cursor C`, `--format text|dot|mermaid`.
 
 Limits:
 
-- **H2.** At most 20 000 import edges are loaded, and the "repository … at this level" totals are
-  then counted from what was loaded, with no flag and no note. On a repository with more import
-  edges than that, the totals are a lower bound that does not say so; `architecture map` reports
-  the same cap.
+- **The edge cap is stated (H2, fixed in `85b4263`).** The repo, module and file levels draw from
+  at most 20 000 import edges, and the symbol level from at most 5 000 edges into its files. When a
+  cap is reached, the header gains the line
+  `import edges     drawn from the first 20000 (limit reached); totals count all of them` (at the
+  symbol level, `importers looked up from the first 5000 edges into these files (limit reached);
+  later files may have more`), and the JSON carries `edges_truncated: true` and
+  `edge_limit_applied`. The repository totals at the repo, module and file levels count every edge
+  even then; before the fix they were counted from the first 20 000 and did not say so. An edge
+  whose endpoint has left the tree is counted on a `stale edges` line. None of the repositories in
+  this guide reaches the cap; the fixes' 20 000-file perf test does (40 020 edges, `edges_truncated`
+  true), and a unit test pins the printed lines.
 - **L1.** The symbol level reads at most 1 000 files of its focus, always the first 1 000 in path
   order, and the cursor cannot reach the rest. Narrow `--focus` instead.
 
@@ -1853,8 +2072,12 @@ tab is opened or its Refresh button is pressed. The timeline underneath keeps re
 5 s. The tabs were not opened for this guide; their behaviour is from the views' verification
 record and the code.
 
-Limits: on the Code Health tab a slow answer can land under a different tab and render as an empty
-measurement (M6). The window and limit controls stay visible on tabs that ignore them (M4).
+Since the review fixes, the Code Health and Architecture tabs drop an answer that arrives after you
+have moved to another tab, and show a missing field as "a bug in Engram rather than an empty
+result" instead of an empty measurement (M6, fixed in `dbabd01`). The Code Health tab shows the
+window control only on Hotspots, Ownership and Trend, and the limit control only on Hotspots,
+Ownership and Dead code (M4). Both were checked in headless Chrome by the fixes' own verification,
+not for this guide. The Knowledge Graph tab has no such sequencing; M6 named the other two.
 
 ## 12. MCP for an agent
 
@@ -1905,7 +2128,7 @@ matters. `engram_restore` asks for human approval first; the approval is single-
 minutes, and is bound to the exact plan. That path was not exercised for the outputs in this guide.
 A later probe on the scratch repository drove it once (first call `input_required` with a
 `confirm_restore` request, then an accepted retry that applied one file), which is how G6 below
-was confirmed.
+was confirmed; the re-run after its fix is below.
 
 How the agent hears about a restore it did not make, and what happens with one it did make.
 Source: [`diagrams/mcp-notice-loop.mmd`](diagrams/mcp-notice-loop.mmd), drawn from `call_tool` and
@@ -1944,33 +2167,46 @@ sequenceDiagram
 
     Note over U,N: engram notices and the web UI only peek: they never spend a delivery
 
-    opt the agent restores through MCP itself (G6)
+    opt the agent restores through MCP itself
         A->>M: engram_restore, then the approved retry
-        M->>D: RestoreApply. The Call carries no requester
-        D->>D: recorded as requested_by = cli, so the requester != mcp check passes
-        D->>N: a notice IS recorded
+        M->>D: RestoreApply with requested_by = mcp
+        D->>D: recorded as requested_by = mcp, so no notice is recorded
         M-->>A: the restore result, with no notice attached
         A->>M: next tool call
-        M-->>A: "[engram] The user restored files …" about the agent's own restore
+        M-->>A: its result, with no notice about the agent's own restore
     end
 ```
 
-**Watch out (G6).** The design says a restore the agent itself requests over MCP records no
-notice. The daemon records every restore as requested by `cli`, so it does, and the agent's next
-call tells it "The user restored files". From the probe:
+**An agent's own restore leaves it no notice (G6, fixed in `acb970b`).** `engram mcp` sends
+`requested_by = mcp` with the restore, and the daemon records no notice for it. Before the fix
+every restore was recorded as `cli`, so the agent's next call told it "The user restored files"
+about its own restore. Re-run at `6e21258` on a fresh scratch repository: a small Python driver
+held one `engram mcp` process open (approvals live in that process's memory), began an intent,
+appended a line to `src/report.ts`, called `engram_restore` with `before: true`, accepted the
+`confirm_restore` request on the retry, then made one more tool call. The driver's printout,
+the first request's JSON cut at 300 characters:
+
+```text
+first call resultType: input_required
+first call inputRequests: {"confirm_restore": {"method": "elicitation/create", "params": {"message": "Restore 1 file(s) to snapshot 01M5SX3TXDJ87C6ATVP0PV82B4: 1 write, 0 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink. Your branch, HEAD and staged changes are not touched, and this is undoable.", "mode": "form", "requestedSchem
+retry applied: True | engram_notices on it: False
+next call engram_notices: None
+intent 01M5SX3TXHMDR706VMYMMPXPMM
+```
+
+Then, from the terminal:
 
 ```text
 $ engram notices
-1 notice(s) waiting to be delivered to an agent:
-
-  9F9XEH43  just now
-    The user restored files in this repository since your last call. 1 file(s) on disk were rewritten and no longer match anything you did earlier. Re-read any file you are about to edit; do not re-apply edits from memory. Affected: src/report.ts.
-    delivered 0 of 3 time(s)
-
-A notice stops repeating once an agent acknowledges it, or after the
-last delivery. Nothing here affects your files.
+No pending notices: no agent is owed news of a restore.
+[exit 0]
+$ git status --short
 [exit 0]
 ```
+
+The file is back to its committed content, and the `restore` row in the index reads
+`requested_by = mcp`, `applied`. A restore from the CLI or the web UI still records a notice, as
+§13 shows.
 
 Limits: `engram mcp` writes only JSON-RPC to stdout. The Claude Code and Cursor session adapters
 (§15) have been tested against fixtures only.
@@ -1979,7 +2215,7 @@ Limits: `engram mcp` writes only JSON-RPC to stdout. The Claude Code and Cursor 
 
 When you restore, undo or redo behind an agent's back, Engram queues a notice. It is delivered
 with the agent's next tool call, repeated up to three times until the agent acknowledges it. A
-restore the agent itself requested was meant to record none, and today records one (G6, §12).
+restore the agent itself requested over MCP records none (G6, fixed in `acb970b`; §12 shows it).
 `engram notices` looks without spending a delivery.
 
 After the restore, undo, redo and undo in §5–§6:
@@ -2371,3 +2607,17 @@ Then, with `ENGRAM_STATE_DIR` pointing at a scratch directory: `engram init`, th
 in §12 (one appending a line to `src/report.ts`, one changing `makeUser` to trim and appending to
 `docs/api.md`), then `echo "my own notes, nothing to do with the agent" > NOTES.txt`. The full
 command-by-command record is kept with the documentation work, outside the repository.
+
+The re-runs at `6e21258` used the same script and steps for the scratch repository, each small
+repository below with its own `ENGRAM_STATE_DIR`, and `engram init` in each:
+
+- **No recorded paths (§5):** the script, then `engram_intent_begin` and `engram_intent_end` over
+  MCP with nothing in between, a 2 s pause, and `echo "written after the intent closed" > LATER.txt`.
+- **Agent restore (§12):** the script, then the Python driver described in §12.
+- **No commits (§9):** `git init -b main` and two uncommitted files,
+  `src/a.ts` (`import { b } from "./b"; export const a = b;`) and `src/b.ts`
+  (`export const b = 1;`).
+- **Broken manifest (§9):** a committed `package.json` containing only `{"bin": {"t": "tool.js"`,
+  plus `tool.js` and `lib.js`, one line each.
+- **1 100 files (§8, §10):** `for i in $(seq -w 0 1099); do echo "pub fn f$i() {}" > "src/m$i.rs"; done`,
+  committed.

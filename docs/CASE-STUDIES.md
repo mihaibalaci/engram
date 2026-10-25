@@ -276,7 +276,9 @@ partial answer published as complete" as a recurring class and found more instan
 drops importers inside its own scope and still says `Complete`), H2 (the graph's 20 000-edge cap is
 unreported), M1 and M2 (unmeasured history shown as zeros or as "measured"), M3 (unread manifests
 ignored by dead-code tiering) and L1 (the graph's symbol level cannot page past its budget). None of
-those is fixed.
+those is fixed. *Since then:* H1, H2, M1, M2 and M3 are fixed on branch `fix/review-findings`
+(`13503b3`, `85b4263`, `9743ba8`, `2adcfca`, `bc029c6`), and a count from a budget-stopped read now
+says on its own line that it is a lower bound (G7). L1 is still open.
 
 **Sources.** Commit `801bc5f` (item 1); test
 `a_page_the_file_budget_stopped_offers_a_next_page_and_not_only_a_reason`

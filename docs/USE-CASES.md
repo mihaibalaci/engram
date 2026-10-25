@@ -40,7 +40,21 @@ symbol the restore changes; add them with `--paths` if they should go back too.
 - `undo` reverses only the paths the restore wrote, so files you create after restoring survive
   it ([guide §6](USER-GUIDE.md#6-undo-and-redo)).
 - If an agent is still running, tell it, or let Engram do so: the next tool call it makes carries a
-  notice ([guide §13](USER-GUIDE.md#13-notices)).
+  notice ([guide §13](USER-GUIDE.md#13-notices)). If the agent restored through MCP itself, it gets
+  no notice, because it already has the result.
+- If `engram show <intent>` lists no files, the session recorded no changes and there is nothing
+  to undo. Both intent forms then refuse and change nothing (G5). From the guide's re-run, where
+  the only change after the intent was a hand-written `LATER.txt`
+  ([guide §5](USER-GUIDE.md#an-intent-that-recorded-no-paths-is-refused)):
+
+  ```text
+  $ engram restore --before 01M5SX26TP1AJMA7F16ZPPZZ46 --dry-run
+  engram: intent 01M5SX26TP1AJMA7F16ZPPZZ46 recorded no file changes, so a restore scoped to it has no paths and nothing was changed. To make the whole working tree match a snapshot, run `engram restore 01M5SX26THP47Y1Z895PDMRYK8`; it deletes files created after that snapshot.
+  [exit 1]
+  ```
+
+  The command it names is `restore <snapshot>`, the whole-tree form in the first point above:
+  dry-run it before applying it.
 
 ## 2. You want to restore one file and need to know what else breaks
 
@@ -77,6 +91,7 @@ declares, what a given file defines and who uses it.
 
 ```sh
 engram architecture map --scope communities                      # guide §8
+engram architecture map --scope communities --format mermaid     # guide §8
 engram architecture map --limit 12                               # guide §8
 engram graph --level module                                      # guide §10
 engram architecture deps --kind dev                              # guide §8
@@ -92,13 +107,18 @@ nothing, which is ignorance and not a finding.
 
 **Watch out for.**
 
-- **H1:** `architecture symbols` with a directory, `--symbol` or `--kind` reports "no import
-  statement in this tree" for names that files in the tree import. For importers, pass one exact
-  file to `--file`, or use `graph --level symbol --focus file:<path>`, which does show them
-  ([guide §8](USER-GUIDE.md#architecture-symbols-declarations-and-who-names-them)).
-- **H2:** on a repository with more than 20 000 import edges, `graph` totals are counted from the
-  first 20 000 and do not say so.
-- **M5:** `architecture map --scope communities --format dot` prints an empty digraph.
+- A count that reads "at least N … — a lower bound" comes from a request the read budget stopped
+  (1 000 files or 1 200 ms). Narrow it with `--file`, `--symbol` or `--focus`, or follow the
+  `-- more:` line
+  ([guide §8](USER-GUIDE.md#a-page-the-budget-stopped-counts-are-lower-bounds)).
+- On a repository with more than 20 000 import edges, `graph` draws the first 20 000 and says so on
+  an `import edges` line; its repository totals still count every edge (H2, fixed).
+- `architecture map --scope communities --format dot|mermaid` draws the communities and the
+  edges between them, for a picture of the groups rather than the files (M5, fixed;
+  [guide §8](USER-GUIDE.md#architecture-map-the-import-graph-and-its-communities)).
+- `architecture symbols` with a directory, `--symbol` or `--kind` names importers on the same page
+  too (H1, fixed). If an importer lookup reached its 5 000-edge limit, the rows past it say "could
+  not tell" rather than "no import statement".
 - There is no call graph anywhere. An import is not a call.
 
 ## 4. You are about to refactor and want the risky files first
@@ -122,10 +142,12 @@ distribution from git, with a bus factor per file.
 
 **Watch out for.**
 
-- **M1, M2:** on a repository with no commits, trend and ownership print zeros that were never
-  measured, and the hotspots notes call unmeasured dimensions "measured … and identical". On a
-  freshly attached repository, co-change fan-out prints 0 for every file although no burst exists
-  ([guide §9](USER-GUIDE.md#9-code-health)).
+- On a repository Engram has just attached, co-change fan-out is `—`, because no edit burst has
+  been seen yet, and each score says it is over the 85% of the weights that were measured. On a
+  repository with no commits, trend and ownership print "not measured — no commits on HEAD" and no
+  table (M1, M2, fixed; [guide §9](USER-GUIDE.md#9-code-health)).
+- `health --trend --limit N` and `health --dead-code --window N` are refused, because neither
+  flag can change those answers (M4, fixed).
 - **L2:** `depts` is printed as a firm number even while the import graph is incomplete.
 - Fix history is a word match on commit subjects. Ownership is raw git identity with no mailmap.
 - Test coverage, security findings, performance, documentation drift and complexity are not

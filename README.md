@@ -23,8 +23,9 @@ engram redo                      # changed your mind again
 
 **Working, unpolished.** Implementation steps 1 through 6 of the
 [build order](docs/DESIGN-PHASE1.md#17-build-order) are done, plus the gap-closure, blast-radius
-and codemap-views work that followed them. 808 tests (808 passed, 5 ignored), including acceptance tests that drive the
-real binaries against real git repositories; clippy clean at `-D warnings`. Step 7 — *use it for
+and codemap-views work that followed them, and the fixes for the review of those views. 844 tests
+pass and 6 are ignored, including acceptance tests that drive the real binaries against real git
+repositories; clippy clean at `-D warnings`. Step 7 — *use it for
 a week before building any UI* — is **not** done, and it is the step the whole phase exists to
 reach.
 
@@ -71,25 +72,22 @@ engram graph --level symbol --focus file:crates/engramd/src/http.rs
 `health --hotspots` and `graph`. The other forms carry the flag and refuse those two values with
 a reason rather than printing a graph of something that is not one.
 
-Four things about those forms that the output will not tell you:
+A flag that cannot change an answer is refused with a sentence naming where it applies:
+`--window` on `health --dead-code`, `--limit` on `health --trend` (always twelve weekly buckets),
+and `--depth` everywhere except `graph --level file` with a `file:` or `sym:` focus. A count built
+from a read the budget stopped is printed as "at least N … — a lower bound" on the same line.
 
-- **`named by` excludes importers inside the request's own file scope (H1).** The scope is every
-  scanned file matching `--file`, or every scanned file when `--file` is absent. So
-  `architecture symbols --symbol Client` prints "no import statement in this tree" for a struct
-  two files import, and says `Complete`. For one file's importers, pass that file itself to `--file`.
-- **On `architecture map`, the graph formats draw the file scope only.** With
-  `--scope communities`, `--format dot` prints an empty `digraph` (M5).
-- **`health --hotspots --format dot|mermaid` prints one node per row and no edges.** `--lens` has
-  no effect on those two formats (N2).
-- **Three flags are accepted and ignored on some forms (M4):** `--window` on `health --dead-code`,
-  `--limit` on `health --trend` (always twelve rows), and `--depth` everywhere except
-  `graph --level file` with a `file:` or `sym:` focus.
+One thing about those forms that the output will not tell you:
+`health --hotspots --format dot|mermaid` prints one node per row and no edges, and `--lens` has
+no effect on those two formats (N2).
 
 The [user guide](docs/USER-GUIDE.md) shows each command with its real output.
 
 `restore --before <intent>` and `restore <intent>` are both scoped to the paths that intent
 touched; the first goes back to before the session, the second to the session's last burst (or,
 once `gc` has dropped that burst's snapshot, silently to before the session; see Known gaps).
+An intent that recorded no file changes has no paths to scope to, so both forms refuse, change
+nothing, and name the snapshot command that would restore the whole tree.
 `restore <snapshot>` is whole-worktree and will delete files created after that snapshot.
 [USER-GUIDE §5](docs/USER-GUIDE.md#5-restore) has a decision diagram and real dry-runs of all three.
 Every id argument must be the full 26-character id: the 8-character short ids that `list` and
@@ -119,7 +117,7 @@ commands above print:
 | View | What it shows | What it is not |
 |---|---|---|
 | **Architecture** | The import graph as a map with community grouping, co-change pairs, declared dependencies, and the symbol index | Not a call graph. Engram parses import statements and never sees a call site, so there is no symbol-to-symbol edge anywhere |
-| **Code Health** | Hotspots with every input of the composite as its own column, ownership distributions, dead-code candidates in tiers, a weekly trend, and the blast radius of a chosen path | Not a verdict. Five dimensions are measured, five are named as not measured with the reason, and a dimension with no measurement is never counted as zero, except on a repository with no usable history, where trend prints zero-commit weeks and the uniform-dimension note calls unmeasured dimensions measured (M1, M2) |
+| **Code Health** | Hotspots with every input of the composite as its own column, ownership distributions, dead-code candidates in tiers, a weekly trend, and the blast radius of a chosen path | Not a verdict. Five dimensions are measured, five are named as not measured with the reason, and a dimension with no measurement is never counted as zero. With no usable history, trend and ownership say "not measured" and why |
 | **Knowledge Graph** | Repository, directory, file and symbol levels on a Canvas 2D camera with continuous zoom, directory clusters whose counts come from the server, and a keyboard-navigable DOM mirror beside the canvas | Not a layout engine and not a 3D city. The grid is deterministic, so the same repository draws the same picture twice |
 
 The three views fetch when their tab is activated and when their own Refresh button is pressed.
@@ -187,7 +185,8 @@ This tool writes to your working tree, so the contract is the product:
   a plan that rewrites four hundred.
 - **Undoing a session leaves your own work alone.** `restore --before <intent>` is scoped to the
   paths that session touched, and says how many other changes it is leaving untouched. Files you
-  saved from your editor during the session are excluded outright.
+  saved from your editor during the session are excluded outright. A session that recorded no
+  paths is refused rather than widened to the whole tree.
 - **A crash cannot leave a torn file.** Every write goes to a temporary file inside `.git`,
   is fsynced, then `rename(2)`d into place, so a reader sees the old content or the new one
   and never half of either. The fault-injection tests kill a real process mid-restore and
@@ -201,10 +200,10 @@ This tool writes to your working tree, so the contract is the product:
   running agent believes about the filesystem, and MCP has no way for a server to interrupt
   one. So the news rides along on the agent's next tool call, durably, and repeats until the
   agent calls `engram_ack_notices` — bounded at three repeats, because an agent that ignored the
-  warning three times will not read the fourth. A restore the agent itself requested over MCP was
-  meant to record no notice, since that caller already had the full result in the same response;
-  today it records one anyway (G6, below). Without this, restore fights the agent whose damage it
-  was undoing.
+  warning three times will not read the fourth. A restore the agent itself requested over MCP
+  records no notice, since that caller already had the full result in the same response; restores
+  from the CLI or the web UI always record one. Without this, restore fights the agent whose
+  damage it was undoing.
 - **A scoped restore says what it is leaving behind.** Reverting one session's files can
   strand a file outside the scope that moves with them. The restore plan names those files, and
   states its basis per file: co-change from your own edit history says *changed together*, and
@@ -282,60 +281,36 @@ Found while writing the [user guide](docs/USER-GUIDE.md), each reproduced there 
   non-interactive form is `engram --json gc …`.
 - **G4. `health --ownership` and `--trend` always say "Engram has observed no burst here"**, even
   where `--hotspots` on the same repository reports when the first burst was seen. Both pass
-  `None` for the first-burst time (`crates/engramd/src/views/health.rs:636`, `:748`).
+  `None` for the first-burst time (`crates/engramd/src/views/health.rs:649`, `:756`).
 
-Found while checking the diagrams against the code, each reproduced on the scratch repository of
-the user guide:
+Fixed on branch `fix/review-findings`, found while checking the diagrams against the code (G5, G6)
+and while fixing the review of those diagrams (G7). The ids stay because the other documents use
+them:
 
-- **G5. `restore <intent>` on an intent with no recorded paths restores the whole worktree.**
-  `effective_filter` falls through to the whole tree when the intent touched nothing and `--before`
-  was not given (`crates/engramd/src/engine.rs:1364-1374`). Its plan deletes files created after
-  the target snapshot. `restore --before` on the same intent restores nothing.
-- **G6. A restore the agent requests over MCP still sends that agent a notice.** The daemon records
-  every restore as `requested_by = 'cli'` (`crates/engramd/src/engine.rs:1782`, `:1824`, `:1872`),
-  so the `requester != Mcp` check never skips one. After an approved `engram_restore`, the agent's
-  next tool call is told "The user restored files in this repository".
-
-Found while fixing the review of those diagrams, by reading the code:
-- **G7. No view response carries `Absence::NotDerived`.** The design drops a value built on a
-  partial read (`views::ledger::publishable`), but the only production call passes the hotspot
-  ledger, which is always complete (`crates/engramd/src/views/health.rs:489-507`). When the read
-  budget runs out, `architecture symbols`, `graph --level symbol` and `health --dead-code` publish
-  what they read as a lower bound with a budget note, and dead code marks a file it did not read
-  `Unclassified`. Not reproduced.
+- **G5. `restore <intent>` on an intent with no recorded paths restored the whole worktree.**
+  Fixed in `5abd3a6`. `restore <intent>` and `restore --before <intent>`, with or without
+  `--dry-run`, now refuse when the intent recorded no file changes, change nothing, and name the
+  `engram restore <snapshot>` command that does restore the whole tree. A refused plan writes no
+  pre-restore snapshot. HTTP answers 409 and MCP a JSON-RPC error with the same sentence
+  ([USER-GUIDE §5](docs/USER-GUIDE.md#5-restore) shows it).
+- **G6. A restore the agent requested over MCP sent that agent a notice.** Fixed in `acb970b`.
+  `Call::RestoreApply` carries an optional `requested_by`; `engram mcp` sets it to `mcp`, so an
+  approved `engram_restore` is recorded as `requested_by = 'mcp'` and leaves no notice. CLI and
+  web-UI restores leave the requester unset, are recorded as `cli`, and still notify.
+- **G7. No view response carried `Absence::NotDerived`.** Decided and labelled in `c0e3958`, with
+  follow-ups `94926e9`, `61a03b1` and `6e21258`. A count built from a read the budget stopped
+  stays published, with `lower_bound: true` on the wire and "at least N … — a lower bound" on the
+  same line in the CLI and the UI (`architecture symbols`, `graph --level symbol` totals, and dead
+  code's tiers `a` and `b` and its excluded list). `Absence::NotDerived` is kept as the gate for a
+  value that is not a count; no current response builds one from a partial read
+  ([DESIGN-PHASE1 §13b](docs/DESIGN-PHASE1.md#recorded-decision-the-derivation-ledger)).
 
 ### Known gaps in the views (review of `801bc5f`)
 
-A code review of `801bc5f` returned NEEDS_CHANGES. None of these is fixed. The ids are the
+A code review of `801bc5f` returned NEEDS_CHANGES. H1, H2 and M1–M6 are fixed on branch
+`fix/review-findings` and listed at the end of this section; the rest are open. The ids are the
 review's and are used across these documents.
 
-- **H1. The symbol index drops importers inside its own scope.** `importers_of` excludes
-  `from_path IN targets` (`crates/engram-store/src/imports.rs:457`), and the targets are every file
-  in the request's scope (`crates/engramd/src/views/architecture.rs:547`). `--file <directory>`,
-  `--symbol` and `--kind` without a one-file `--file` therefore print "named by: no import
-  statement in this tree" for names a file in that scope imports, and the answer says `Complete`.
-  Rows past the lookup's 5 000-row limit are also dropped without a flag.
-- **H2. The Knowledge Graph's edge cap is silent.** `graph` loads at most 20 000 import edges
-  (`crates/engramd/src/views/graph.rs:82`) and prints the remainder as "repository … edge(s) at
-  this level". `architecture map` reports the same cap as `edges_truncated`; `graph` does not.
-- **M1. Unmeasured history is published as zeros.** With no usable history (an unborn branch),
-  `health --trend` prints twelve zero-commit weeks and `health --ownership` says its empty answer
-  "is a measurement" (`crates/engramd/src/views/health.rs:667`, `:618`).
-- **M2. An unmeasured dimension is called "measured … and identical".** `Maxima::over` treats
-  `None` as 0 (`crates/engram-graph/src/health.rs:141`), and the uniform-dimension note then lists
-  the dimension as measured. Seen on an unborn branch for churn, fix history and ownership, and on
-  a freshly attached repository for co-change fan-out, which prints 0 while `bursts` prints `—`.
-- **M3. Dead-code tiering ignores manifests it could not read or parse**
-  (`crates/engramd/src/views/health.rs:806`). Entry points declared only in such a manifest lose
-  their exclusion and can reach tier `a`. `architecture deps` reports the same failures as
-  `manifests_failed`.
-- **M4. Three parameters are accepted and ignored:** `--window` on `health --dead-code`, `--limit`
-  on `health --trend`, and `--depth` except at `graph --level file` with a `file:` or `sym:` focus.
-  The web UI shows the window and limit controls on those tabs.
-- **M5. `architecture map --scope communities --format dot|mermaid` prints an empty diagram.**
-- **M6. The Code Health page can render a stale or wrong-dimension response as a measured
-  empty**: there is no request sequencing, and it dispatches on the current tab rather than the
-  response (`crates/engramd/ui/view-health.js:460`).
 - **L1. `graph --level symbol` cannot page past the first 1 000 files of its focus.** Use a
   narrower `--focus` to reach the rest.
 - **L2. `dependents` is printed as a confident number while the import graph is incomplete**
@@ -360,6 +335,34 @@ review's and are used across these documents.
   matches only such files prints "0 of 0 file(s) … Complete", the same as a filter that matches
   nothing.
 
+Fixed on branch `fix/review-findings`, one commit each:
+
+- **H1. The symbol index dropped importers inside its own scope.** Fixed in `13503b3`. The index
+  now asks for every edge into the page's files, so `--file <directory>`, `--symbol` and `--kind`
+  name importers on the same page. A lookup cut at its 5 000-edge limit says so in a header line
+  and on each row past the cut ("could not tell — the importer lookup stopped at its limit").
+- **H2. The Knowledge Graph's edge cap was silent.** Fixed in `85b4263`. `graph` reports
+  `edges_truncated`, `edge_limit_applied` and `edges_dropped_stale`, prints "import edges drawn
+  from the first 20000 (limit reached); totals count all of them", and the repository totals count
+  every edge.
+- **M1. Unmeasured history was published as zeros.** Fixed in `9743ba8`. With no usable history,
+  `health --trend` prints "Trend: not measured — <reason>" and no weeks, `--ownership` prints
+  "Ownership: not measured — <reason>", and the JSON fields are `null`.
+- **M2. An unmeasured dimension was called "measured … and identical".** Fixed in `2adcfca`. A
+  dimension no row measured has no maximum (`—` on the "normalised by" line), is never called
+  uniform, and co-change fan-out is `—` until Engram has observed a burst.
+- **M3. Dead-code tiering ignored manifests it could not read or parse.** Fixed in `bc029c6`. The
+  answer lists each failed manifest, and while any failed, no candidate is tier `a`.
+- **M4. Three parameters were accepted and ignored.** Fixed in `50d40e6`. Each is refused where it
+  has no effect (exit 1, HTTP 400), and the web UI hides the window control on Dead-code and the
+  limit control on Trend.
+- **M5. `architecture map --scope communities --format dot|mermaid` printed an empty diagram.**
+  Fixed in `ae7ac13`. Both formats draw one node per community and one edge per pair of
+  communities, labelled with the file edges it stands for.
+- **M6. The Code Health page could render a stale or wrong-dimension response as a measured
+  empty.** Fixed in `dbabd01`, for the Code Health and Architecture pages: a response that arrives
+  after you moved on is dropped, and a missing field shows as a bug in Engram.
+
 Not verified at all, as opposed to verified and broken: the capture path was measured before and
 after on debug builds only, and its medians moved (checkpoint 83 → 101 ms, burst-to-snapshot
 1 339 → 1 413 ms) with overlapping samples, so neither a regression nor its absence is proven. The
@@ -371,7 +374,7 @@ partial-page fallback has never been browser-tested. No screen reader has been u
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 808 passed, 5 ignored
+cargo test --workspace        # 844 passed, 6 ignored
 cargo clippy --workspace --all-targets -- -D warnings
 target/release/engramd --version   # prints the version, opens nothing
 ```
