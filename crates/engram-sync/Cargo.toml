@@ -1,0 +1,25 @@
+[package]
+name = "engram-sync"
+description = "Engram's laptop-side sync transport: server-URL policy, a blocking HTTPS client (ureq + rustls/ring), push and device-login calls, backoff. Linked only by engramd."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+engram-wire.workspace = true
+# Blocking and small; the daemon is synchronous threads, so a blocking client on the sync
+# thread adds no runtime. rustls with the ring provider and webpki roots only: no gzip
+# (batches are small, decompression is attack surface), no native-tls, no aws-lc-rs.
+ureq = { version = "3.5.0", default-features = false, features = ["rustls"] }
+# Already a dependency of ureq; used to parse the optional CA bundle PEM.
+rustls-pki-types = { version = "1", features = ["std"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+
+[dev-dependencies]
+# A TLS listener for the certificate tests (AC-21), ring provider only.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
