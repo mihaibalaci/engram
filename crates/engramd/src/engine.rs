@@ -1349,11 +1349,20 @@ impl Engine {
     ///   explicit, and the user named a snapshot rather than a session to get it.
     ///
     /// An explicit `--paths` always wins over both.
+    ///
+    /// # An intent that recorded no paths is refused
+    ///
+    /// An intent with no recorded file changes has nothing to scope a restore to. Treating "no
+    /// paths" as "no scope" once made `restore <intent>` restore the whole worktree and delete
+    /// every file created after the intent's snapshot, while `restore --before <intent>` on the
+    /// same intent did nothing. Both forms now refuse, and the message names the snapshot
+    /// restore for a user who did mean the whole tree. `target` is the snapshot the id resolved
+    /// to, named in full because short ids are refused.
     fn effective_filter(
         &self,
         id: &str,
-        before: bool,
         paths: &[String],
+        target: &SnapshotId,
     ) -> RpcResult<engram_git::PathFilter> {
         if !paths.is_empty() {
             return path_filter(paths);
@@ -1362,14 +1371,10 @@ impl Engine {
             && self.intent_exists(intent)?
         {
             let touched = self.intent_touched_paths(intent)?;
-            if !touched.is_empty() {
-                return path_filter(&touched);
+            if touched.is_empty() {
+                return Err(empty_intent_restore(id, target));
             }
-            // An intent with no recorded file changes: nothing to undo, and a whole-worktree
-            // restore would be a surprising interpretation of "undo nothing".
-            if before {
-                return Ok(engram_git::PathFilter::Only(Default::default()));
-            }
+            return path_filter(&touched);
         }
         Ok(engram_git::PathFilter::All)
     }
@@ -1384,6 +1389,8 @@ impl Engine {
         let w = self.resolve(repo)?;
         let (target_id, target) = self.resolve_tree(&w, id, before)?;
         let worktree = w.open_worktree()?;
+        // Before the capture, so a refused plan writes no pre-restore snapshot.
+        let filter = self.effective_filter(id, paths, &target_id)?;
 
         // The current state, captured as a real snapshot: it is both the diff base and the
         // pre-image the restore would be undone from.
@@ -1394,7 +1401,6 @@ impl Engine {
             Some("pre-restore"),
             None,
         )?;
-        let filter = self.effective_filter(id, before, paths)?;
         let plan = engram_git::plan(&worktree, pre.tree, target, &filter).map_err(internal)?;
 
         let touched: Vec<String> = plan.ops.iter().map(|o| o.path.to_string()).collect();
@@ -1772,7 +1778,7 @@ impl Engine {
         let (target_id, target) = self.resolve_tree(&w, id, before)?;
         // The same scoping rule the plan used. Applying something wider than what was previewed
         // would make `--dry-run` a lie.
-        let filter = self.effective_filter(id, before, paths)?;
+        let filter = self.effective_filter(id, paths, &target_id)?;
         self.apply_to_tree(
             &w,
             target_id,
@@ -2709,6 +2715,15 @@ fn path_filter(paths: &[String]) -> RpcResult<engram_git::PathFilter> {
         set.insert(RelPath::new(p.clone()).map_err(|e| invalid(e.to_string()))?);
     }
     Ok(engram_git::PathFilter::Only(set))
+}
+
+/// The refusal for a restore scoped to an intent that recorded no file changes (G5).
+fn empty_intent_restore(id: &str, target: &SnapshotId) -> RpcError {
+    refused(format!(
+        "intent {id} recorded no file changes, so a restore scoped to it has no paths and \
+         nothing was changed. To make the whole working tree match a snapshot, run \
+         `engram restore {target}`; it deletes files created after that snapshot."
+    ))
 }
 
 fn parse_cursor(c: &str) -> RpcResult<engram_store::queries::TimelineCursor> {

@@ -266,6 +266,84 @@ fn redo_without_an_undo_is_refused_with_an_actionable_message() {
     );
 }
 
+#[test]
+fn an_intent_restore_with_no_recorded_paths_is_refused_and_deletes_nothing() {
+    // G5. An intent that touched nothing has no paths to scope a restore to. The old rule fell
+    // through to the whole worktree, so `restore <intent>` deleted every file created after the
+    // intent's snapshot, while `restore --before <intent>` quietly did nothing. Both forms must
+    // refuse, and name the command that does restore the whole tree.
+    let h = Harness::new();
+    h.write("src/app.rs", "original\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+
+    let intent = h.mcp_intent_begin("closed with no edits");
+    let id = intent["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.mcp_intent_end(&id);
+
+    // Past the burst window, so the new file is not attributed to the intent.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let before_later = status_snapshots(&h);
+    h.write("LATER.txt", "written after the intent closed\n");
+    assert!(h.wait_for_snapshot_count(before_later + 1));
+
+    let refused_with_guidance = |stderr: &str| {
+        assert!(
+            stderr.contains("recorded no file changes"),
+            "the refusal has to say why: {stderr}"
+        );
+        assert!(
+            stderr.contains("engram restore "),
+            "the refusal has to name the whole-worktree command: {stderr}"
+        );
+    };
+
+    let (stdout, stderr, ok) = h.engram(&["restore", &id, "--yes"]);
+    assert_eq!(
+        h.read("LATER.txt"),
+        "written after the intent closed\n",
+        "a restore scoped to an empty intent deleted a file created after it:\n{stdout}{stderr}"
+    );
+    assert!(!ok, "a restore scoped to an intent with no paths must fail");
+    refused_with_guidance(&stderr);
+
+    let (_, stderr, ok) = h.engram(&["restore", &id, "--dry-run"]);
+    assert!(!ok, "the preview must refuse the same way the apply does");
+    refused_with_guidance(&stderr);
+
+    let (_, stderr, ok) = h.engram(&["restore", "--before", &id, "--yes"]);
+    assert!(!ok, "--before over an empty intent must refuse too");
+    refused_with_guidance(&stderr);
+    assert!(h.exists("LATER.txt"));
+
+    let mcp = h.mcp_call(
+        "engram_restore",
+        serde_json::json!({ "id": id, "repo": h.path().display().to_string() }),
+    );
+    let message = mcp["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("MCP restore must be a JSON-RPC error: {mcp}"));
+    assert!(message.contains("recorded no file changes"), "{message}");
+    assert!(h.exists("LATER.txt"));
+
+    // Positive control: naming a snapshot still restores the whole worktree.
+    let checkpoint = h.json(&["checkpoint", "-m", "before NEW"]);
+    let snap = checkpoint["snapshot"]["id"].as_str().unwrap().to_owned();
+    let before_new = status_snapshots(&h);
+    h.write("NEW.txt", "created after the checkpoint\n");
+    assert!(h.wait_for_snapshot_count(before_new + 1));
+    h.ok(&["restore", &snap, "--yes"]);
+    assert!(
+        !h.exists("NEW.txt"),
+        "restore <snapshot> is the whole-worktree form and must still delete later files"
+    );
+    assert!(h.exists("LATER.txt"), "LATER.txt predates the checkpoint");
+}
+
 // ---------------------------------------------------------------------------
 // 1. the restore/agent-context loop
 // ---------------------------------------------------------------------------
@@ -708,6 +786,13 @@ fn newest_snapshot(h: &Harness) -> Option<String> {
     h.json(&["snapshots", "--limit", "1"])["snapshots"][0]["id"]
         .as_str()
         .map(str::to_owned)
+}
+
+/// The daemon's own snapshot count, the number `wait_for_snapshot_count` polls.
+fn status_snapshots(h: &Harness) -> u64 {
+    h.json(&["status"])["status"][0]["snapshots"]
+        .as_u64()
+        .unwrap_or(0)
 }
 
 fn snapshot_count(h: &Harness) -> usize {
