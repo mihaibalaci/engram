@@ -347,7 +347,14 @@ fn hotspots(
         Ok((dependents, fanout, observed_since))
     })?;
 
-    let inputs = hotspot_inputs(base, &histories, &dependents, &fanout, &facts);
+    let inputs = hotspot_inputs(
+        base,
+        &histories,
+        &dependents,
+        &fanout,
+        &facts,
+        observed_since,
+    );
     let page = hotspot_page(&inputs, params.limit);
 
     // Asked for exactly the rows being returned. A ranked top-N list would answer `None` for a
@@ -387,7 +394,8 @@ fn hotspots(
 ///   never scanned.
 /// - the fan-out dimension is `None` for **every** file when the pair ceiling was reached: the
 ///   counts would be a lower bound for an unknown subset, and a wrong number is worse than a
-///   missing one.
+///   missing one. It is also `None` for every file while `observed_since` is `None`: Engram
+///   has observed no burst here, so co-change was never measured and a 0 would be invented.
 /// - ownership concentration is `None` when no attributable commit survives bulk exclusion.
 #[must_use]
 pub fn hotspot_inputs(
@@ -396,6 +404,7 @@ pub fn hotspot_inputs(
     dependents: &BTreeMap<String, u32>,
     fanout: &engram_store::Fanout,
     facts: &HistoryFacts,
+    observed_since: Option<i64>,
 ) -> BTreeMap<String, Inputs> {
     let mut out = BTreeMap::new();
     for path in &base.tree.paths {
@@ -417,7 +426,7 @@ pub fn hotspot_inputs(
                 (true, Some(n)) => Some(*n),
                 (true, None) => Some(0),
             },
-            cochange_fanout: if fanout.truncated {
+            cochange_fanout: if fanout.truncated || observed_since.is_none() {
                 None
             } else {
                 match fanout.per_path.get(path) {
@@ -1406,6 +1415,7 @@ mod tests {
             &BTreeMap::new(),
             &truncated,
             &facts,
+            Some(1),
         );
         assert!(
             inputs.values().all(|i| i.cochange_fanout.is_none()),
@@ -1448,6 +1458,7 @@ mod tests {
             &BTreeMap::new(),
             &no_fanout(),
             &facts,
+            Some(1),
         );
         assert_eq!(inputs["src/a.rs"].dependents, Some(0));
         assert!(
@@ -1473,6 +1484,7 @@ mod tests {
             &BTreeMap::new(),
             &no_fanout(),
             &facts,
+            Some(1),
         );
         let row = &inputs["src/a.rs"];
         assert!(row.churn_commits.is_none() && row.fix_commits.is_none());
@@ -1618,7 +1630,14 @@ mod tests {
                 ..PathHistory::default()
             },
         );
-        let inputs = hotspot_inputs(&base, &histories, &BTreeMap::new(), &no_fanout(), &facts);
+        let inputs = hotspot_inputs(
+            &base,
+            &histories,
+            &BTreeMap::new(),
+            &no_fanout(),
+            &facts,
+            Some(1),
+        );
         assert_eq!(
             inputs["src/a.rs"].churn_commits,
             Some(7),
@@ -1691,6 +1710,98 @@ mod tests {
                 .any(|n| n.blind_spot.contains("no ranking information")),
             "and the view says a uniform dimension cannot rank anything"
         );
+    }
+
+    #[test]
+    fn an_unmeasured_dimension_is_never_called_uniform() {
+        // M2: `Maxima::over` folded `None` into 0, so a dimension nobody measured had a maximum
+        // of 0 and the response said it was "measured for every file … and identical".
+        let base = base_with(
+            &["src/a.rs", "src/b.rs"],
+            &[("src/a.rs", scan_row()), ("src/b.rs", scan_row())],
+            0,
+            false,
+        );
+        let facts = HistoryFacts {
+            window_days: 90,
+            commits_examined: 0,
+            cap_hit: false,
+            stopped_early: false,
+            oldest_seen: None,
+            unmeasured_reason: Some("no commits on HEAD".to_owned()),
+        };
+        let truncated = engram_store::Fanout {
+            truncated: true,
+            ..Default::default()
+        };
+        let mut deps = BTreeMap::new();
+        deps.insert("src/b.rs".to_owned(), 1);
+        let inputs = hotspot_inputs(&base, &BTreeMap::new(), &deps, &truncated, &facts, Some(1));
+        let got = hotspots_from(&HotspotAssembly {
+            base: &base,
+            page: hotspot_page(&inputs, 10),
+            bursts: BTreeMap::new(),
+            observed_since: Some(1),
+            fanout_truncated: true,
+            histories: &BTreeMap::new(),
+            history: &facts,
+            lens: None,
+            limit: 10,
+            build_ms: 0,
+        });
+        let uniform: Vec<&str> = got
+            .notes
+            .iter()
+            .filter(|n| n.blind_spot.contains("no ranking information"))
+            .map(|n| n.subject.as_str())
+            .collect();
+        assert!(
+            uniform.is_empty(),
+            "nothing measured here is uniform; these were never measured: {uniform:?}"
+        );
+        let m = got.maxima.expect("hotspots publish their maxima");
+        assert_eq!(m.churn_commits, None);
+        assert_eq!(m.fix_commits, None);
+        assert_eq!(m.top_author_share, None);
+        assert_eq!(m.cochange_fanout, None);
+        assert_eq!(m.dependents, Some(1), "the one dimension that was measured");
+        let row = &got.hotspots.as_ref().unwrap()[0];
+        let parts = &row.score.as_ref().expect("dependents is measured").parts;
+        assert!(
+            parts
+                .iter()
+                .filter(|p| p.dimension != "dependents")
+                .all(|p| p.max.is_none()),
+            "an unmeasured dimension has no denominator: {parts:?}"
+        );
+    }
+
+    #[test]
+    fn co_change_fan_out_is_unmeasured_before_engram_has_observed_a_burst() {
+        let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
+        let empty = walked(vec![]);
+        let facts = facts_for(&empty, 90);
+        let before = hotspot_inputs(
+            &base,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &no_fanout(),
+            &facts,
+            None,
+        );
+        assert_eq!(
+            before["src/a.rs"].cochange_fanout, None,
+            "no burst observed, so co-change was never measured"
+        );
+        let after = hotspot_inputs(
+            &base,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &no_fanout(),
+            &facts,
+            Some(1),
+        );
+        assert_eq!(after["src/a.rs"].cochange_fanout, Some(0));
     }
 
     fn java_and_rust_tree() -> Base {

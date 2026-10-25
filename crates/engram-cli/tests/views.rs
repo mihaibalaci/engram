@@ -287,7 +287,10 @@ fn every_command_form_answers_with_its_documented_keys() {
     ] {
         assert!(!graph[key].is_null(), "graph has no {key}: {graph}");
     }
-    assert_eq!(graph["edges_truncated"], false, "the fixture is far below the cap");
+    assert_eq!(
+        graph["edges_truncated"], false,
+        "the fixture is far below the cap"
+    );
     assert_eq!(graph["level"], "file");
     // Repository-wide totals and page totals are different numbers and both are reported.
     for key in [

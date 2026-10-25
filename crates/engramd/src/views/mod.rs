@@ -340,8 +340,8 @@ pub mod notes {
     pub fn uniform_dimension(name: &str) -> Note {
         Note {
             subject: name.to_owned(),
-            derived_from: "measured for every file in this answer, and identical across all of \
-                           them"
+            derived_from: "measured, and identical, for every file in this answer that has a \
+                           measurement"
                 .to_owned(),
             blind_spot: "a dimension that is the same everywhere carries no ranking \
                          information, so it contributes nothing to the ordering."

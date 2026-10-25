@@ -1233,7 +1233,11 @@ pub fn health_hotspots(h: &HealthResult) {
         println!(
             "  normalised by    {} commit(s) · {} dependents · {} fan-out · {} fix(es) · {}% top \
              author",
-            m.churn_commits, m.dependents, m.cochange_fanout, m.fix_commits, m.top_author_share
+            cell(m.churn_commits),
+            cell(m.dependents),
+            cell(m.cochange_fanout),
+            cell(m.fix_commits),
+            cell_u8(m.top_author_share)
         );
     }
 
@@ -1636,8 +1640,14 @@ mod tests {
     fn a_cut_importer_lookup_never_reads_as_nobody_names_it() {
         let none = importer_cut_line(5_000, false);
         let some = importer_cut_line(5_000, true);
-        assert!(none.contains("could not tell") && none.contains("5000"), "{none}");
-        assert!(some.contains("lower bound") && some.contains("5000"), "{some}");
+        assert!(
+            none.contains("could not tell") && none.contains("5000"),
+            "{none}"
+        );
+        assert!(
+            some.contains("lower bound") && some.contains("5000"),
+            "{some}"
+        );
         assert!(!none.contains("no import statement"), "{none}");
     }
 

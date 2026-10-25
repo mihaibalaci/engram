@@ -591,12 +591,9 @@ pub fn symbols_from(
 ) -> SymbolsResult {
     // The first file whose importer list the cut may have shortened. `Some("")` when the cut
     // returned nothing at all, which shortens every file.
-    let cut_from: Option<&str> = importers.truncated.then(|| {
-        importers
-            .edges
-            .last()
-            .map_or("", |e| e.to.as_str())
-    });
+    let cut_from: Option<&str> = importers
+        .truncated
+        .then(|| importers.edges.last().map_or("", |e| e.to.as_str()));
     let is_cut = |file: &str| cut_from.is_some_and(|boundary| file >= boundary);
 
     // Per imported file: who imports it, and whether any of them named nothing readable.
@@ -1063,7 +1060,11 @@ mod tests {
             .iter()
             .find(|n| n.subject == "import names")
             .expect("a cut lookup must say so");
-        assert!(note.derived_from.contains("at most 2"), "{}", note.derived_from);
+        assert!(
+            note.derived_from.contains("at most 2"),
+            "{}",
+            note.derived_from
+        );
     }
 
     #[test]

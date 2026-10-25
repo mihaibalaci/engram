@@ -717,7 +717,11 @@ mod tests {
         assert!(!exact.truncated, "exactly the limit is not a cut");
 
         let pairs = edge_endpoints(s.conn(), r).unwrap();
-        assert_eq!(pairs.len(), 3, "edge_endpoints is uncapped and repository-wide");
+        assert_eq!(
+            pairs.len(),
+            3,
+            "edge_endpoints is uncapped and repository-wide"
+        );
         assert_eq!(pairs[0], ("src/a.rs".to_owned(), "src/b.rs".to_owned()));
     }
 

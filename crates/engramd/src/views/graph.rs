@@ -1071,8 +1071,14 @@ mod tests {
             ..inputs(&base, &capped.kept, Level::File, None)
         })
         .unwrap();
-        assert_eq!(got.totals.edges_at_level, 2, "every edge, not the capped one");
-        assert_eq!(got.totals.edges_returned, 1, "while only the capped one is drawn");
+        assert_eq!(
+            got.totals.edges_at_level, 2,
+            "every edge, not the capped one"
+        );
+        assert_eq!(
+            got.totals.edges_returned, 1,
+            "while only the capped one is drawn"
+        );
         assert!(got.edges_truncated);
         assert_eq!(got.edge_limit_applied, 1);
         let note = got
@@ -1080,7 +1086,11 @@ mod tests {
             .iter()
             .find(|n| n.derived_from.contains("the first 1 import edges"))
             .expect("a capped graph must say so");
-        assert!(note.derived_from.contains("totals"), "{}", note.derived_from);
+        assert!(
+            note.derived_from.contains("totals"),
+            "{}",
+            note.derived_from
+        );
 
         let whole = graph_from(&inputs(&base, &all, Level::File, None)).unwrap();
         assert!(!whole.edges_truncated);

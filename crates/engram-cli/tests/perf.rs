@@ -630,6 +630,9 @@ fn the_knowledge_graph_states_its_edge_cap_and_counts_every_edge() {
         total > 20_000,
         "the corpus has about 40 000 edges, so a total of {total} was counted from the capped set"
     );
-    assert_eq!(g["edges_truncated"], true, "the cap was reached and must be stated");
+    assert_eq!(
+        g["edges_truncated"], true,
+        "the cap was reached and must be stated"
+    );
     assert_eq!(g["edge_limit_applied"], 20_000);
 }

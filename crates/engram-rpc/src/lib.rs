@@ -953,9 +953,10 @@ pub struct ScorePart {
     /// The measurement. `None` is unmeasured, and is the only reason a dimension is listed in
     /// [`Score::unmeasured`].
     pub raw: Option<u32>,
-    /// `raw` min-maxed against `max`. `None` exactly when `raw` is `None`.
+    /// `raw` min-maxed against `max`. `None` when `raw` or `max` is `None`.
     pub normalised: Option<u8>,
-    pub max: u32,
+    /// The denominator. `None` when no file in this answer measured the dimension.
+    pub max: Option<u32>,
 }
 
 /// The five-dimension composite.
@@ -981,13 +982,16 @@ pub struct Weights {
 }
 
 /// The min-max denominators the normalisation used.
+///
+/// `None` for a dimension no file in this answer measured: it has no maximum, which is not a
+/// maximum of 0.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Maxima {
-    pub churn_commits: u32,
-    pub dependents: u32,
-    pub cochange_fanout: u32,
-    pub fix_commits: u32,
-    pub top_author_share: u8,
+    pub churn_commits: Option<u32>,
+    pub dependents: Option<u32>,
+    pub cochange_fanout: Option<u32>,
+    pub fix_commits: Option<u32>,
+    pub top_author_share: Option<u8>,
 }
 
 /// One declared dependency, verbatim from a manifest.
@@ -2260,7 +2264,11 @@ mod tests {
                     external_edges: 1,
                 },
             ],
-            community_edges: vec![AggregateEdge { a: 0, b: 1, weight: 4 }],
+            community_edges: vec![AggregateEdge {
+                a: 0,
+                b: 1,
+                weight: 4,
+            }],
             detection: Detection {
                 algorithm: "label_propagation".into(),
                 iterations: 1,
@@ -2281,13 +2289,19 @@ mod tests {
         let map = communities_map("crates/engramd");
         let dot = map.to_dot();
         assert!(dot.starts_with("graph arch_communities {"), "{dot}");
-        assert!(dot.contains("c0 [label=\"crates/engramd (3 files)\"]"), "{dot}");
+        assert!(
+            dot.contains("c0 [label=\"crates/engramd (3 files)\"]"),
+            "{dot}"
+        );
         assert!(dot.contains("c1 [label=\"other (2 files)\"]"), "{dot}");
         assert!(dot.contains("c0 -- c1 [label=\"4\"]"), "{dot}");
 
         let mermaid = map.to_mermaid();
         assert!(mermaid.starts_with("flowchart LR\n"), "{mermaid}");
-        assert!(mermaid.contains("c0[\"crates/engramd (3 files)\"]"), "{mermaid}");
+        assert!(
+            mermaid.contains("c0[\"crates/engramd (3 files)\"]"),
+            "{mermaid}"
+        );
         assert!(mermaid.contains("c1[\"other (2 files)\"]"), "{mermaid}");
         assert!(mermaid.contains("c0 --- |4| c1"), "{mermaid}");
     }

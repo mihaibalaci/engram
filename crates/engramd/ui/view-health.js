@@ -110,10 +110,13 @@
 
   function maximaLine(m) {
     if (!m) return null;
+    // null is a dimension no file here measured: it has no denominator, which is not 0.
+    const v = (x) => (x === null || x === undefined ? "—" : String(x));
     return el("p", { class: "caption" },
-      "Normalisation denominators in this answer: churn " + m.churn_commits +
-      " commit(s), dependents " + m.dependents + ", co-change fan-out " + m.cochange_fanout +
-      ", fix commits " + m.fix_commits + ", top-author share " + m.top_author_share + "%.");
+      "Normalisation denominators in this answer: churn " + v(m.churn_commits) +
+      " commit(s), dependents " + v(m.dependents) + ", co-change fan-out " + v(m.cochange_fanout) +
+      ", fix commits " + v(m.fix_commits) + ", top-author share " + v(m.top_author_share) +
+      (m.top_author_share === null ? "." : "%."));
   }
 
   function scoreCell(row) {

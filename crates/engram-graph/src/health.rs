@@ -113,51 +113,61 @@ impl Inputs {
 
 /// Per-dimension maxima over the candidate set in one response — the min-max denominator.
 ///
-/// Published, so the normalisation is inspectable rather than implied. `0` is a legitimate value
-/// and is handled explicitly: see [`score`].
+/// Published, so the normalisation is inspectable rather than implied. `Some(0)` is a legitimate
+/// value and is handled explicitly: see [`score`]. `None` is a dimension no row in the set
+/// measured: it has no maximum, so it is neither a denominator nor "uniform".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Maxima {
-    pub churn_commits: u32,
-    pub dependents: u32,
-    pub cochange_fanout: u32,
-    pub fix_commits: u32,
-    pub top_author_share: u8,
+    pub churn_commits: Option<u32>,
+    pub dependents: Option<u32>,
+    pub cochange_fanout: Option<u32>,
+    pub fix_commits: Option<u32>,
+    pub top_author_share: Option<u8>,
 }
 
 impl Maxima {
     #[must_use]
-    pub const fn of(&self, d: Dimension) -> u32 {
+    pub fn of(&self, d: Dimension) -> Option<u32> {
         match d {
             Dimension::Churn => self.churn_commits,
             Dimension::Dependents => self.dependents,
             Dimension::CoChangeFanout => self.cochange_fanout,
             Dimension::FixHistory => self.fix_commits,
-            Dimension::OwnershipConcentration => self.top_author_share as u32,
+            Dimension::OwnershipConcentration => self.top_author_share.map(u32::from),
         }
     }
 
     /// The maxima of a set of inputs, which is what a response computes over its candidates.
+    ///
+    /// A dimension stays `None` until some row measures it: an unmeasured row adds nothing, so
+    /// a set where nobody measured a dimension has no maximum for it rather than a maximum of 0.
     #[must_use]
     pub fn over<'a>(rows: impl IntoIterator<Item = &'a Inputs>) -> Self {
+        fn fold<T: Ord + Copy>(acc: Option<T>, v: Option<T>) -> Option<T> {
+            match (acc, v) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        }
         let mut m = Self::default();
         for r in rows {
-            m.churn_commits = m.churn_commits.max(r.churn_commits.unwrap_or(0));
-            m.dependents = m.dependents.max(r.dependents.unwrap_or(0));
-            m.cochange_fanout = m.cochange_fanout.max(r.cochange_fanout.unwrap_or(0));
-            m.fix_commits = m.fix_commits.max(r.fix_commits.unwrap_or(0));
-            m.top_author_share = m.top_author_share.max(r.top_author_share.unwrap_or(0));
+            m.churn_commits = fold(m.churn_commits, r.churn_commits);
+            m.dependents = fold(m.dependents, r.dependents);
+            m.cochange_fanout = fold(m.cochange_fanout, r.cochange_fanout);
+            m.fix_commits = fold(m.fix_commits, r.fix_commits);
+            m.top_author_share = fold(m.top_author_share, r.top_author_share);
         }
         m
     }
 
-    /// Dimensions whose maximum is `0` — measured, uniform, and therefore carrying no ranking
-    /// information. The caller attaches a `Note` per entry rather than letting a column of zeroes
-    /// read as a finding.
+    /// Dimensions whose maximum is `Some(0)` — measured, uniform, and therefore carrying no
+    /// ranking information. The caller attaches a `Note` per entry rather than letting a column
+    /// of zeroes read as a finding. A dimension nobody measured (`None`) is not uniform.
     #[must_use]
     pub fn uniform(&self) -> Vec<Dimension> {
         Dimension::ALL
             .into_iter()
-            .filter(|d| self.of(*d) == 0)
+            .filter(|d| self.of(*d) == Some(0))
             .collect()
     }
 }
@@ -173,8 +183,9 @@ pub struct Part {
     pub raw: Option<u32>,
     /// `raw` min-maxed against `max`, 0..=100. `None` exactly when `raw` is `None`.
     pub normalised: Option<u8>,
-    /// The denominator used, from [`Maxima`].
-    pub max: u32,
+    /// The denominator used, from [`Maxima`]. `None` when no row in the set measured this
+    /// dimension, so there was no denominator to use.
+    pub max: Option<u32>,
 }
 
 /// Weights in basis points, summing to [`WEIGHT_TOTAL_BP`].
@@ -251,10 +262,15 @@ pub struct Score {
 /// `maxima.churn_commits` is `0`. The rule, written out:
 ///
 /// ```text
-/// (None, _)    => None      unmeasured: out of the numerator and the denominator
-/// (Some(_), 0) => Some(0)   measured and uniform: contributes 0 at full weight
-/// (Some(v), m) => min-max
+/// (None, _)          => None      unmeasured: out of the numerator and the denominator
+/// (Some(_), None)    => None      no row measured it, so there is no denominator to normalise by
+/// (Some(_), Some(0)) => Some(0)   measured and uniform: contributes 0 at full weight
+/// (Some(v), Some(m)) => min-max
 /// ```
+///
+/// The second arm cannot arise from [`Maxima::over`] over a set containing this row (a measured
+/// row makes the maximum `Some`); it is stated so a hand-built `Maxima` cannot divide by a
+/// denominator nobody measured.
 ///
 /// So a uniform dimension stays **measured** and contributes zero, which is the honest reading:
 /// we looked, every file is the same, and this dimension cannot rank anything.
@@ -276,9 +292,11 @@ pub fn score(inputs: &Inputs, maxima: &Maxima, weights: &Weights) -> Score {
         let raw = inputs.raw(d);
         let max = maxima.of(d);
         let normalised = match (raw, max) {
-            (None, _) => None,
-            (Some(_), 0) => Some(0),
-            (Some(v), m) => Some(u8::try_from((u64::from(v) * 100) / u64::from(m)).unwrap_or(100)),
+            (None, _) | (Some(_), None) => None,
+            (Some(_), Some(0)) => Some(0),
+            (Some(v), Some(m)) => {
+                Some(u8::try_from((u64::from(v) * 100) / u64::from(m)).unwrap_or(100))
+            }
         };
         let weight_bp = weights.of(d);
         if let Some(n) = normalised {
@@ -583,11 +601,11 @@ mod tests {
 
     fn maxima() -> Maxima {
         Maxima {
-            churn_commits: 100,
-            dependents: 100,
-            cochange_fanout: 100,
-            fix_commits: 100,
-            top_author_share: 100,
+            churn_commits: Some(100),
+            dependents: Some(100),
+            cochange_fanout: Some(100),
+            fix_commits: Some(100),
+            top_author_share: Some(100),
         }
     }
 
@@ -667,7 +685,8 @@ mod tests {
         // The common case, not a corner: a repository whose history is one import commit has
         // every file at churn zero once bulk commits are excluded, so the maximum is zero too.
         let inputs = full(0, 0, 0, 0, 0);
-        let s = score(&inputs, &Maxima::default(), &Weights::default());
+        let uniform = Maxima::over([&inputs]);
+        let s = score(&inputs, &uniform, &Weights::default());
         assert_eq!(s.value, 0);
         assert_eq!(s.parts.len(), 5);
         assert!(
@@ -678,10 +697,61 @@ mod tests {
         assert_eq!(s.weight_total_bp, WEIGHT_TOTAL_BP);
         for p in &s.parts {
             assert_eq!(p.normalised, Some(0), "{:?}", p.dimension);
-            assert_eq!(p.max, 0);
+            assert_eq!(p.max, Some(0));
         }
         // And the caller can see which dimensions carry no ranking information.
-        assert_eq!(Maxima::default().uniform(), Dimension::ALL.to_vec());
+        assert_eq!(uniform.uniform(), Dimension::ALL.to_vec());
+    }
+
+    #[test]
+    fn an_unmeasured_dimension_has_no_maximum_and_is_not_uniform() {
+        // M2: folding `None` into 0 made a dimension nobody measured look measured and uniform.
+        let a = Inputs {
+            dependents: Some(0),
+            ..Inputs::default()
+        };
+        let b = Inputs {
+            dependents: Some(0),
+            ..Inputs::default()
+        };
+        let m = Maxima::over([&a, &b]);
+        assert_eq!(m.dependents, Some(0));
+        assert_eq!(m.churn_commits, None);
+        assert_eq!(m.cochange_fanout, None);
+        assert_eq!(m.fix_commits, None);
+        assert_eq!(m.top_author_share, None);
+        assert_eq!(
+            m.uniform(),
+            vec![Dimension::Dependents],
+            "only the measured-and-identical dimension is uniform"
+        );
+        assert!(
+            Maxima::default().uniform().is_empty(),
+            "nothing measured, nothing uniform"
+        );
+    }
+
+    #[test]
+    fn a_part_over_an_unmeasured_dimension_has_no_denominator() {
+        let row = Inputs {
+            churn_commits: Some(3),
+            ..Inputs::default()
+        };
+        let s = score(&row, &Maxima::over([&row]), &Weights::default());
+        for p in &s.parts {
+            if p.dimension == Dimension::Churn {
+                assert_eq!(p.max, Some(3));
+                assert_eq!(p.normalised, Some(100));
+            } else {
+                assert_eq!(p.max, None, "{:?} was never measured", p.dimension);
+                assert_eq!(p.normalised, None);
+            }
+        }
+        // A hand-built maxima that leaves a measured dimension without a denominator cannot
+        // normalise it, and says so by leaving it out.
+        let s = score(&row, &Maxima::default(), &Weights::default());
+        assert_eq!(s.parts[0].normalised, None);
+        assert!(s.unmeasured.contains(&Dimension::Churn));
     }
 
     #[test]
@@ -711,8 +781,8 @@ mod tests {
     fn a_value_above_the_maximum_clamps_rather_than_overflowing() {
         let inputs = full(500, 0, 0, 0, 0);
         let m = Maxima {
-            churn_commits: 100,
-            ..Maxima::default()
+            churn_commits: Some(100),
+            ..Maxima::over([&inputs])
         };
         let s = score(&inputs, &m, &Weights::default());
         assert_eq!(s.parts[0].normalised, Some(100));
@@ -951,12 +1021,13 @@ mod tests {
             ..Inputs::default()
         };
         let m = Maxima::over([&a, &b]);
-        assert_eq!(m.churn_commits, 9);
+        assert_eq!(m.churn_commits, Some(9));
         assert_eq!(
-            m.dependents, 1,
+            m.dependents,
+            Some(1),
             "an unmeasured row must not raise a maximum"
         );
-        assert_eq!(m.top_author_share, 40);
+        assert_eq!(m.top_author_share, Some(40));
     }
 
     #[test]
