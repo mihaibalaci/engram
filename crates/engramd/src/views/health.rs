@@ -535,9 +535,10 @@ pub fn hotspots_from(a: &HotspotAssembly<'_>) -> HealthResult {
                 },
                 fix_commits: inputs.fix_commits,
                 top_author_share: inputs.top_author_share,
-                commits_excluded_as_bulk: match a.histories.get(path) {
-                    Some(h) => h.commits_excluded_as_bulk,
-                    None => 0,
+                commits_excluded_as_bulk: match (a.history.usable(), a.histories.get(path)) {
+                    (false, _) => None,
+                    (true, Some(h)) => Some(h.commits_excluded_as_bulk),
+                    (true, None) => Some(0),
                 },
                 rank: engram_graph::hotspot_rank(inputs),
                 score,
@@ -579,7 +580,7 @@ pub fn hotspots_from(a: &HotspotAssembly<'_>) -> HealthResult {
         lens: a.lens.map(wire::dimension),
         dimensions: wire::dimensions(&Dimensions::all()),
         history_unmeasured_reason: a.history.unmeasured_reason.clone(),
-        history: Some(a.history.meta(a.observed_since)),
+        history: a.history.usable().then(|| a.history.meta(a.observed_since)),
         limit_applied: a.limit,
         derivation: wire::derivation(&derivation),
         notes: response_notes,
@@ -629,10 +630,13 @@ pub fn ownership_from(
     let mut response_notes = vec![notes::ownership()];
     push_history_notes(&mut response_notes, facts);
 
+    // No walk happened, so there is no table: an empty one would say "nothing was attributable,
+    // and that is a measurement" (design E-12). The reason travels as
+    // `history_unmeasured_reason`.
     HealthResult {
         dimension: HealthDimension::Ownership.token().to_owned(),
         hotspots: None,
-        ownership: Some(rows),
+        ownership: facts.usable().then_some(rows),
         dead_code: None,
         trend: None,
         // No composite in this dimension, so no weights and no denominators. Non-optional
@@ -642,7 +646,7 @@ pub fn ownership_from(
         lens: None,
         dimensions: wire::dimensions(&Dimensions::all()),
         history_unmeasured_reason: facts.unmeasured_reason.clone(),
-        history: Some(facts.meta(None)),
+        history: facts.usable().then(|| facts.meta(None)),
         limit_applied: limit,
         derivation: wire::derivation(&derivation),
         notes: response_notes,
@@ -743,18 +747,20 @@ pub fn trend_from(
     let mut response_notes = vec![notes::trend(), notes::fix_history()];
     push_history_notes(&mut response_notes, facts);
 
+    // No walk happened, so there are no weeks: twelve zero-commit buckets would be an invented
+    // measurement (design E-12). The reason travels as `history_unmeasured_reason`.
     HealthResult {
         dimension: HealthDimension::Trend.token().to_owned(),
         hotspots: None,
         ownership: None,
         dead_code: None,
-        trend: Some(trend.clone()),
+        trend: facts.usable().then(|| trend.clone()),
         weights: None,
         maxima: None,
         lens: None,
         dimensions: wire::dimensions(&Dimensions::all()),
         history_unmeasured_reason: facts.unmeasured_reason.clone(),
-        history: Some(facts.meta(None)),
+        history: facts.usable().then(|| facts.meta(None)),
         limit_applied: limit,
         derivation: wire::derivation(&derivation),
         notes: response_notes,
@@ -1515,6 +1521,105 @@ mod tests {
                 .iter()
                 .any(|n| n.blind_spot.contains("no commits on HEAD"))
         );
+    }
+
+    fn no_commits_on_head() -> HistoryFacts {
+        HistoryFacts {
+            window_days: 90,
+            commits_examined: 0,
+            cap_hit: false,
+            stopped_early: false,
+            oldest_seen: None,
+            unmeasured_reason: Some("no commits on HEAD".to_owned()),
+        }
+    }
+
+    #[test]
+    fn an_unmeasured_history_publishes_no_trend_and_no_ownership_rows() {
+        // M1 / design E-12: twelve zero-commit weeks and an empty ownership table under a
+        // complete ledger read as measurements of a history nobody walked.
+        let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
+        let facts = no_commits_on_head();
+        let trend = trend_from(
+            &base,
+            &trend_of(&Walked::default(), 1_000_000),
+            &facts,
+            10,
+            0,
+        );
+        assert!(trend.trend.is_none(), "no walk, no weeks");
+        assert!(trend.history.is_none(), "no walk, no window");
+        assert_eq!(
+            trend.history_unmeasured_reason.as_deref(),
+            Some("no commits on HEAD")
+        );
+
+        let ownership = ownership_from(&base, &BTreeMap::new(), &facts, 10, 0);
+        assert!(ownership.ownership.is_none(), "no walk, no table");
+        assert!(ownership.history.is_none());
+        assert_eq!(
+            ownership.history_unmeasured_reason.as_deref(),
+            Some("no commits on HEAD")
+        );
+
+        // And with a usable history the same calls still publish their measurement.
+        let usable = facts_for(&walked(vec![]), 90);
+        assert!(
+            trend_from(
+                &base,
+                &trend_of(&Walked::default(), 1_000_000),
+                &usable,
+                10,
+                0
+            )
+            .trend
+            .is_some()
+        );
+        assert!(
+            ownership_from(&base, &BTreeMap::new(), &usable, 10, 0)
+                .ownership
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_unmeasured_history_leaves_bulk_exclusions_unmeasured() {
+        let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
+        let assemble = |facts: &HistoryFacts| {
+            let inputs = hotspot_inputs(
+                &base,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &no_fanout(),
+                facts,
+                Some(1),
+            );
+            hotspots_from(&HotspotAssembly {
+                base: &base,
+                page: hotspot_page(&inputs, 10),
+                bursts: BTreeMap::new(),
+                observed_since: Some(1),
+                fanout_truncated: false,
+                histories: &BTreeMap::new(),
+                history: facts,
+                lens: None,
+                limit: 10,
+                build_ms: 0,
+            })
+        };
+        let unmeasured = assemble(&no_commits_on_head());
+        let row = &unmeasured.hotspots.as_ref().unwrap()[0];
+        assert_eq!(row.commits_excluded_as_bulk, None, "never measured");
+        assert!(unmeasured.history.is_none());
+
+        let measured = assemble(&facts_for(&walked(vec![]), 90));
+        let row = &measured.hotspots.as_ref().unwrap()[0];
+        assert_eq!(
+            row.commits_excluded_as_bulk,
+            Some(0),
+            "walked, and no bulk commit touched it"
+        );
+        assert!(measured.history.is_some());
     }
 
     #[test]

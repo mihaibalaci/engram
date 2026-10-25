@@ -821,6 +821,55 @@ fn the_communities_scope_draws_communities_in_both_graph_formats() {
     assert_eq!(grouped["scope"], "communities");
 }
 
+#[test]
+fn a_repository_with_no_commits_reports_history_as_not_measured() {
+    // M1. With no commits on HEAD nothing was walked, yet trend published twelve zero-commit
+    // weeks and ownership said its empty table was "a measurement" (design E-12).
+    let h = Harness::new();
+    h.write("src/lib.rs", "mod a;\n");
+    h.write("src/a.rs", "pub fn a() {}\n");
+    attach_and_scan(&h);
+
+    let trend = &h.json(&["health", "--trend"])["health"];
+    assert!(
+        trend["history_unmeasured_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("no commits")),
+        "the reason travels with the answer: {trend}"
+    );
+    assert!(
+        trend["trend"].is_null(),
+        "no history was walked, so there are no weeks to publish: {}",
+        trend["trend"]
+    );
+
+    let ownership = &h.json(&["health", "--ownership"])["health"];
+    assert!(
+        ownership["ownership"].is_null(),
+        "no history was walked, so there is no ownership table: {}",
+        ownership["ownership"]
+    );
+
+    let text = h.ok(&["health", "--ownership"]);
+    assert!(!text.contains("that is a measurement"), "{text}");
+    assert!(text.contains("not measured"), "{text}");
+
+    let text = h.ok(&["health", "--trend"]);
+    assert!(text.contains("not measured"), "{text}");
+    assert!(
+        !text.contains("starting  commits"),
+        "no bucket table:\n{text}"
+    );
+
+    let hot = &h.json(&["health", "--hotspots"])["health"];
+    for row in hot["hotspots"].as_array().expect("hotspot rows") {
+        assert!(
+            row["commits_excluded_as_bulk"].is_null(),
+            "bulk exclusion was never measured: {row}"
+        );
+    }
+}
+
 fn symbol_triples(r: &Value) -> Vec<(String, String, u64)> {
     r["symbols"]
         .as_array()

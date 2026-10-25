@@ -175,7 +175,7 @@
           vCell(row.engram_bursts),
           vCell(row.fix_commits, lensCol === "fix commits" ? "lens" : null),
           vCellPct(row.top_author_share, lensCol === "top author" ? "lens" : null),
-          el("td", { class: "num" }, String(row.commits_excluded_as_bulk)),
+          vCell(row.commits_excluded_as_bulk),
           scoreCell(row)))));
       out.push(el("p", { class: "legend" }, NOT_MEASURED_LEGEND));
       out.push(el("p", { class: "legend" },
@@ -191,12 +191,22 @@
     finish(out);
   }
 
+  // A history dimension whose history was not walked: absent with its reason. Never the empty
+  // table, which would read as a measurement of a history nobody looked at.
+  function historyNotMeasured(h, sentence) {
+    finish([el("p", {}, sentence + " — " + h.history_unmeasured_reason + ".")]);
+  }
+
   // -------------------------------------------------------------------------
   // Ownership
   // -------------------------------------------------------------------------
 
   function renderOwnership() {
     const h = state.data;
+    if (h.ownership === null && h.history_unmeasured_reason) {
+      historyNotMeasured(h, "Ownership: not measured");
+      return;
+    }
     let rows = h.ownership || [];
     const out = [];
     out.push(el("p", {},
@@ -300,6 +310,11 @@
 
   function renderTrend() {
     const h = state.data;
+    if (h.trend === null && h.history_unmeasured_reason) {
+      finish([el("p", {}, "Trend: not measured — " + h.history_unmeasured_reason +
+        ". There is no history to bucket, so no weeks are shown.")]);
+      return;
+    }
     const t = h.trend;
     const out = [];
     out.push(el("p", {}, "Trend — churn and fix history, bucketed from git commits."));

@@ -1304,11 +1304,10 @@ pub fn health_hotspots(h: &HealthResult) {
                     score.unmeasured.join(", ")
                 );
             }
-            if row.commits_excluded_as_bulk > 0 {
-                println!(
-                    "       {} commit(s) excluded as bulk edits",
-                    row.commits_excluded_as_bulk
-                );
+            if let Some(n) = row.commits_excluded_as_bulk
+                && n > 0
+            {
+                println!("       {n} commit(s) excluded as bulk edits");
             }
         }
         println!("  {NOT_MEASURED}");
@@ -1321,7 +1320,34 @@ pub fn health_hotspots(h: &HealthResult) {
     coverage(&h.coverage);
 }
 
+/// What a history dimension says when git history was not walked (M1): absent with its reason,
+/// which is neither an empty measurement nor a bug.
+fn history_not_measured(dimension: &str, reason: &str) -> String {
+    match dimension {
+        "trend" => format!(
+            "Trend: not measured — {reason}. There is no history to bucket, so no weeks are shown."
+        ),
+        "ownership" => format!("Ownership: not measured — {reason}."),
+        other => format!("{other}: not measured — {reason}."),
+    }
+}
+
+/// The tail every unmeasured history dimension prints, after its one sentence.
+fn history_unmeasured_tail(h: &HealthResult) {
+    history_meta(h);
+    dimensions(&h.dimensions);
+    notes(&h.notes);
+    coverage(&h.coverage);
+}
+
 pub fn health_ownership(h: &HealthResult) {
+    if h.ownership.is_none()
+        && let Some(reason) = &h.history_unmeasured_reason
+    {
+        println!("{}", history_not_measured("ownership", reason));
+        history_unmeasured_tail(h);
+        return;
+    }
     let Some(rows) = h.ownership.as_deref() else {
         println!("The daemon answered the ownership dimension with no ownership field. That is a");
         println!("bug in engram rather than an empty result; please report it.");
@@ -1453,6 +1479,13 @@ pub fn health_dead_code(h: &HealthResult) {
 }
 
 pub fn health_trend(h: &HealthResult) {
+    if h.trend.is_none()
+        && let Some(reason) = &h.history_unmeasured_reason
+    {
+        println!("{}", history_not_measured("trend", reason));
+        history_unmeasured_tail(h);
+        return;
+    }
     let Some(t) = h.trend.as_ref() else {
         println!("The daemon answered the trend dimension with no trend field. That is a bug in");
         println!("engram rather than an empty result; please report it.");
@@ -1634,6 +1667,21 @@ mod tests {
         assert_eq!(cell_rank(Some(0.0)), "0.0");
         assert_eq!(cell_rank(None), "—");
         assert!(NOT_MEASURED.contains("never zero"));
+    }
+
+    #[test]
+    fn a_dimension_absent_for_unmeasured_history_is_neither_a_bug_nor_a_measurement() {
+        for dimension in ["trend", "ownership"] {
+            let said = history_not_measured(dimension, "no commits on HEAD");
+            assert!(said.contains("not measured"), "{said}");
+            assert!(
+                said.contains("no commits on HEAD"),
+                "the reason is named: {said}"
+            );
+            assert!(!said.contains("measurement"), "{said}");
+            assert!(!said.contains("bug"), "{said}");
+        }
+        assert!(history_not_measured("trend", "x").contains("no weeks are shown"));
     }
 
     #[test]

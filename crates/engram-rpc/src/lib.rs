@@ -1269,7 +1269,9 @@ pub struct HotspotRow {
     pub engram_bursts: Option<u32>,
     pub fix_commits: Option<u32>,
     pub top_author_share: Option<u8>,
-    pub commits_excluded_as_bulk: u32,
+    /// Commits touching this file that were excluded as bulk edits. `None` when git history was
+    /// not measured; `Some(0)` when it was and no bulk commit touched the file.
+    pub commits_excluded_as_bulk: Option<u32>,
     /// The sort key: churn x dependents x co-change fan-out over the measured factors. `None`
     /// when all three are unmeasured, and such a row sorts after every ranked one.
     pub rank: Option<f64>,
@@ -1345,7 +1347,8 @@ pub struct HealthResult {
     pub dimensions: Dimensions,
     /// Why git history is unusable, when it is. `None` means history was read.
     pub history_unmeasured_reason: Option<String>,
-    /// The window of the data returned. `None` on `dead_code`, which walks no history.
+    /// The window of the data returned. `None` where no walk happened: on `dead_code`, which
+    /// walks no history, and on every history dimension when `history_unmeasured_reason` is set.
     pub history: Option<HistoryMeta>,
     pub limit_applied: u32,
     pub derivation: Derivation,
@@ -2170,7 +2173,7 @@ mod tests {
                 engram_bursts: Some(0),
                 fix_commits: Some(0),
                 top_author_share: None,
-                commits_excluded_as_bulk: 0,
+                commits_excluded_as_bulk: Some(0),
                 rank: Some(2.0),
                 score: None,
                 absence: None,
