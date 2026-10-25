@@ -1220,7 +1220,8 @@ fn graph_totals_line(t: &engram_rpc::GraphTotals) -> String {
 
 /// The dead-code tier counts, labelled when the page was budget-stopped. Iterated rather than
 /// spelled out, so a tier this build does not produce is not invented here with a zero beside
-/// it. `unclassified` counts the candidates not read, so it is exact either way.
+/// it. Only tiers `a` and `b` depend on reading a file, so only they are lower bounds; `c` is
+/// decided without a read and `unclassified` counts the candidates not read.
 fn tier_counts_line(counts: &std::collections::BTreeMap<String, u32>, lower_bound: bool) -> String {
     if counts.is_empty() {
         return "  counted by tier  none".to_owned();
@@ -1228,7 +1229,7 @@ fn tier_counts_line(counts: &std::collections::BTreeMap<String, u32>, lower_boun
     let cells: Vec<String> = counts
         .iter()
         .map(|(tier, n)| {
-            if lower_bound && tier != "unclassified" {
+            if lower_bound && (tier == "a" || tier == "b") {
                 format!("{tier}: at least {n}")
             } else {
                 format!("{tier}: {n}")
@@ -1770,13 +1771,18 @@ mod tests {
 
         let mut counts = std::collections::BTreeMap::new();
         counts.insert("a".to_owned(), 2);
+        counts.insert("c".to_owned(), 1);
         counts.insert("unclassified".to_owned(), 3);
         assert_eq!(
             tier_counts_line(&counts, false),
-            "  counted by tier  a: 2 · unclassified: 3"
+            "  counted by tier  a: 2 · c: 1 · unclassified: 3"
         );
         let line = tier_counts_line(&counts, true);
         assert!(line.contains("a: at least 2"), "{line}");
+        assert!(
+            line.contains("c: 1 "),
+            "c is decided without a read: {line}"
+        );
         assert!(
             line.contains("unclassified: 3 "),
             "unclassified is exact: {line}"

@@ -309,9 +309,9 @@
     if (!d.candidates.length) {
       out.push(el("p", {}, vEmptiness(h.derivation.complete, "candidates")));
     } else {
-      // A budget-stopped page labels its a/b counts beside the numbers (G7); unclassified counts
-      // the candidates not read, so it is exact either way.
-      const least = (k) => (d.lower_bound && k !== "unclassified" ? "at least " : "");
+      // A budget-stopped page labels its a/b counts beside the numbers (G7): only those depend
+      // on reading a file. c is decided without a read, and unclassified counts the unread.
+      const least = (k) => (d.lower_bound && (k === "a" || k === "b") ? "at least " : "");
       out.push(el("p", { class: "caption" }, "tiers in this answer: " +
         Object.entries(d.tier_counts).map(([k, v]) => k + " → " + least(k) + v).join(", ") +
         (d.lower_bound ? " — " + LOWER_BOUND : "") +
