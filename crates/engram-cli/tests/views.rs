@@ -1074,6 +1074,7 @@ fn a_symbol_index_too_large_to_derive_refuses_and_names_the_flags_that_narrow_it
     let r = &narrowed["arch_symbols"];
     assert_eq!(r["derivation"]["complete"], Value::Bool(true), "{r}");
     assert!(!r["symbols"].as_array().expect("symbols").is_empty(), "{r}");
+    assert_eq!(r["lower_bound"], false, "a complete read is exact");
 
     // Narrowed *wide*, past the file budget, it pages. A filter matching more files than one
     // request reads is the case the budget exists for, and the budget owes the caller both a
@@ -1092,6 +1093,22 @@ fn a_symbol_index_too_large_to_derive_refuses_and_names_the_flags_that_narrow_it
         r["derivation"]["complete"],
         Value::Bool(false),
         "a page the budget stopped is not complete: {r}"
+    );
+    // G7: its counts are published, labelled as lower bounds beside the number.
+    assert_eq!(r["lower_bound"], true, "{}", r["lower_bound"]);
+    let text = h.ok(&[
+        "architecture",
+        "symbols",
+        "--file",
+        "src/",
+        "--limit",
+        "5000",
+    ]);
+    assert!(
+        text.lines().any(|l| l.contains("declarations")
+            && l.contains("at least")
+            && l.contains("lower bound")),
+        "the lower-bound label sits on the count's own line"
     );
     assert!(
         r["derivation"]["files_needed"]

@@ -1119,6 +1119,7 @@ pub fn architecture_deps(d: &DepsResult) {
 
 pub fn architecture_symbols(s: &SymbolsResult, invocation: &str) {
     println!("Declarations, and the files whose import statements name each one.");
+    println!("{}", symbols_count_line(s.symbols.len(), s.lower_bound));
     println!("  limit            {}", s.limit_applied);
     if s.importer_lookup_truncated {
         println!(
@@ -1188,6 +1189,57 @@ pub fn architecture_symbols(s: &SymbolsResult, invocation: &str) {
     notes(&s.notes);
     coverage(&s.coverage);
     continuation(invocation, s.next_cursor.as_deref());
+}
+
+/// What a count built from an incomplete read says beside itself (G7).
+const LOWER_BOUND: &str = "a lower bound: this answer did not read every file it needed";
+
+/// The declaration count on a symbol page, labelled when the read was budget-stopped.
+fn symbols_count_line(n: usize, lower_bound: bool) -> String {
+    if lower_bound {
+        format!("  declarations     at least {n} on this page — {LOWER_BOUND}")
+    } else {
+        format!("  declarations     {n} on this page")
+    }
+}
+
+/// The repository-wide totals of one graph level, labelled when they count a partial read.
+fn graph_totals_line(t: &engram_rpc::GraphTotals) -> String {
+    if t.lower_bound {
+        format!(
+            "  repository       at least {} node(s), {} edge(s) at this level — {LOWER_BOUND}",
+            t.nodes_at_level, t.edges_at_level
+        )
+    } else {
+        format!(
+            "  repository       {} node(s), {} edge(s) at this level",
+            t.nodes_at_level, t.edges_at_level
+        )
+    }
+}
+
+/// The dead-code tier counts, labelled when the page was budget-stopped. Iterated rather than
+/// spelled out, so a tier this build does not produce is not invented here with a zero beside
+/// it. `unclassified` counts the candidates not read, so it is exact either way.
+fn tier_counts_line(counts: &std::collections::BTreeMap<String, u32>, lower_bound: bool) -> String {
+    if counts.is_empty() {
+        return "  counted by tier  none".to_owned();
+    }
+    let cells: Vec<String> = counts
+        .iter()
+        .map(|(tier, n)| {
+            if lower_bound && tier != "unclassified" {
+                format!("{tier}: at least {n}")
+            } else {
+                format!("{tier}: {n}")
+            }
+        })
+        .collect();
+    if lower_bound {
+        format!("  counted by tier  {} — {LOWER_BOUND}", cells.join(" · "))
+    } else {
+        format!("  counted by tier  {}", cells.join(" · "))
+    }
 }
 
 /// What a symbol row says when the importer lookup stopped at its limit before finishing its
@@ -1425,21 +1477,7 @@ pub fn health_dead_code(h: &HealthResult) {
     if let Some(limit) = h.limit_applied {
         println!("  limit            {limit}");
     }
-    // Iterated rather than spelled out, so a tier this build does not produce is not invented
-    // here with a zero beside it.
-    let counts: Vec<String> = dc
-        .tier_counts
-        .iter()
-        .map(|(tier, n)| format!("{tier}: {n}"))
-        .collect();
-    println!(
-        "  counted by tier  {}",
-        if counts.is_empty() {
-            "none".to_owned()
-        } else {
-            counts.join(" · ")
-        }
-    );
+    println!("{}", tier_counts_line(&dc.tier_counts, dc.lower_bound));
     if dc.entry_paths_dropped > 0 {
         println!(
             "  entry points     {} declared entry path(s) did not resolve to a file in this tree",
@@ -1578,10 +1616,7 @@ pub fn graph_level(g: &GraphResult, invocation: &str) {
         "  this page        {} node(s), {} edge(s)",
         g.totals.nodes_returned, g.totals.edges_returned
     );
-    println!(
-        "  repository       {} node(s), {} edge(s) at this level",
-        g.totals.nodes_at_level, g.totals.edges_at_level
-    );
+    println!("{}", graph_totals_line(&g.totals));
     println!("  limit            {}", g.limit_applied);
     if let Some(line) = graph_cap_line(g) {
         println!("  import edges     {line}");
@@ -1704,6 +1739,49 @@ mod tests {
             assert!(!said.contains("bug"), "{said}");
         }
         assert!(history_not_measured("trend", "x").contains("no weeks are shown"));
+    }
+
+    #[test]
+    fn an_incomplete_count_says_it_is_a_lower_bound_on_its_own_line() {
+        // G7: the lower-bound statement used to come after the counts, in the derivation block.
+        // It now sits on the same line as each count built from an incomplete read.
+        assert_eq!(
+            symbols_count_line(3, false),
+            "  declarations     3 on this page"
+        );
+        let partial = symbols_count_line(3, true);
+        assert!(
+            partial.contains("at least 3") && partial.contains("lower bound"),
+            "{partial}"
+        );
+
+        let mut t = engram_rpc::GraphTotals {
+            nodes_at_level: 7,
+            edges_at_level: 9,
+            nodes_returned: 7,
+            edges_returned: 9,
+            lower_bound: false,
+        };
+        assert!(!graph_totals_line(&t).contains("lower bound"));
+        t.lower_bound = true;
+        let line = graph_totals_line(&t);
+        assert!(line.contains("at least 7 node(s), 9 edge(s)"), "{line}");
+        assert!(line.contains("lower bound"), "{line}");
+
+        let mut counts = std::collections::BTreeMap::new();
+        counts.insert("a".to_owned(), 2);
+        counts.insert("unclassified".to_owned(), 3);
+        assert_eq!(
+            tier_counts_line(&counts, false),
+            "  counted by tier  a: 2 · unclassified: 3"
+        );
+        let line = tier_counts_line(&counts, true);
+        assert!(line.contains("a: at least 2"), "{line}");
+        assert!(
+            line.contains("unclassified: 3 "),
+            "unclassified is exact: {line}"
+        );
+        assert!(line.contains("lower bound"), "{line}");
     }
 
     #[test]

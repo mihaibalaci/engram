@@ -445,7 +445,10 @@
     const s = state.symbols.data;
     if (!s) return;
     const out = [];
-    out.push(el("p", {}, "Symbol index — " + s.symbols.length + " top-level declaration(s) in this answer."));
+    out.push(el("p", {}, s.lower_bound
+      ? "Symbol index — at least " + s.symbols.length + " top-level declaration(s) in this answer — " +
+        LOWER_BOUND + "."
+      : "Symbol index — " + s.symbols.length + " top-level declaration(s) in this answer."));
     out.push(el("p", { class: "legend" }, NOT_A_CALL_GRAPH));
     if (s.importer_lookup_truncated) {
       out.push(el("p", { class: "caption" },

@@ -660,6 +660,9 @@ pub fn symbols_from(
         limit_applied: params.limit,
         importer_lookup_truncated: importers.truncated,
         importer_lookup_limit: lookup_limit,
+        // A count over the files read can only grow as more are read, so a budget-stopped page
+        // is published as a labelled lower bound rather than dropped (G7; see `ledger`).
+        lower_bound: !ledger.complete,
         next_cursor,
         notes,
         coverage: coverage.clone(),
@@ -1195,6 +1198,46 @@ mod tests {
             whole.next_cursor.is_none(),
             "a complete answer must not offer a next page"
         );
+    }
+
+    #[test]
+    fn a_budget_stopped_symbol_page_says_its_counts_are_lower_bounds() {
+        // G7: the page's rows are what the read reached, so they are labelled, not dropped.
+        let base = base_with(&["src/a.rs"], &[], 0, false);
+        let mut declarations = BTreeMap::new();
+        declarations.insert("src/a.rs".to_owned(), vec![declaration("one", 1)]);
+        let mut stopped = Derivation {
+            files_needed: 5,
+            files_read: 2,
+            files_over_budget: 3,
+            budget_files: 2,
+            budget_exhausted: true,
+            ..Derivation::default()
+        };
+        stopped.settle();
+        let params = SymbolParams {
+            limit: 10,
+            ..Default::default()
+        };
+        let partial = symbols_from(
+            &base.coverage,
+            &declarations,
+            &uncut(vec![]),
+            5_000,
+            &stopped,
+            &params,
+        );
+        assert!(partial.lower_bound);
+        assert_eq!(partial.symbols.len(), 1, "published, not dropped");
+        let whole = symbols_from(
+            &base.coverage,
+            &declarations,
+            &uncut(vec![]),
+            5_000,
+            &Derivation::nothing(),
+            &params,
+        );
+        assert!(!whole.lower_bound, "a complete read is not a lower bound");
     }
 
     #[test]

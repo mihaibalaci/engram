@@ -342,6 +342,9 @@ pub fn graph_from(i: &GraphInputs<'_>) -> RpcResult<GraphResult> {
             edges_at_level: totals_edges,
             nodes_returned: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
             edges_returned: u32::try_from(edges.len()).unwrap_or(u32::MAX),
+            // The symbol level counts what it read; the other three count every edge (H2).
+            lower_bound: i.level == Level::Symbol
+                && (i.edges_truncated || i.derivation.as_ref().is_some_and(|d| !d.complete)),
         },
         nodes,
         edges,
@@ -1160,6 +1163,48 @@ mod tests {
                 .any(|n| n.derived_from.contains("every edge in this repository")),
             "the symbol level does not recount its totals"
         );
+    }
+
+    #[test]
+    fn a_budget_stopped_symbol_level_says_its_totals_are_lower_bounds() {
+        let base = base_with(&["a.rs", "b.rs"], &[], 0, false);
+        let mut declarations = BTreeMap::new();
+        declarations.insert("b.rs".to_owned(), vec![declaration("beta")]);
+        let mut stopped = Derivation {
+            files_needed: 2,
+            files_read: 1,
+            files_over_budget: 1,
+            budget_files: 1,
+            budget_exhausted: true,
+            ..Derivation::default()
+        };
+        stopped.settle();
+        let file = Some(NodeId::File("b.rs".to_owned()));
+        let build = |ledger: Derivation, truncated: bool| {
+            graph_from(&GraphInputs {
+                declarations: declarations.clone(),
+                derivation: Some(ledger),
+                edges_truncated: truncated,
+                ..inputs(&base, &[], Level::Symbol, file.clone())
+            })
+            .unwrap()
+        };
+        assert!(build(stopped.clone(), false).totals.lower_bound);
+        assert!(
+            build(Derivation::nothing(), true).totals.lower_bound,
+            "a cut importer lookup leaves the symbol totals short too"
+        );
+        assert!(!build(Derivation::nothing(), false).totals.lower_bound);
+
+        // The repo, module and file levels count every edge, so they are never lower bounds.
+        for level in [Level::Repo, Level::Module, Level::File] {
+            let got = graph_from(&GraphInputs {
+                edges_truncated: true,
+                ..inputs(&base, &[], level, None)
+            })
+            .unwrap();
+            assert!(!got.totals.lower_bound, "{}", got.level);
+        }
     }
 
     #[test]

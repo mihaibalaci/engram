@@ -1001,6 +1001,7 @@ pub fn dead_code_from(i: &DeadCodeInputs<'_>) -> HealthResult {
             entry_paths_dropped: i.facts.entry_paths_dropped,
             manifests_failed: u32::try_from(manifest_failures.len()).unwrap_or(u32::MAX),
             manifest_failures,
+            lower_bound: !i.ledger.complete,
         }),
         trend: None,
         weights: None,
@@ -2165,6 +2166,48 @@ mod tests {
             .find(|n| n.subject == "import edges" && n.derived_from.contains("older scanner"))
             .expect("an incomplete graph says how much is left");
         assert!(note.derived_from.contains('4'), "{}", note.derived_from);
+    }
+
+    #[test]
+    fn a_budget_stopped_dead_code_page_says_its_tier_counts_are_lower_bounds() {
+        let paths: Vec<String> = (0..3).map(|i| format!("src/f{i}.rs")).collect();
+        let listed: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let scanned: Vec<(&str, engram_store::ScanRow)> =
+            listed.iter().map(|p| (*p, scan_row())).collect();
+        let base = base_with(&listed, &scanned, 0, false);
+        let facts = engram_graph::tree_facts(&[], &base.tree.paths);
+        let mut flags = ContentFlags::default();
+        flags.note_file("src/f0.rs", "pub fn lonely() {}\n");
+        let mut stopped = Derivation {
+            files_needed: 3,
+            files_read: 1,
+            files_over_budget: 2,
+            budget_files: 1,
+            budget_exhausted: true,
+            ..Derivation::default()
+        };
+        stopped.settle();
+        let at = |ledger: &Derivation| {
+            dead_code_from(&DeadCodeInputs {
+                base: &base,
+                dependents: &BTreeMap::new(),
+                facts: &facts,
+                unreadable_manifests: &[],
+                flags: &flags,
+                ledger,
+                limit: 500,
+            })
+            .dead_code
+            .unwrap()
+        };
+        let partial = at(&stopped);
+        assert!(partial.lower_bound);
+        assert_eq!(
+            partial.tier_counts.get("a").copied(),
+            Some(1),
+            "published, not dropped"
+        );
+        assert!(!at(&Derivation::nothing()).lower_bound);
     }
 
     #[test]

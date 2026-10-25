@@ -639,12 +639,15 @@
   function updateCaption(set, edgesDrawn, edgesTotal) {
     if (!captionEl || !G.data) return;
     const t = G.data.totals;
+    // A total counted from an incomplete read says so beside the number (G7).
+    const least = t.lower_bound ? "at least " : "";
     const parts = [
       "Showing " + G.drawn.nodes + " drawn item(s) for " + set.visibleTotal +
-      " node(s) in view, of " + t.nodes_returned + " loaded and " + t.nodes_at_level +
+      " node(s) in view, of " + t.nodes_returned + " loaded and " + least + t.nodes_at_level +
       " at the " + G.data.level + " level in this repository.",
       "Edges: " + edgesDrawn + " drawn of " + edgesTotal + " in view, " + t.edges_returned +
-      " loaded, " + t.edges_at_level + " at this level.",
+      " loaded, " + least + t.edges_at_level + " at this level" +
+      (t.lower_bound ? " — " + LOWER_BOUND + "." : "."),
     ];
     if (G.data.edges_truncated) {
       parts.push(G.data.level === "symbol"
@@ -665,7 +668,7 @@
     captionEl.textContent = parts.join(" ");
     canvas.setAttribute("aria-label",
       "Knowledge graph, " + G.data.level + " level. " + G.drawn.nodes + " item(s) drawn, " +
-      t.nodes_returned + " node(s) and " + t.edges_returned + " edge(s) loaded, of " +
+      t.nodes_returned + " node(s) and " + t.edges_returned + " edge(s) loaded, of " + least +
       t.nodes_at_level + " node(s) and " + t.edges_at_level + " edge(s) at this level. " +
       "Edges are imports, not calls.");
   }

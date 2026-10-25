@@ -286,8 +286,12 @@
     if (!d || !d.candidates.length) {
       out.push(el("p", {}, vEmptiness(h.derivation.complete, "candidates")));
     } else {
+      // A budget-stopped page labels its a/b counts beside the numbers (G7); unclassified counts
+      // the candidates not read, so it is exact either way.
+      const least = (k) => (d.lower_bound && k !== "unclassified" ? "at least " : "");
       out.push(el("p", { class: "caption" }, "tiers in this answer: " +
-        Object.entries(d.tier_counts).map(([k, v]) => k + " → " + v).join(", ") +
+        Object.entries(d.tier_counts).map(([k, v]) => k + " → " + least(k) + v).join(", ") +
+        (d.lower_bound ? " — " + LOWER_BOUND : "") +
         ". Tier a is the narrowest claim, tier c the broadest; a row with no tier was not " +
         "classified in this response and says why."));
       out.push(rowsTable("Candidates, with the reason each one is a candidate.",

@@ -95,6 +95,15 @@ pub enum Absence {
     /// nothing to look at": an unscanned language, no git history, no attributable commit.
     NoData(&'static str),
     /// Implemented, and there is data, but this request did not derive it.
+    ///
+    /// **Kept for a value that is not a count** — a composite, a share, a normalised value, a
+    /// maximum used as a denominator. Such a value can be *wrong* rather than small when built
+    /// from a partial read, so an incomplete ledger drops it here through [`publishable`]. A
+    /// count is different: a count over the files read can only grow as more are read, so a
+    /// budget-stopped count is published with `lower_bound: true` beside it and said to be one
+    /// ("at least …") on every surface (G7). No current response builds a non-count value from
+    /// a partial read, so no response carries this variant today; the gate stays so the first
+    /// one that does cannot publish it.
     NotDerived { reason: &'static str },
 }
 
@@ -113,11 +122,20 @@ impl Absence {
 pub const BUDGET_REACHED: &str =
     "this request's derivation budget was reached before every file it needed";
 
-/// The one gate every publishable number passes through.
+/// The gate every publishable **non-count** value passes through.
 ///
 /// `value` is what the analysis produced, `inputs` is what the request managed to do, and
 /// `when_missing` is the reason to render if the analysis had nothing. A value whose inputs were
 /// not fully derived is **dropped**, not reported, and the caller is handed the [`Absence`].
+///
+/// # Counts take the other path (G7)
+///
+/// A count built from an incomplete read — symbols on a page, graph totals at the symbol level,
+/// dead-code tier counts — is a true lower bound, and dropping it would also break paging,
+/// whose cursor exists to resume after a budget stop. So counts are published with
+/// `lower_bound: true` on the wire and "at least … a lower bound" beside the number in the CLI
+/// and the UI, the reading design §4.0 already takes for a capped revwalk. This gate is for
+/// the values that can be wrong rather than small.
 ///
 /// The signature is the rule. There is no `Ok(None)` outcome, because a number absent *without* a
 /// reason is the one state the rule above forbids in as many words — and three inhabited

@@ -64,6 +64,10 @@ function pathCell(value, extra) {
 const NOT_MEASURED_LEGEND =
   "— is not measured in this answer, never zero; each absence has its reason beside it.";
 
+// What a count built from an incomplete read says beside itself (G7). The CLI prints the same
+// words.
+const LOWER_BOUND = "a lower bound: this answer did not read every file it needed";
+
 // An optional number, as a table cell. The `absent` class is what makes a dash read as a dash
 // rather than as a small number.
 function vCell(value, extra) {

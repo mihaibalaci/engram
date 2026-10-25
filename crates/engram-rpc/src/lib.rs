@@ -1144,6 +1144,10 @@ pub struct SymbolsResult {
     /// edges. The rows it cut short carry `importers_truncated`.
     pub importer_lookup_truncated: bool,
     pub importer_lookup_limit: u32,
+    /// `true` when the file budget stopped this request before every file in scope was read
+    /// (`derivation.complete == false`): the rows on this page, and the declaration count they
+    /// make, are a lower bound — reading more files can only add to them.
+    pub lower_bound: bool,
     pub next_cursor: Option<String>,
     pub notes: Vec<Note>,
     pub coverage: ViewCoverage,
@@ -1294,6 +1298,10 @@ pub struct DeadCode {
     /// them declares may not have been excluded, so no candidate is tier a.
     pub manifests_failed: u32,
     pub manifest_failures: Vec<ManifestFailure>,
+    /// `true` when the file budget stopped this request before every candidate on the page was
+    /// read: the tier `a` and `b` counts and the `excluded` list are then lower bounds, and
+    /// `unclassified` counts the candidates that were not read.
+    pub lower_bound: bool,
 }
 
 /// One bucket of history.
@@ -1400,6 +1408,10 @@ pub struct GraphTotals {
     pub edges_at_level: u32,
     pub nodes_returned: u32,
     pub edges_returned: u32,
+    /// `true` on the symbol level when the file budget stopped the read or the importer lookup
+    /// reached its limit: `nodes_at_level` and `edges_at_level` then count what was read, a lower
+    /// bound. Always `false` on the repo, module and file levels, whose totals count every edge.
+    pub lower_bound: bool,
 }
 
 /// One level of the knowledge graph.
@@ -2232,6 +2244,7 @@ mod tests {
                 edges_at_level: 1,
                 nodes_returned: 1,
                 edges_returned: 1,
+                lower_bound: false,
             },
             limit_applied: 1,
             next_cursor: None,
