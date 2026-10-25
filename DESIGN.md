@@ -574,7 +574,7 @@ saying it was "measured for every file … and identical" (M2). The Knowledge Gr
 20 000 import edges and labels the capped count as the repository's total (H2), and the symbol
 index's "named by" list drops importers that are inside the request's own file scope (H1). Each is
 in [README Known gaps](README.md#known-gaps-in-the-views-review-of-801bc5f) with its code location.
-*Fixed* on branch `fix/review-findings`: M1 in `9743ba8` (no usable history prints "not measured"
+*Fixed* on `main`: M1 in `9743ba8` (no usable history prints "not measured"
 with the reason, and no weeks), M2 in `2adcfca` (an unmeasured dimension has no maximum and is
 never called uniform), H2 in `85b4263` (the cap is reported and the totals count every edge) and
 H1 in `13503b3` (same-page importers are named).
@@ -733,7 +733,7 @@ yet a fact.
   does not do it. The daemon records every restore as requested by `cli`, so an `engram_restore`
   the agent made does queue a notice, delivered on its next call as news of a restore by "the
   user" ([DESIGN-PHASE1 §9](docs/DESIGN-PHASE1.md#telling-an-agent-the-tree-moved-under-it)).
-  *Fixed (G6)* in `acb970b` on branch `fix/review-findings`: `Call::RestoreApply` carries an
+  *Fixed (G6)* in `acb970b` on `main`: `Call::RestoreApply` carries an
   optional `requested_by`, `engram mcp` sets it to `mcp`, and an approved `engram_restore` now
   records no notice. CLI and web-UI restores still record one.
 

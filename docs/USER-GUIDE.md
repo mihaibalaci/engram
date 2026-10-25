@@ -19,8 +19,8 @@ were used:
 Each run had its own `ENGRAM_STATE_DIR` under `/tmp`, so no real Engram index was opened.
 Relative times ("1m ago") and ids are the ones those runs printed.
 
-**Examples re-run for the review fixes.** Every example whose output changed on branch
-`fix/review-findings` was re-run with the debug binaries built from `6e21258` and replaced; each
+**Examples re-run for the review fixes.** Every example whose output changed with the
+review fixes was re-run with the debug binaries built from `6e21258` and replaced; each
 says "re-run at `6e21258`" where it is introduced. Those runs used a fresh copy of the scratch
 repository built by the script in §18 (same history, so the same rows, but without `AFTER.txt`
 from §6, so its coverage line says 9 files rather than 10), the same clone checked out at `801bc5f`,
@@ -32,8 +32,8 @@ from the rest of the guide.
 Finding ids such as **H1** or **M4** refer to the code review of `801bc5f`, **G1–G4** to gaps
 found while writing this guide, and **G5–G7** to gaps found while checking its diagrams against
 the code. All of them are in
-[README, Known gaps](../README.md#known-gaps). G5–G7, H1, H2 and M1–M6 are fixed on branch
-`fix/review-findings`, and the sections below show the fixed behaviour; the others are open. The
+[README, Known gaps](../README.md#known-gaps). G5–G7, H1, H2 and M1–M6 are fixed on
+`main`, and the sections below show the fixed behaviour; the others are open. The
 commands for one scenario at a time are in [`USE-CASES.md`](USE-CASES.md).
 
 ## Contents

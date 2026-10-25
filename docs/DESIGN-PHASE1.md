@@ -1094,7 +1094,7 @@ call". Run on the synthetic scratch repository while the diagrams were checked: 
 records `extension` or `hook` either, since no such client exists. Source of the diagram in
 [`USER-GUIDE.md`](USER-GUIDE.md) §12: [`diagrams/mcp-notice-loop.mmd`](diagrams/mcp-notice-loop.mmd).
 
-*Fixed (G6)* in `acb970b`, branch `fix/review-findings`; the correction above describes the code
+*Fixed (G6)* in `acb970b`, on `main`; the correction above describes the code
 before it. `Call::RestoreApply` gained `#[serde(default)] requested_by:
 Option<RestoreRequester>`. `engram mcp` sends `Some(Mcp)`; the CLI and the HTTP route send nothing,
 which is recorded as `cli`, and the HTTP route never reads a requester from the request body.
@@ -1607,7 +1607,7 @@ begun and closed over MCP with no edits in between, then `LATER.txt` written by 
 planned `1 delete` for `LATER.txt`, a file the intent never saw. The diagram's `restore <intent>`
 box was updated in place to say so.
 
-*Fixed (G5)* in `5abd3a6`, branch `fix/review-findings`; the correction above is superseded. Both
+*Fixed (G5)* in `5abd3a6`, on `main`; the correction above is superseded. Both
 intent forms now refuse an intent that recorded no paths, so the exception is gone and "only the
 paths the intent touched" holds without one. The diagram's `restore <intent>` box no longer says
 "the whole worktree"; a box shared by both intent forms says they refuse. The rule and the re-run
@@ -1920,7 +1920,7 @@ sequenceDiagram
     Note over B: nothing above runs on the watch thread that closes bursts
 ```
 
-The diagram draws what the code does on branch `fix/review-findings`. Two steps were added with the
+The diagram draws what the code does on `main`. Two steps were added with the
 review fixes: the refusal of a parameter that cannot change the answer (M4, `50d40e6`), which
 happens in `Engine::dispatch` before anything is read, and the web UI tabs dropping a response that
 arrives after the user moved on (M6, `dbabd01`). What changed and why is under "What the review
@@ -1986,7 +1986,7 @@ makes it the rule for counts.
 
 **The gate holds where it is used. Eight paths do not go through it**, and on each of them a view
 publishes something the ledger never saw (README, Known gaps in the views). *Superseded in part:*
-six of the eight are fixed on branch `fix/review-findings`, each marked below with its commit; L1
+six of the eight are fixed on `main`, each marked below with its commit; L1
 and L2 are open.
 
 - **H1.** The symbol index's "named by" list drops every importer that is itself in the request's
@@ -2030,7 +2030,7 @@ JavaScript. It runs only under a local `cargo test`: this repository has no CI c
 The two instances named here were removed by the M1 and M2 fixes; the guard is as narrow as
 before, and N6 stays open.
 
-*Correction (G7):* decided on branch `fix/review-findings`, in `c0e3958` with follow-ups
+*Correction (G7):* decided on `main`, in `c0e3958` with follow-ups
 `94926e9`, `61a03b1` and `6e21258`. For counts, this section's opening rule ("an incomplete
 derivation drops the value") is superseded. **A count built from an incomplete read is published
 with `lower_bound: true` beside it on the wire, and the CLI and the UI print "at least N … — a
@@ -2199,7 +2199,7 @@ release run with a concurrent full pass and a concurrent view request (L3) has n
 
 ### What the review fixes changed
 
-Eleven findings were fixed on branch `fix/review-findings`, based on `c5b9080`, one commit per
+Eleven findings were fixed on `main`, based on `c5b9080`, one commit per
 finding plus follow-ups: G5, G6, H1, H2, M5, M2, M1, M3, M4, G7 and M6, in that order. The suite
 went from 808 passed and 5 ignored to 844 passed and 6 ignored (the new ignored test is the
 20 000-file H2 perf test), clippy is clean at `-D warnings`, the schema stays at version 5 and no
@@ -2387,7 +2387,7 @@ Added with the views (§13b):
 
 | Risk | Mitigation | Residual |
 |---|---|---|
-| A view publishes a confident number the ledger never saw | `views::ledger::publishable` as the single gate; `—` for absences; notes that name each blind spot | ~~**Open:** H1, H2, M1 and M2 (review of `801bc5f`) each publish a wrong or unmeasured answer as complete.~~ Fixed on branch `fix/review-findings` (§13b, "What the review fixes changed"). **Open:** L1 (the graph's symbol level cannot page past 1 000 files) and L2 (`dependents` printed as firm while the import graph is incomplete). Listed in README's Known gaps |
+| A view publishes a confident number the ledger never saw | `views::ledger::publishable` as the single gate; `—` for absences; notes that name each blind spot | ~~**Open:** H1, H2, M1 and M2 (review of `801bc5f`) each publish a wrong or unmeasured answer as complete.~~ Fixed on `main` (§13b, "What the review fixes changed"). **Open:** L1 (the graph's symbol level cannot page past 1 000 files) and L2 (`dependents` printed as firm while the import graph is incomplete). Listed in README's Known gaps |
 | The zero-default grep guard is the only enforcement of "never zero-filled" | `no_number_under_views_is_defaulted_to_zero` and the file-list guard beside it | It covers three spellings in seven files and runs only under a local `cargo test`; this repository has no CI |
 | `restore <intent>` silently becomes `restore --before <intent>` | The plan names the target snapshot, and `engram show` names the before-snapshot | After `gc` drops an intent's burst snapshot, nothing in the output says the target changed (§13) |
 
@@ -2495,8 +2495,8 @@ Added with the views (§13b):
   upgrade (migration 0005) and `engramd`'s ignored argv. A third, the symbol index publishing
   "1 000 of 1 000, complete" after dropping 101 files, was found by the large-corpus verification
   and fixed in `801bc5f`. The code review of `801bc5f` returned NEEDS_CHANGES (2 HIGH, 6 MEDIUM),
-  and none of its findings is fixed yet. *Superseded:* all eight, with G5–G7, are fixed on branch
-  `fix/review-findings` (`5abd3a6`..`6e21258`, §13b "What the review fixes changed"); 844 tests
+  and none of its findings is fixed yet. *Superseded:* all eight, with G5–G7, are fixed on `main`
+  (`5abd3a6`..`6e21258`, §13b "What the review fixes changed"); 844 tests
   passing, 6 ignored.
 - [ ] **7. Use it for a week** before writing a single line of UI. This is the step the whole
   phase exists to reach. **Still not done**, and two things have now been built ahead of it — the

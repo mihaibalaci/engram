@@ -283,7 +283,7 @@ Found while writing the [user guide](docs/USER-GUIDE.md), each reproduced there 
   where `--hotspots` on the same repository reports when the first burst was seen. Both pass
   `None` for the first-burst time (`crates/engramd/src/views/health.rs:649`, `:756`).
 
-Fixed on branch `fix/review-findings`, found while checking the diagrams against the code (G5, G6)
+Fixed on `main`, found while checking the diagrams against the code (G5, G6)
 and while fixing the review of those diagrams (G7). The ids stay because the other documents use
 them:
 
@@ -307,8 +307,8 @@ them:
 
 ### Known gaps in the views (review of `801bc5f`)
 
-A code review of `801bc5f` returned NEEDS_CHANGES. H1, H2 and M1–M6 are fixed on branch
-`fix/review-findings` and listed at the end of this section; the rest are open. The ids are the
+A code review of `801bc5f` returned NEEDS_CHANGES. H1, H2 and M1–M6 are fixed on `main`
+and listed at the end of this section; the rest are open. The ids are the
 review's and are used across these documents.
 
 - **L1. `graph --level symbol` cannot page past the first 1 000 files of its focus.** Use a
@@ -335,7 +335,7 @@ review's and are used across these documents.
   matches only such files prints "0 of 0 file(s) … Complete", the same as a filter that matches
   nothing.
 
-Fixed on branch `fix/review-findings`, one commit each:
+Fixed on `main`, one commit each:
 
 - **H1. The symbol index dropped importers inside its own scope.** Fixed in `13503b3`. The index
   now asks for every edge into the page's files, so `--file <directory>`, `--symbol` and `--kind`

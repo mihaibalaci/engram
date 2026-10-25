@@ -23,7 +23,7 @@ kept: renders drift from their sources.
 | [`graph-zoom-levels.mmd`](graph-zoom-levels.mmd) | Knowledge Graph levels and canvas zoom | USER-GUIDE §10 |
 | [`deploy-incident-timeline.mmd`](deploy-incident-timeline.mmd) | case study 7 as a timeline | CASE-STUDIES 7 |
 
-Every diagram draws what the code on branch `fix/review-findings` does. The review fixes redrew
+Every diagram draws what the code on `main` does. The review fixes redrew
 six of them: `restore-decision` (an intent with no recorded paths is refused, G5),
 `mcp-notice-loop` (an agent's own MCP restore records no notice, G6), `view-request-sequence` (a
 parameter with no effect is refused, M4, and a late response is dropped by the UI, M6),
