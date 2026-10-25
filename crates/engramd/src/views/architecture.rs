@@ -542,45 +542,62 @@ pub fn symbols(engine: &Engine, w: &Watched, params: &SymbolParams) -> RpcResult
     let (declarations, ledger) =
         derive::derive_symbols(&scope, Budget::symbols(), &WorktreeBlobs(&worktree));
 
+    // Every edge into the page, siblings on the page included: a file on this page importing a
+    // symbol from another file on it is an importer. The blast-radius query (`importers_of`)
+    // leaves those out, which is right for a restore and wrong here.
     let targets: Vec<String> = declarations.keys().cloned().collect();
     let importers = engine.with_store(|s| {
-        engram_store::imports::importers_of(s.conn(), w.repo_id, &targets, IMPORTER_LOOKUP_LIMIT)
-            .map_err(internal)
+        engram_store::imports::edges_into(
+            s.conn(),
+            w.repo_id,
+            &targets,
+            engram_store::EDGES_INTO_LIMIT,
+        )
+        .map_err(internal)
     })?;
 
     Ok(symbols_from(
         &base.coverage,
         &declarations,
         &importers,
+        engram_store::EDGES_INTO_LIMIT,
         &ledger,
         params,
     ))
 }
-
-/// Edges pulled back for the reverse lookup.
-///
-/// Generous because it is one indexed query over the page's files, and short because an answer
-/// that needed more than this would be listing a file imported by thousands of others, where the
-/// list is not the useful part.
-const IMPORTER_LOOKUP_LIMIT: u32 = 5_000;
 
 /// Build the symbol answer. Pure.
 ///
 /// The reverse lookup keeps two different absences apart. `imported_by` empty with
 /// `importers_unknown: false` is "no importer names this symbol"; empty with `true` is "could
 /// not tell", because at least one importer of the file brought in names Engram could not read.
+///
+/// `importers` is ordered by `(to, from)`, so when the lookup was cut at `lookup_limit` every
+/// file strictly before the last edge's `to` is complete, and that file and every later one is
+/// marked `importers_truncated` (and `importers_unknown`, since "nobody" is no longer known).
 #[must_use]
 pub fn symbols_from(
     coverage: &ViewCoverage,
     declarations: &BTreeMap<String, Vec<engram_graph::Declaration>>,
-    importers: &[engram_store::ImportEdge],
+    importers: &engram_store::EdgesInto,
+    lookup_limit: u32,
     ledger: &Derivation,
     params: &SymbolParams,
 ) -> SymbolsResult {
+    // The first file whose importer list the cut may have shortened. `Some("")` when the cut
+    // returned nothing at all, which shortens every file.
+    let cut_from: Option<&str> = importers.truncated.then(|| {
+        importers
+            .edges
+            .last()
+            .map_or("", |e| e.to.as_str())
+    });
+    let is_cut = |file: &str| cut_from.is_some_and(|boundary| file >= boundary);
+
     // Per imported file: who imports it, and whether any of them named nothing readable.
     let mut by_symbol: BTreeMap<&str, BTreeMap<&str, BTreeSet<&str>>> = BTreeMap::new();
     let mut unknown: BTreeMap<&str, bool> = BTreeMap::new();
-    for edge in importers {
+    for edge in &importers.edges {
         let entry = unknown.entry(&edge.to).or_default();
         if edge.symbols.is_empty() {
             *entry = true;
@@ -629,11 +646,13 @@ pub fn symbols_from(
                 // it is belongs to `importers_unknown`, not to an empty list.
                 None => Vec::new(),
             };
+            let cut = is_cut(file);
             rows.push(wire::symbol_row(
                 file,
                 declaration,
                 imported_by,
-                unknown.get(file.as_str()).copied().unwrap_or(false),
+                cut || unknown.get(file.as_str()).copied().unwrap_or(false),
+                cut,
             ));
         }
     }
@@ -651,6 +670,9 @@ pub fn symbols_from(
     }
 
     let mut notes = vec![notes::symbol_index(), notes::import_symbols()];
+    if importers.truncated {
+        notes.push(notes::importers_truncated(lookup_limit));
+    }
     if !ledger.complete {
         notes.push(notes::derivation_budget(
             ledger.files_read,
@@ -663,6 +685,8 @@ pub fn symbols_from(
         symbols: rows,
         derivation: wire::derivation(ledger),
         limit_applied: params.limit,
+        importer_lookup_truncated: importers.truncated,
+        importer_lookup_limit: lookup_limit,
         next_cursor,
         notes,
         coverage: coverage.clone(),
@@ -939,6 +963,104 @@ mod tests {
         }
     }
 
+    /// A lookup that returned every edge.
+    fn uncut(edges: Vec<engram_store::ImportEdge>) -> engram_store::EdgesInto {
+        engram_store::EdgesInto {
+            edges,
+            truncated: false,
+        }
+    }
+
+    fn naming(from: &str, to: &str, symbol: &str) -> engram_store::ImportEdge {
+        let mut e = edge(from, to);
+        e.symbols = vec![symbol.to_owned()];
+        e
+    }
+
+    #[test]
+    fn a_sibling_on_the_same_page_is_a_named_importer() {
+        // H1: a.rs and b.rs are both on the page, and a.rs imports b.rs's helper.
+        let base = base_with(
+            &["src/a.rs", "src/b.rs"],
+            &[("src/a.rs", scan_row()), ("src/b.rs", scan_row())],
+            0,
+            false,
+        );
+        let mut declarations = BTreeMap::new();
+        declarations.insert("src/a.rs".to_owned(), vec![declaration("work", 1)]);
+        declarations.insert("src/b.rs".to_owned(), vec![declaration("helper", 1)]);
+        let got = symbols_from(
+            &base.coverage,
+            &declarations,
+            &uncut(vec![naming("src/a.rs", "src/b.rs", "helper")]),
+            5_000,
+            &Derivation::nothing(),
+            &SymbolParams {
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        let helper = got
+            .symbols
+            .iter()
+            .find(|r| r.name == "helper")
+            .expect("helper row");
+        assert_eq!(helper.imported_by, vec!["src/a.rs".to_owned()]);
+        assert!(!helper.importers_unknown && !helper.importers_truncated);
+        assert!(!got.importer_lookup_truncated);
+        assert!(!got.notes.iter().any(|n| n.subject == "import names"));
+    }
+
+    #[test]
+    fn a_truncated_importer_lookup_marks_every_row_past_its_boundary() {
+        let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
+        let mut declarations = BTreeMap::new();
+        for f in ["src/a.rs", "src/b.rs", "src/c.rs"] {
+            declarations.insert(f.to_owned(), vec![declaration("item", 1)]);
+        }
+        // Ordered by (to, from): a.rs's importers are complete, the cut landed inside b.rs.
+        let lookup = engram_store::EdgesInto {
+            edges: vec![
+                naming("src/x.rs", "src/a.rs", "item"),
+                naming("src/x.rs", "src/b.rs", "item"),
+            ],
+            truncated: true,
+        };
+        let got = symbols_from(
+            &base.coverage,
+            &declarations,
+            &lookup,
+            2,
+            &Derivation::nothing(),
+            &SymbolParams {
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        let flags: Vec<(&str, bool, bool)> = got
+            .symbols
+            .iter()
+            .map(|r| (r.file.as_str(), r.importers_truncated, r.importers_unknown))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("src/a.rs", false, false),
+                ("src/b.rs", true, true),
+                ("src/c.rs", true, true),
+            ]
+        );
+        assert_eq!(got.symbols[1].imported_by, vec!["src/x.rs".to_owned()]);
+        assert!(got.importer_lookup_truncated);
+        assert_eq!(got.importer_lookup_limit, 2);
+        let note = got
+            .notes
+            .iter()
+            .find(|n| n.subject == "import names")
+            .expect("a cut lookup must say so");
+        assert!(note.derived_from.contains("at most 2"), "{}", note.derived_from);
+    }
+
     #[test]
     fn a_symbol_nobody_names_reads_differently_from_one_we_could_not_tell_about() {
         let base = base_with(&["src/a.rs"], &[("src/a.rs", scan_row())], 0, false);
@@ -953,7 +1075,8 @@ mod tests {
         let certain = symbols_from(
             &base.coverage,
             &declarations,
-            &[named],
+            &uncut(vec![named]),
+            5_000,
             &Derivation::nothing(),
             &SymbolParams {
                 limit: 10,
@@ -974,7 +1097,8 @@ mod tests {
         let unsure = symbols_from(
             &base.coverage,
             &declarations,
-            &[glob],
+            &uncut(vec![glob]),
+            5_000,
             &Derivation::nothing(),
             &SymbolParams {
                 limit: 10,
@@ -1001,7 +1125,8 @@ mod tests {
         let first = symbols_from(
             &base.coverage,
             &declarations,
-            &[],
+            &uncut(vec![]),
+            5_000,
             &Derivation::nothing(),
             &SymbolParams {
                 limit: 2,
@@ -1021,7 +1146,8 @@ mod tests {
         let second = symbols_from(
             &base.coverage,
             &declarations,
-            &[],
+            &uncut(vec![]),
+            5_000,
             &Derivation::nothing(),
             &SymbolParams {
                 limit: 2,
@@ -1059,7 +1185,8 @@ mod tests {
         let partial = symbols_from(
             &base.coverage,
             &declarations,
-            &[],
+            &uncut(vec![]),
+            5_000,
             &stopped,
             &SymbolParams {
                 limit: 500,
@@ -1079,7 +1206,8 @@ mod tests {
         let whole = symbols_from(
             &base.coverage,
             &declarations,
-            &[],
+            &uncut(vec![]),
+            5_000,
             &Derivation::nothing(),
             &SymbolParams {
                 limit: 500,
@@ -1110,7 +1238,8 @@ mod tests {
         let got = symbols_from(
             &base.coverage,
             &declarations,
-            &[],
+            &uncut(vec![]),
+            5_000,
             &ledger,
             &SymbolParams {
                 limit: 10,
@@ -1151,7 +1280,8 @@ mod tests {
         let functions = symbols_from(
             &base.coverage,
             &declarations,
-            &[],
+            &uncut(vec![]),
+            5_000,
             &Derivation::nothing(),
             &SymbolParams {
                 kind: Some(Kind::Function),
@@ -1165,7 +1295,8 @@ mod tests {
         let missing = symbols_from(
             &base.coverage,
             &declarations,
-            &[],
+            &uncut(vec![]),
+            5_000,
             &Derivation::nothing(),
             &SymbolParams {
                 symbol: Some("nothing-is-called-this".to_owned()),

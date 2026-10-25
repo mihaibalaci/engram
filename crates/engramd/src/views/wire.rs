@@ -207,6 +207,7 @@ pub fn symbol_row(
     d: &Declaration,
     imported_by: Vec<String>,
     importers_unknown: bool,
+    importers_truncated: bool,
 ) -> engram_rpc::SymbolRow {
     engram_rpc::SymbolRow {
         file: file.to_owned(),
@@ -215,6 +216,7 @@ pub fn symbol_row(
         line: d.line,
         imported_by,
         importers_unknown,
+        importers_truncated,
     }
 }
 
@@ -566,7 +568,7 @@ mod tests {
             kind: Kind::Function,
             line: 7,
         };
-        let row = symbol_row("src/a.rs", &d, vec![], true);
+        let row = symbol_row("src/a.rs", &d, vec![], true, false);
         assert_eq!(
             keys!(&row),
             expected(&[
@@ -575,7 +577,8 @@ mod tests {
                 "kind",
                 "line",
                 "imported_by",
-                "importers_unknown"
+                "importers_unknown",
+                "importers_truncated"
             ])
         );
         assert_eq!(row.kind, "function");

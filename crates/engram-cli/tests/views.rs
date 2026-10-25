@@ -739,6 +739,43 @@ fn the_two_paginated_views_page_without_overlap_or_gap() {
     assert!(stderr.contains("malformed cursor"), "{stderr}");
 }
 
+#[test]
+fn a_symbol_imported_by_a_file_on_the_same_page_names_that_file() {
+    // H1. `src/a.rs` imports `helper` from `src/b.rs`, and `--file src/` puts both on one page.
+    // The symbol index used to reuse the blast-radius lookup, which leaves out importers inside
+    // the target set, so the import vanished and `helper` was "named by" nothing.
+    let h = fixture();
+    attach_and_scan(&h);
+    let r = &h.json(&["architecture", "symbols", "--file", "src/"])["arch_symbols"];
+    let helper = r["symbols"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no symbols: {r}"))
+        .iter()
+        .find(|s| s["file"] == "src/b.rs" && s["name"] == "helper")
+        .unwrap_or_else(|| panic!("helper is declared in src/b.rs: {r}"));
+    let by: Vec<&str> = helper["imported_by"]
+        .as_array()
+        .unwrap_or_else(|| panic!("imported_by is a list: {helper}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        by.contains(&"src/a.rs"),
+        "src/a.rs imports helper and is on the same page: {helper}"
+    );
+
+    let text = h.ok(&["architecture", "symbols", "--file", "src/"]);
+    let after_helper = text
+        .split_once(" helper ")
+        .map(|(_, rest)| rest.lines().take(2).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_else(|| panic!("helper is listed:\n{text}"));
+    assert!(
+        !after_helper.contains("no import statement in this tree"),
+        "a sibling imports helper, so this is false:\n{after_helper}"
+    );
+    assert!(after_helper.contains("src/a.rs"), "{after_helper}");
+}
+
 fn symbol_triples(r: &Value) -> Vec<(String, String, u64)> {
     r["symbols"]
         .as_array()

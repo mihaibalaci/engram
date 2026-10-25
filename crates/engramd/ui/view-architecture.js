@@ -425,10 +425,16 @@
       el("label", {}, "file ", file), el("label", {}, "symbol ", symbol));
   }
 
-  function importerText(row) {
+  function importerText(row, limit) {
+    // The lookup that fills imported_by stopped at its limit at or before this file, so the
+    // list is a lower bound and an empty one is "could not tell".
+    const cut = "the importer lookup stopped at its limit of " + limit +
+      " edges before finishing this file";
     if (row.imported_by.length) {
-      return row.imported_by.map((p) => sanitiseLabel(p)).join(", ");
+      const who = row.imported_by.map((p) => sanitiseLabel(p)).join(", ");
+      return row.importers_truncated ? who + " (and " + cut + ", so this list is a lower bound)" : who;
     }
+    if (row.importers_truncated) return "could not tell — " + cut;
     // Two different answers, and conflating them is the defect this field exists to prevent.
     return row.importers_unknown
       ? "could not tell — an importer of this file brings in names that could not be resolved"
@@ -441,6 +447,11 @@
     const out = [];
     out.push(el("p", {}, "Symbol index — " + s.symbols.length + " top-level declaration(s) in this answer."));
     out.push(el("p", { class: "legend" }, NOT_A_CALL_GRAPH));
+    if (s.importer_lookup_truncated) {
+      out.push(el("p", { class: "caption" },
+        "Importers were looked up from the first " + s.importer_lookup_limit +
+        " import edges into this page (limit reached); later files may have more."));
+    }
 
     if (!s.symbols.length) {
       out.push(el("p", {}, vEmptiness(s.derivation.complete, "declarations")));
@@ -451,7 +462,7 @@
         s.symbols.map((row) => el("tr", {},
           pathCell(row.file), pathCell(row.name), el("td", {}, row.kind),
           el("td", { class: "num" }, String(row.line)),
-          el("td", {}, importerText(row))))));
+          el("td", {}, importerText(row, s.importer_lookup_limit))))));
     }
 
     out.push(derivationBlock(s.derivation));

@@ -361,6 +361,21 @@ pub mod notes {
         }
     }
 
+    /// The statement a symbol page's capped importer lookup requires (H1).
+    #[must_use]
+    pub fn importers_truncated(limit: u32) -> Note {
+        Note {
+            subject: "import names".to_owned(),
+            derived_from: format!(
+                "an index lookup of at most {limit} import edges into this page, in file order"
+            ),
+            blind_spot: "the lookup stopped at its limit, so files from the last one it reached \
+                         onward may have importers this answer did not load; their rows say \
+                         importers_truncated."
+                .to_owned(),
+        }
+    }
+
     /// The statement an approximate grouping requires.
     #[must_use]
     pub fn grouping_approximate(iterations: u32) -> Note {

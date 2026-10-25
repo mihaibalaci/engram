@@ -27,7 +27,9 @@ pub use cochange::{
     risk_of,
 };
 pub use error::{Error, Result};
-pub use imports::{Coverage, ImportEdge, MAP_MAX_EDGES, ScanRow, ScanState};
+pub use imports::{
+    Coverage, EDGES_INTO_LIMIT, EdgesInto, ImportEdge, MAP_MAX_EDGES, ScanRow, ScanState,
+};
 pub use migrate::{MIGRATIONS, SCHEMA_VERSION, applied_version, migrate};
 pub use notices::{MAX_DELIVERIES, Notice};
 pub use open::{Store, StoreMode};

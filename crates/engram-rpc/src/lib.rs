@@ -1122,6 +1122,9 @@ pub struct SymbolRow {
     /// `true` when at least one importer of `file` has an unknown symbol set, so an empty
     /// `imported_by` means "could not tell" rather than "nobody names it".
     pub importers_unknown: bool,
+    /// `true` when the importer lookup stopped at its limit at or before this file, so
+    /// `imported_by` is a lower bound and an empty list means "could not tell".
+    pub importers_truncated: bool,
 }
 
 /// Declarations for the files on this page.
@@ -1133,6 +1136,10 @@ pub struct SymbolsResult {
     /// views of one fact.
     pub derivation: Derivation,
     pub limit_applied: u32,
+    /// `true` when the reverse lookup that fills `imported_by` reached `importer_lookup_limit`
+    /// edges. The rows it cut short carry `importers_truncated`.
+    pub importer_lookup_truncated: bool,
+    pub importer_lookup_limit: u32,
     pub next_cursor: Option<String>,
     pub notes: Vec<Note>,
     pub coverage: ViewCoverage,

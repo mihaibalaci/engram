@@ -1120,6 +1120,13 @@ pub fn architecture_deps(d: &DepsResult) {
 pub fn architecture_symbols(s: &SymbolsResult, invocation: &str) {
     println!("Declarations, and the files whose import statements name each one.");
     println!("  limit            {}", s.limit_applied);
+    if s.importer_lookup_truncated {
+        println!(
+            "  importers        looked up from the first {} import edges into this page \
+             (limit reached); later files may have more",
+            s.importer_lookup_limit
+        );
+    }
 
     if s.symbols.is_empty() {
         println!();
@@ -1134,7 +1141,12 @@ pub fn architecture_symbols(s: &SymbolsResult, invocation: &str) {
             // Empty and "could not tell" are two different answers, and the flag is the only
             // thing that separates them.
             if row.imported_by.is_empty() {
-                if row.importers_unknown {
+                if row.importers_truncated {
+                    println!(
+                        "                    named by: {}",
+                        importer_cut_line(s.importer_lookup_limit, false)
+                    );
+                } else if row.importers_unknown {
                     println!(
                         "                    named by: could not tell — an importer of this file \
                          uses a glob or namespace import"
@@ -1154,7 +1166,12 @@ pub fn architecture_symbols(s: &SymbolsResult, invocation: &str) {
                     who.push_str(&format!(" +{}", row.imported_by.len() - 4));
                 }
                 println!("                    named by: {who}");
-                if row.importers_unknown {
+                if row.importers_truncated {
+                    println!(
+                        "                    {}",
+                        importer_cut_line(s.importer_lookup_limit, true)
+                    );
+                } else if row.importers_unknown {
                     println!(
                         "                    and at least one importer's own names could not be \
                          told, so this list is a lower bound"
@@ -1171,6 +1188,22 @@ pub fn architecture_symbols(s: &SymbolsResult, invocation: &str) {
     notes(&s.notes);
     coverage(&s.coverage);
     continuation(invocation, s.next_cursor.as_deref());
+}
+
+/// What a symbol row says when the importer lookup stopped at its limit before finishing its
+/// file (H1). `listed` is whether some importers were found anyway.
+fn importer_cut_line(limit: u32, listed: bool) -> String {
+    if listed {
+        format!(
+            "and the importer lookup stopped at its limit of {limit} edges before finishing \
+             this file, so this list is a lower bound"
+        )
+    } else {
+        format!(
+            "could not tell — the importer lookup stopped at its limit of {limit} edges \
+             before finishing this file"
+        )
+    }
 }
 
 pub fn health_hotspots(h: &HealthResult) {
@@ -1569,6 +1602,15 @@ mod tests {
         assert_eq!(cell_rank(Some(0.0)), "0.0");
         assert_eq!(cell_rank(None), "—");
         assert!(NOT_MEASURED.contains("never zero"));
+    }
+
+    #[test]
+    fn a_cut_importer_lookup_never_reads_as_nobody_names_it() {
+        let none = importer_cut_line(5_000, false);
+        let some = importer_cut_line(5_000, true);
+        assert!(none.contains("could not tell") && none.contains("5000"), "{none}");
+        assert!(some.contains("lower bound") && some.contains("5000"), "{some}");
+        assert!(!none.contains("no import statement"), "{none}");
     }
 
     #[test]

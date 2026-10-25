@@ -464,6 +464,55 @@ pub fn importers_of(
     Ok(rows)
 }
 
+/// The cap on [`edges_into`] that the views use.
+///
+/// Generous because it is one indexed query over a page's files, and short because an answer
+/// that needed more than this would be listing a file imported by thousands of others, where the
+/// list is not the useful part. Reaching it is reported through [`EdgesInto::truncated`].
+pub const EDGES_INTO_LIMIT: u32 = 5_000;
+
+/// The answer of [`edges_into`]: the edges, and whether the limit cut the list short.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgesInto {
+    /// Ordered by `(to_path, from_path)`. When `truncated`, every target strictly before the last
+    /// edge's `to` is complete; the last `to` and every target after it may be missing importers.
+    pub edges: Vec<ImportEdge>,
+    pub truncated: bool,
+}
+
+/// Every edge into any of `targets`, **including** edges between two targets.
+///
+/// The "who names this symbol" query. Unlike [`importers_of`] (the blast radius, where an edge
+/// inside the change set says nothing about what is left stranded), a sibling on the same page
+/// importing a symbol is exactly the answer. Reads `limit + 1` rows so a cut is reported rather
+/// than silent.
+pub fn edges_into(
+    conn: &Connection,
+    repo: RepoId,
+    targets: &[String],
+    limit: u32,
+) -> Result<EdgesInto> {
+    if targets.is_empty() {
+        return Ok(EdgesInto::default());
+    }
+    crate::cochange::load_scope(conn, targets)?;
+
+    let mut stmt = conn.prepare(
+        "SELECT from_path, to_path, lang, how, confidence, symbols
+           FROM file_import
+          WHERE repo_id = ?1
+            AND to_path IN (SELECT path FROM blast_scope)
+          ORDER BY to_path, from_path
+          LIMIT ?2",
+    )?;
+    let mut edges = stmt
+        .query_map(params![repo, i64::from(limit) + 1], read_edge)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let truncated = edges.len() > limit as usize;
+    edges.truncate(limit as usize);
+    Ok(EdgesInto { edges, truncated })
+}
+
 /// How much of this repository has been scanned.
 pub fn coverage(conn: &Connection, repo: RepoId) -> Result<Coverage> {
     let files_scanned: u32 = conn.query_row(
@@ -597,6 +646,60 @@ mod tests {
         let got = importers_of(s.conn(), r, &scope, 50).unwrap();
         let froms: Vec<&str> = got.iter().map(|e| e.from.as_str()).collect();
         assert_eq!(froms, vec!["src/outside.rs"]);
+    }
+
+    #[test]
+    fn edges_into_keeps_importers_inside_the_target_set_and_reports_its_limit() {
+        // The symbol index's question. Two files on one page importing each other are each
+        // other's importers; the blast-radius query drops both edges.
+        let (s, r) = fixture();
+        put(
+            &s,
+            r,
+            "src/a.rs",
+            "b1",
+            &[edge("src/a.rs", "src/b.rs", "rooted", 85)],
+        );
+        put(
+            &s,
+            r,
+            "src/b.rs",
+            "b2",
+            &[edge("src/b.rs", "src/a.rs", "rooted", 85)],
+        );
+        put(
+            &s,
+            r,
+            "src/outside.rs",
+            "b3",
+            &[edge("src/outside.rs", "src/b.rs", "rooted", 85)],
+        );
+        let page = vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()];
+
+        let got = edges_into(s.conn(), r, &page, 50).unwrap();
+        let pairs: Vec<(&str, &str)> = got
+            .edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("src/b.rs", "src/a.rs"),
+                ("src/a.rs", "src/b.rs"),
+                ("src/outside.rs", "src/b.rs"),
+            ],
+            "ordered by (to, from), and the two edges inside the page are kept"
+        );
+        assert!(!got.truncated);
+
+        let cut = edges_into(s.conn(), r, &page, 1).unwrap();
+        assert_eq!(cut.edges.len(), 1);
+        assert!(cut.truncated, "a cut must be reported, never silent");
+
+        let exact = edges_into(s.conn(), r, &page, 3).unwrap();
+        assert_eq!(exact.edges.len(), 3);
+        assert!(!exact.truncated, "exactly the limit is not a cut");
     }
 
     #[test]
