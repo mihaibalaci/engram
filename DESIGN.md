@@ -658,6 +658,20 @@ tree path as loose objects per changed file, so a large burst is linear and expe
 fewer objects means packing, and gitoxide cannot yet write a pack index. Recorded as a known
 limit, not a plan.
 
+**Release-build comparison, `30b1594` (the build deployed before) against `26f5bf2`** (perf.rs plus
+daemon-log timing, 3 to 9 alternating pairs, 2026-10-25):
+
+| Operation | `30b1594` median | `26f5bf2` median | |
+|---|---|---|---|
+| 30-file burst work, landing during the first import scan of a 20k-file repo | 8 899 ms | 163 ms | the full scan left the watch thread; `30b1594` fails perf.rs's 8 s limit |
+| 30-file burst work after that scan, daemon-log timed (−1.2 s debounce) | 64.4 ms | 69.1 ms | +7.3%, slower in 3/3 pairs (README gap L3) |
+| 500-file burst, `engram checkpoint` | — | — | within a few percent, mixed directions |
+| restore of 500 files | ≈3.7 s | ≈3.8 s | **over the "500-file restore under a second" budget** that perf.rs quotes from DESIGN-PHASE1 §13, on both builds |
+
+The 500-file restore row is a miss that the table above did not show, because it lists only the
+30-file restore. The time is spent inside the daemon (`restore.apply ms=3620` and `ms=4120` in
+single runs), not in the CLI. Recorded as a known limit.
+
 **Measured for the views** (release build, `crates/engram-cli/tests/perf.rs`, end-to-end CLI wall
 clock, slowest of three runs; detail in DESIGN-PHASE1 §13b). On a generated 20 522-file tree with
 40 020 import edges, every view command answered inside the 2 s ceiling, and the slowest was

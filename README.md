@@ -317,7 +317,12 @@ review's and are used across these documents.
   (hotspots and the map; dead code already suppresses tier `a` for that reason).
 - **L3. The burst path gained work.** Its incremental import refresh allocates a `derived_seq` per
   rescanned file inside its transaction, and contends for the store mutex with the full pass and
-  view queries. Not measured in a release build.
+  view queries. Measured in release builds, `30b1594` against `26f5bf2`, 3 alternating pairs: once
+  the first import scan has finished, a 30-file burst's capture work, timed from the daemon log,
+  went from 64.4 to 69.1 ms median (+7.3%, about 5 ms), slower in all 3 pairs. The 500-file burst
+  and `engram checkpoint` moved a few percent either way. The same change made a burst that lands
+  during the first scan much faster (8 899 → 163 ms median), because the full scan no longer runs
+  on the watch thread; `30b1594` fails perf.rs's own 8 s burst limit there.
 - **L4. The DOT and Mermaid emitters strip no bidi or C1 characters and cap no label length**, and
   their output does not mention truncation, `next_cursor` or absences.
 - **N5. A non-UTF-8 argument makes `engramd` panic** with exit 101 instead of printing the usage
