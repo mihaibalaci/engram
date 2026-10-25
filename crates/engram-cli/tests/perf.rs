@@ -440,10 +440,9 @@ fn the_history_dimensions_answer_two_thousand_commits_inside_the_ceiling() {
             "health --trend --window 600",
             &["health", "--trend", "--window", "600"][..],
         ),
-        (
-            "health --dead-code --window 600",
-            &["health", "--dead-code", "--window", "600"][..],
-        ),
+        // No `--window` here: dead_code walks no history, and the daemon refuses a window on it
+        // (M4, 50d40e6) rather than accepting and ignoring it.
+        ("health --dead-code", &["health", "--dead-code"][..]),
     ] {
         worst.push((label.to_owned(), time_three(&h, label, args)));
     }
