@@ -486,68 +486,124 @@
   // Loading
   // -------------------------------------------------------------------------
 
+  // Request sequencing. Each load bumps its counter before it awaits, and a response whose
+  // number is no longer current is dropped rather than drawn under another tab's heading. A map
+  // load bumps both overlay counters too, because it discards the overlays it would mark.
+  let archSeq = 0;
+  const overlaySeq = { hotspots: 0, dead_code: 0 };
+
+  // A field missing from a response is a bug, never an empty measurement.
+  function bugSentence(what) {
+    return "The daemon answered with no " + what + " field. That is a bug in Engram rather " +
+      "than an empty result; please report it.";
+  }
+
   // One Code Health request per overlay, when its box is ticked. Not on a timer, and not again
   // until the box is ticked once more or the view is refreshed.
   async function loadOverlay(dimension) {
-    renderMap();
+    const seq = ++overlaySeq[dimension];
+    if (state.tab === "map") renderMap();
+    let data = null;
+    let error = null;
     try {
       const r = await api("/api/health" + query({ dimension, limit: state.map.overlayLimit }));
-      const h = r.health;
-      if (dimension === "hotspots") {
-        state.map.hotData = new Map((h.hotspots || []).map((row) => [row.path, row]));
-        state.map.hotError = null;
-      } else {
-        const d = h.dead_code || { candidates: [], excluded: [] };
-        state.map.candidateData = {
+      const h = r && r.health;
+      if (!h || h.dimension !== dimension) {
+        error = "the daemon answered a " + (h ? h.dimension : "malformed") + " request when " +
+          dimension + " was asked for; that is a bug in Engram";
+      } else if (dimension === "hotspots") {
+        if (Array.isArray(h.hotspots)) data = new Map(h.hotspots.map((row) => [row.path, row]));
+        else error = bugSentence("hotspots");
+      } else if (h.dead_code) {
+        const d = h.dead_code;
+        data = {
           candidates: new Map(d.candidates.map((c) => [c.path, c])),
           excluded: new Map(d.excluded.map((x) => [x.path, x])),
           total: d.candidates.length,
         };
-        state.map.candidateError = null;
+      } else {
+        error = bugSentence("dead_code");
       }
     } catch (e) {
-      if (dimension === "hotspots") state.map.hotError = e.message;
-      else state.map.candidateError = e.message;
+      error = e.message;
     }
-    renderMap();
+    // A newer overlay request or map load replaced this one, or the view went away.
+    if (seq !== overlaySeq[dimension] || !body) return;
+    if (dimension === "hotspots") {
+      state.map.hotData = data;
+      state.map.hotError = error;
+    } else {
+      state.map.candidateData = data;
+      state.map.candidateError = error;
+    }
+    // Kept for the map, but drawn only while the map is what is showing.
+    if (state.tab === "map") renderMap();
   }
 
+  // The response key each tab's endpoint answers under.
+  const RESPONSE_KEY = {
+    map: "arch_map", coupling: "arch_coupling", deps: "arch_deps", symbols: "arch_symbols",
+  };
+
   async function load() {
+    const seq = ++archSeq;
+    const tab = state.tab;
+    if (tab === "map") {
+      overlaySeq.hotspots += 1;
+      overlaySeq.dead_code += 1;
+    }
     head.status.textContent = "loading…";
     body.replaceChildren(el("p", { class: "caption" }, "Loading…"));
+    let r;
     try {
-      if (state.tab === "map") {
-        const r = await api("/api/arch/map" + query({ scope: state.map.scope, limit: state.map.limit }));
-        state.map.data = r.arch_map;
-        // A refresh re-reads the overlays too, rather than drawing new rows with old marks.
-        state.map.hotData = null;
-        state.map.candidateData = null;
-        renderMap();
-        if (state.map.hot) loadOverlay("hotspots");
-        if (state.map.candidates) loadOverlay("dead_code");
-      } else if (state.tab === "coupling") {
-        const r = await api("/api/arch/coupling" + query({ limit: state.coupling.limit }));
-        state.coupling.data = r.arch_coupling;
-        renderCoupling();
-      } else if (state.tab === "deps") {
-        const r = await api("/api/arch/deps" + query({ kind: state.deps.kind, manifest: state.deps.manifest }));
-        state.deps.data = r.arch_deps;
-        renderDeps();
+      if (tab === "map") {
+        r = await api("/api/arch/map" + query({ scope: state.map.scope, limit: state.map.limit }));
+      } else if (tab === "coupling") {
+        r = await api("/api/arch/coupling" + query({ limit: state.coupling.limit }));
+      } else if (tab === "deps") {
+        r = await api("/api/arch/deps" + query({ kind: state.deps.kind, manifest: state.deps.manifest }));
       } else {
-        const r = await api("/api/arch/symbols" + query({
+        r = await api("/api/arch/symbols" + query({
           kind: state.symbols.kind,
           file: state.symbols.file,
           symbol: state.symbols.symbol,
           limit: state.symbols.limit,
           cursor: state.symbols.cursor,
         }));
-        state.symbols.data = r.arch_symbols;
-        renderSymbols();
       }
-      head.status.textContent = "";
     } catch (e) {
+      if (seq !== archSeq || !body) return;
       head.status.textContent = "";
       body.replaceChildren(failure(e));
+      return;
+    }
+    // Stale (the user moved to another tab, or refreshed) or torn down.
+    if (seq !== archSeq || !body) return;
+    head.status.textContent = "";
+    const key = RESPONSE_KEY[tab];
+    if (!r || !r[key]) {
+      body.replaceChildren(banner("danger", bugSentence(key)));
+      return;
+    }
+    if (tab === "map") {
+      state.map.data = r.arch_map;
+      // A refresh re-reads the overlays too, rather than drawing new rows with old marks.
+      state.map.hotData = null;
+      state.map.hotError = null;
+      state.map.candidateData = null;
+      state.map.candidateError = null;
+      renderMap();
+      if (state.map.hot) loadOverlay("hotspots");
+      if (state.map.candidates) loadOverlay("dead_code");
+    } else if (tab === "coupling") {
+      state.coupling.data = r.arch_coupling;
+      renderCoupling();
+    } else if (tab === "deps") {
+      state.deps.data = r.arch_deps;
+      renderDeps();
+    } else {
+      state.symbols.data = r.arch_symbols;
+      renderSymbols();
     }
   }
 

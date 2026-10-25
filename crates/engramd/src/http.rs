@@ -1141,6 +1141,51 @@ mod tests {
     }
 
     #[test]
+    fn the_view_assets_drop_stale_responses_and_never_default_a_dimension_field() {
+        // M6: a late response for another dimension rendered through `|| []` / `!d` as "that is
+        // a measurement". Behaviour is checked in a real browser; this pins the shape.
+        let asset = |name: &str| {
+            ASSETS
+                .iter()
+                .find(|(p, _, _)| *p == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .2
+        };
+        let health = asset("/ui/view-health.js");
+        let arch = asset("/ui/view-architecture.js");
+        for (name, text, counter) in [
+            ("view-health.js", health, "healthSeq"),
+            ("view-health.js", health, "blastSeq"),
+            ("view-architecture.js", arch, "archSeq"),
+            ("view-architecture.js", arch, "overlaySeq[dimension]"),
+        ] {
+            assert!(
+                text.contains(&format!("seq !== {counter}")),
+                "{name} must compare {counter} after its await"
+            );
+        }
+        assert!(
+            health.contains("h.dimension !== tab"),
+            "the health view checks the answer is for the tab that asked"
+        );
+        assert!(arch.contains("h.dimension !== dimension"));
+        for text in [health, arch] {
+            for defaulted in [
+                "h.hotspots ||",
+                "h.ownership ||",
+                "h.dead_code ||",
+                "h.trend ||",
+            ] {
+                assert!(
+                    !text.contains(defaulted),
+                    "a missing dimension field must be an error, not an empty measurement: \
+                     {defaulted}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_architecture_view_says_it_is_not_a_call_graph_and_nothing_labels_itself_one() {
         let arch = ASSETS
             .iter()

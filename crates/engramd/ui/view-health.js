@@ -49,6 +49,23 @@
   let head = null;
   let strip = null;
 
+  // Request sequencing. Every load bumps its counter before it awaits, and a response whose
+  // number is no longer current is dropped: the user has moved to another tab (or refreshed),
+  // and rendering it would show one dimension's answer under another's heading.
+  let healthSeq = 0;
+  let blastSeq = 0;
+
+  // A dimension field missing from the response is a bug, never an empty measurement. The CLI
+  // says the same sentence.
+  function missingField(dim) {
+    finishError("The daemon answered the " + dim + " dimension with no " + dim + " field. That " +
+      "is a bug in Engram rather than an empty result; please report it.");
+  }
+
+  function finishError(message) {
+    body.replaceChildren(controls(), banner("danger", message));
+  }
+
   // The lens recolours client-side over the parts the response already carries. It never
   // reorders, never filters and never issues a second request.
   const LENS_COLUMN = {
@@ -145,7 +162,9 @@
 
   function renderHotspots() {
     const h = state.data;
-    const rows = h.hotspots || [];
+    if (!h || h.dimension !== "hotspots") return;
+    if (!Array.isArray(h.hotspots)) { missingField("hotspots"); return; }
+    const rows = h.hotspots;
     const out = [];
     out.push(el("p", {},
       "Hotspots — ranked by churn × dependents × co-change fan-out, over the factors that were " +
@@ -214,11 +233,13 @@
 
   function renderOwnership() {
     const h = state.data;
-    if (h.ownership === null && h.history_unmeasured_reason) {
-      historyNotMeasured(h, "Ownership: not measured");
+    if (!h || h.dimension !== "ownership") return;
+    if (!Array.isArray(h.ownership)) {
+      if (h.history_unmeasured_reason) historyNotMeasured(h, "Ownership: not measured");
+      else missingField("ownership");
       return;
     }
-    let rows = h.ownership || [];
+    let rows = h.ownership;
     const out = [];
     out.push(el("p", {},
       "Ownership — the author distribution of each file's commits. A distribution with counts, " +
@@ -237,7 +258,7 @@
 
     // The bus-factor distribution, from the rows this answer holds.
     const dist = new Map();
-    for (const r of (h.ownership || [])) {
+    for (const r of h.ownership) {
       const key = r.bus_factor === null ? "not attributable" : String(r.bus_factor);
       dist.set(key, (dist.get(key) || 0) + 1);
     }
@@ -273,7 +294,9 @@
 
   function renderDeadCode() {
     const h = state.data;
+    if (!h || h.dimension !== "dead_code") return;
     const d = h.dead_code;
+    if (!d) { missingField("dead_code"); return; }
     const out = [];
     out.push(el("p", {},
       "Dead-code candidates — files with no inbound import edge, after known entry points are " +
@@ -283,7 +306,7 @@
       "reachability, feature gates, reflection and languages with no import scanner all look the " +
       "same as unreferenced from here. There is no action on this page that removes a file."));
 
-    if (!d || !d.candidates.length) {
+    if (!d.candidates.length) {
       out.push(el("p", {}, vEmptiness(h.derivation.complete, "candidates")));
     } else {
       // A budget-stopped page labels its a/b counts beside the numbers (G7); unclassified counts
@@ -304,14 +327,14 @@
           el("td", {}, c.reason)))));
     }
 
-    if (d && d.excluded.length) {
+    if (d.excluded.length) {
       out.push(rowsTable(
         "Excluded as entry points — these are not candidates, and the rule that excluded each one.",
         [{ label: "file" }, { label: "rule" }, { label: "why" }],
         d.excluded.map((x) => el("tr", {},
           pathCell(x.path), el("td", {}, x.rule), el("td", {}, x.reason)))));
     }
-    if (d && d.manifests_failed > 0) {
+    if (d.manifests_failed > 0) {
       out.push(el("p", { class: "caption" }, d.manifests_failed +
         " manifest(s) could not be read or parsed, so an entry point one of them declares may not " +
         "have been excluded, and no candidate is tier a:"));
@@ -319,7 +342,7 @@
         sanitiseLabel(f.manifest) + " (" + (f.line === null ? "no line reported" : "line " + f.line) +
         ") — " + f.reason))));
     }
-    if (d && d.entry_paths_dropped > 0) {
+    if (d.entry_paths_dropped > 0) {
       out.push(el("p", { class: "caption" }, d.entry_paths_dropped +
         " declared entry point(s) did not resolve to a path in the snapshot tree, so they could " +
         "exclude nothing."));
@@ -333,19 +356,24 @@
 
   function renderTrend() {
     const h = state.data;
-    if (h.trend === null && h.history_unmeasured_reason) {
-      finish([el("p", {}, "Trend: not measured — " + h.history_unmeasured_reason +
-        ". There is no history to bucket, so no weeks are shown.")]);
+    if (!h || h.dimension !== "trend") return;
+    const t = h.trend;
+    if (!t) {
+      if (h.history_unmeasured_reason) {
+        finish([el("p", {}, "Trend: not measured — " + h.history_unmeasured_reason +
+          ". There is no history to bucket, so no weeks are shown.")]);
+      } else {
+        missingField("trend");
+      }
       return;
     }
-    const t = h.trend;
     const out = [];
     out.push(el("p", {}, "Trend — churn and fix history, bucketed from git commits."));
     out.push(el("p", { class: "legend" },
       "Dependents and co-change are present-state and cannot be back-dated, so they are absent " +
       "from the trend rather than estimated."));
 
-    if (!t || !t.buckets.length) {
+    if (!t.buckets.length) {
       out.push(el("p", {}, vEmptiness(h.derivation.complete, "history buckets")));
     } else {
       out.push(el("p", { class: "caption" }, t.bucket_count + " bucket(s) of " + t.bucket_days +
@@ -427,6 +455,7 @@
   }
 
   async function loadBlast() {
+    const seq = ++blastSeq;
     const paths = state.blast.paths.split("\n").map((p) => p.trim()).filter((p) => p.length);
     state.blast.error = null;
     if (!paths.length) {
@@ -435,14 +464,21 @@
       renderBlast();
       return;
     }
+    let data = null;
+    let error = null;
     try {
       // Unit-separator joined, because a path may contain a comma, a space or a newline.
       const r = await api("/api/blast-radius" + query({ paths: paths.join("\u001f") }));
-      state.blast.data = r.blast;
+      if (r && r.blast) data = r.blast;
+      else error = "The daemon answered the blast radius with no blast field. That is a bug in " +
+        "Engram rather than an empty result; please report it.";
     } catch (e) {
-      state.blast.data = null;
-      state.blast.error = e.message;
+      error = e.message;
     }
+    // A newer Compute, or a move to another tab, makes this answer stale.
+    if (seq !== blastSeq || !body || state.tab !== "blast") return;
+    state.blast.data = data;
+    state.blast.error = error;
     renderBlast();
   }
 
@@ -485,30 +521,45 @@
   }
 
   async function load() {
-    if (state.tab === "blast") {
+    // Captured before the await: what this request is for, and which request it is.
+    const seq = ++healthSeq;
+    const tab = state.tab;
+    if (tab === "blast") {
       renderBlast();
       return;
     }
     head.status.textContent = "loading…";
     body.replaceChildren(el("p", { class: "caption" }, "Loading…"));
+    let r;
     try {
-      const r = await api("/api/health" + query({
-        dimension: state.tab,
-        window: WINDOW_TABS.has(state.tab) ? state.window : null,
-        limit: LIMIT_TABS.has(state.tab) ? state.limit : null,
-        lens: state.tab === "hotspots" ? state.lens : "",
+      r = await api("/api/health" + query({
+        dimension: tab,
+        window: WINDOW_TABS.has(tab) ? state.window : null,
+        limit: LIMIT_TABS.has(tab) ? state.limit : null,
+        lens: tab === "hotspots" ? state.lens : "",
       }));
-      state.data = r.health;
-      state.dimensions = state.data.dimensions;
-      head.status.textContent = "";
-      if (state.tab === "hotspots") renderHotspots();
-      else if (state.tab === "ownership") renderOwnership();
-      else if (state.tab === "dead_code") renderDeadCode();
-      else renderTrend();
     } catch (e) {
+      if (seq !== healthSeq || !body) return;
       head.status.textContent = "";
       body.replaceChildren(controls(), failure(e));
+      return;
     }
+    // Stale (the user moved on, or refreshed) or torn down: this answer is not for this page.
+    if (seq !== healthSeq || !body) return;
+    head.status.textContent = "";
+    const h = r && r.health;
+    if (!h || h.dimension !== tab) {
+      finishError("The daemon answered a " + (h ? h.dimension : "malformed") + " request when " +
+        tab + " was asked for; that is a bug in Engram.");
+      return;
+    }
+    state.data = h;
+    state.dimensions = h.dimensions;
+    // Dispatched on the answer's own dimension, which the check above tied to the request.
+    if (h.dimension === "hotspots") renderHotspots();
+    else if (h.dimension === "ownership") renderOwnership();
+    else if (h.dimension === "dead_code") renderDeadCode();
+    else renderTrend();
   }
 
   window.EngramViews.health = {
