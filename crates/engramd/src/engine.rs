@@ -325,8 +325,16 @@ impl Engine {
                 before,
                 paths,
                 force,
+                requested_by,
             } => self
-                .restore_apply(path.as_deref(), &id, before, &paths, force)
+                .restore_apply(
+                    path.as_deref(),
+                    &id,
+                    before,
+                    &paths,
+                    force,
+                    requested_by.unwrap_or(RestoreRequester::Cli),
+                )
                 .map(Response::Restored),
             Call::RestoreUndo { path } => self.undo(path.as_deref()).map(Response::Restored),
             Call::RestoreRedo { path } => self.redo(path.as_deref()).map(Response::Restored),
@@ -1773,6 +1781,7 @@ impl Engine {
         before: bool,
         paths: &[String],
         force: bool,
+        requester: RestoreRequester,
     ) -> RpcResult<RestoreResult> {
         let w = self.resolve(repo)?;
         let (target_id, target) = self.resolve_tree(&w, id, before)?;
@@ -1785,7 +1794,7 @@ impl Engine {
             target,
             filter,
             force,
-            RestoreRequester::Cli,
+            requester,
             None,
             NoticeKind::Restore,
         )

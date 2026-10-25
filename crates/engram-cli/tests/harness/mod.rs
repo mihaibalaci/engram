@@ -194,6 +194,39 @@ impl Harness {
         serde_json::from_str(line).unwrap_or_else(|e| panic!("not json: {e}\n{text}"))
     }
 
+    /// A long-lived `engram mcp` process, for calls that depend on that process's memory.
+    ///
+    /// Restore approvals live in the MCP server's memory, so the one-shot `mcp_call` (one process
+    /// per call) can never redeem one.
+    pub fn mcp_session(&self) -> McpSession {
+        let mut cmd = Command::new(cli_binary());
+        cmd.current_dir(&self.repo_path)
+            .args(["mcp"])
+            .env("ENGRAM_STATE_DIR", self.state())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    target_dir().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn engram mcp");
+        let stdout = std::io::BufReader::new(child.stdout.take().expect("mcp stdout"));
+        McpSession {
+            child,
+            stdout,
+            next_id: 1,
+        }
+    }
+
     /// Wait until the daemon has recorded at least `at_least` snapshots.
     ///
     /// Filesystem watching is asynchronous and the burst machine debounces for 1200 ms, so polling
@@ -246,6 +279,46 @@ impl Drop for Harness {
             .args(["stop"])
             .env("ENGRAM_STATE_DIR", self.state())
             .output();
+    }
+}
+
+/// One `engram mcp` process kept open across calls. See `Harness::mcp_session`.
+pub struct McpSession {
+    child: std::process::Child,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl McpSession {
+    /// Send one `tools/call` with these `params` (name, arguments, and anything else such as
+    /// `requestState`) and read the one-line answer. `_meta` is added when absent.
+    pub fn call(&mut self, mut params: serde_json::Value) -> serde_json::Value {
+        use std::io::{BufRead, Write};
+        if params.get("_meta").is_none() {
+            params["_meta"] = serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": { "elicitation": {} }
+            });
+        }
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call", "params": params
+        });
+        self.next_id += 1;
+        let stdin = self.child.stdin.as_mut().expect("mcp stdin");
+        writeln!(stdin, "{request}").expect("write mcp request");
+        stdin.flush().expect("flush mcp request");
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).expect("read mcp answer");
+        serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("not json: {e}\n{line}"))
+    }
+}
+
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        // Closing stdin ends the server's read loop; kill in case it does not.
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

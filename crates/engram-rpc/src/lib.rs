@@ -118,6 +118,11 @@ pub enum Call {
         before: bool,
         paths: Vec<String>,
         force: bool,
+        /// Who asked. `Some(Mcp)` from the MCP bridge, so the daemon records the restore as the
+        /// agent's own and does not leave that agent a "the user restored files" notice. `None`
+        /// (the CLI, the web UI, and any older client) is recorded as `cli`.
+        #[serde(default)]
+        requested_by: Option<engram_core::RestoreRequester>,
     },
     /// Reverse the last applied restore.
     RestoreUndo {
@@ -1595,6 +1600,7 @@ mod tests {
                 before: false,
                 paths: vec![],
                 force: false,
+                requested_by: None,
             },
             Call::RestoreUndo { path: None },
             Call::RestoreRedo { path: None },
@@ -1683,6 +1689,7 @@ mod tests {
                 before: true,
                 paths: vec!["src/a.rs".into()],
                 force: false,
+                requested_by: Some(engram_core::RestoreRequester::Mcp),
             },
             Call::Shutdown,
         ];
@@ -1695,6 +1702,28 @@ mod tests {
             let back: Envelope = serde_json::from_str(&json).unwrap();
             assert_eq!(back.id, 42);
             assert_eq!(back.call.method(), call.method());
+        }
+    }
+
+    #[test]
+    fn a_restore_apply_without_a_requester_deserialises_as_unspecified() {
+        // An older CLI sends no `requested_by`; it must still parse, and be recorded as `cli`.
+        let json = r#"{"id":7,"method":"restore_apply","params":
+            {"path":null,"id":"01JI","before":true,"paths":[],"force":false}}"#;
+        let env: Envelope = serde_json::from_str(json).unwrap();
+        match env.call {
+            Call::RestoreApply { requested_by, .. } => assert_eq!(requested_by, None),
+            other => panic!("expected RestoreApply, got {other:?}"),
+        }
+        let json = r#"{"id":7,"method":"restore_apply","params":
+            {"path":null,"id":"01JI","before":true,"paths":[],"force":false,
+             "requested_by":"mcp"}}"#;
+        let env: Envelope = serde_json::from_str(json).unwrap();
+        match env.call {
+            Call::RestoreApply { requested_by, .. } => {
+                assert_eq!(requested_by, Some(engram_core::RestoreRequester::Mcp));
+            }
+            other => panic!("expected RestoreApply, got {other:?}"),
         }
     }
 
@@ -1785,6 +1814,7 @@ mod tests {
                 before: false,
                 paths: vec![],
                 force: false,
+                requested_by: None,
             },
             Call::RestoreUndo { path: None },
             Call::PolicyExplain {

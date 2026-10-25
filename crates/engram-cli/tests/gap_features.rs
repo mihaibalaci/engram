@@ -423,6 +423,71 @@ fn an_agent_learns_on_its_next_call_that_the_user_restored() {
 }
 
 #[test]
+fn an_agents_own_mcp_restore_leaves_it_no_notice() {
+    // G6. The agent that asked for the restore received the result synchronously; a notice on
+    // its next call telling it "the user restored files" is false and trains it to ignore
+    // notices. The daemon used to record every restore as requested by the CLI.
+    let h = Harness::new();
+    h.write("src/app.rs", "original\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "base"]);
+    h.ok(&["init"]);
+    let repo = h.path().display().to_string();
+
+    let mut mcp = h.mcp_session();
+    let begun = mcp.call(serde_json::json!({
+        "name": "engram_intent_begin",
+        "arguments": { "title": "edit app.rs", "repo": repo }
+    }));
+    let id = begun["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no intent id: {begun}"))
+        .to_owned();
+    h.write("src/app.rs", "agent version\n");
+    assert!(h.wait_for_intent_files(1));
+
+    let args = serde_json::json!({ "id": id, "before": true, "repo": repo });
+    let asked = mcp.call(serde_json::json!({ "name": "engram_restore", "arguments": args }));
+    assert_eq!(
+        asked["result"]["resultType"], "input_required",
+        "an agent restore must ask a human first: {asked}"
+    );
+    let state = asked["result"]["requestState"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no requestState: {asked}"))
+        .to_owned();
+    let applied = mcp.call(serde_json::json!({
+        "name": "engram_restore",
+        "arguments": args,
+        "requestState": state,
+        "inputResponses": {
+            "confirm_restore": { "action": "accept", "content": { "confirm": true } }
+        }
+    }));
+    assert_eq!(
+        applied["result"]["structuredContent"]["applied"], true,
+        "the approved restore must apply: {applied}"
+    );
+    assert_eq!(h.read("src/app.rs"), "original\n");
+
+    let pending = &h.json(&["notices"])["notices"]["notices"];
+    assert_eq!(
+        pending.as_array().map(Vec::len),
+        Some(0),
+        "the agent's own restore must leave it no notice: {pending}"
+    );
+    let next = mcp.call(serde_json::json!({
+        "name": "engram_list_intents", "arguments": {}
+    }));
+    assert!(
+        next["result"]["structuredContent"]
+            .get("engram_notices")
+            .is_none(),
+        "the agent's next call must not tell it about its own restore: {next}"
+    );
+}
+
+#[test]
 fn engram_notices_reports_without_consuming_a_delivery() {
     let h = Harness::new();
     h.write("a.txt", "x\n");

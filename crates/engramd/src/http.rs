@@ -463,12 +463,15 @@ fn call_of(request: &Request) -> Result<Call, (u16, String)> {
                     error_json("a restore must be confirmed; the UI shows the plan first"),
                 ));
             }
+            // Never read a requester from the body: a web-UI restore is the user's, and is
+            // recorded as `cli` so a mid-session agent is told about it.
             Ok((id, before, paths, true)) => Call::RestoreApply {
                 path: repo,
                 id,
                 before,
                 paths,
                 force: false,
+                requested_by: None,
             },
             Err(e) => return Err((400, error_json(&e))),
         },
@@ -787,6 +790,18 @@ mod tests {
         assert!(!confirm);
         let (_, _, _, confirm) = restore_args(r#"{"id":"01J","confirm":true}"#).unwrap();
         assert!(confirm);
+    }
+
+    #[test]
+    fn the_web_ui_restore_is_never_recorded_as_an_agent() {
+        // G6. Only the MCP bridge may say a restore was the agent's own. A web-UI restore is the
+        // user's, so a body that claims `mcp` must not suppress the agent's notice.
+        let mut r = request("POST", "/api/restore", &[("Host", "localhost")]);
+        r.body = r#"{"id":"01J","confirm":true,"requested_by":"mcp"}"#.into();
+        match call_of(&r) {
+            Ok(Call::RestoreApply { requested_by, .. }) => assert_eq!(requested_by, None),
+            other => panic!("POST /api/restore must map to RestoreApply: {other:?}"),
+        }
     }
 
     #[test]

@@ -530,6 +530,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                 before: *before,
                 paths: paths.clone(),
                 force: *force,
+                requested_by: None,
             })?;
             emit(cli, &r, |r| {
                 if let Response::Restored(res) = r {

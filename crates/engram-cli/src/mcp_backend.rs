@@ -235,6 +235,8 @@ impl Backend for DaemonBackend {
             before: req.before,
             paths: req.paths.clone(),
             force: false,
+            // The agent asked; it gets this result now, so it must not also get a notice.
+            requested_by: Some(engram_core::RestoreRequester::Mcp),
         })?;
         match r {
             Response::Restored(res) => Ok(json!({
