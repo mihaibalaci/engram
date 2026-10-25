@@ -1123,8 +1123,10 @@ pub struct SymbolRow {
     pub line: u32,
     /// Files whose import statements name this symbol.
     pub imported_by: Vec<String>,
-    /// `true` when at least one importer of `file` has an unknown symbol set, so an empty
-    /// `imported_by` means "could not tell" rather than "nobody names it".
+    /// `true` when an empty `imported_by` means "could not tell" rather than "nobody names it":
+    /// at least one importer of `file` has an unknown symbol set (a glob, namespace or package
+    /// import), or the importer lookup was cut (`importers_truncated` is `true`, which always
+    /// sets this too).
     pub importers_unknown: bool,
     /// `true` when the importer lookup stopped at its limit at or before this file, so
     /// `imported_by` is a lower bound and an empty list means "could not tell".

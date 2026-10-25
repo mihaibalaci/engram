@@ -328,8 +328,12 @@
     }
 
     if (d.excluded.length) {
+      // On a budget-stopped page only the files that were read could match a generated-file
+      // banner, so this list is a lower bound too (G7).
       out.push(rowsTable(
-        "Excluded as entry points — these are not candidates, and the rule that excluded each one.",
+        "Excluded as entry points (" + (d.lower_bound ? "at least " : "") + d.excluded.length +
+          (d.lower_bound ? " — " + LOWER_BOUND : "") +
+          ") — these are not candidates, and the rule that excluded each one.",
         [{ label: "file" }, { label: "rule" }, { label: "why" }],
         d.excluded.map((x) => el("tr", {},
           pathCell(x.path), el("td", {}, x.rule), el("td", {}, x.reason)))));

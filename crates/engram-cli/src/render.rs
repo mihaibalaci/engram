@@ -1243,6 +1243,16 @@ fn tier_counts_line(counts: &std::collections::BTreeMap<String, u32>, lower_boun
     }
 }
 
+/// The header over the dead-code entry-point exclusions. On a budget-stopped page only the files
+/// that were read could be matched against a generated-file banner, so the list is a lower bound.
+fn excluded_header_line(n: usize, lower_bound: bool) -> String {
+    if lower_bound {
+        format!("Excluded as entry points (at least {n} — {LOWER_BOUND}):")
+    } else {
+        format!("Excluded as entry points ({n}):")
+    }
+}
+
 /// What a symbol row says when the importer lookup stopped at its limit before finishing its
 /// file (H1). `listed` is whether some importers were found anyway.
 fn importer_cut_line(limit: u32, listed: bool) -> String {
@@ -1519,7 +1529,10 @@ pub fn health_dead_code(h: &HealthResult) {
 
     if !dc.excluded.is_empty() {
         println!();
-        println!("Excluded as entry points ({}):", dc.excluded.len());
+        println!(
+            "{}",
+            excluded_header_line(dc.excluded.len(), dc.lower_bound)
+        );
         for e in dc.excluded.iter().take(30) {
             println!("  {}  [{}]", e.path, e.rule);
             println!("           {}", e.reason);
@@ -1587,21 +1600,28 @@ pub fn health_trend(h: &HealthResult) {
 }
 
 /// What the graph says when its edge load reached the cap (H2), or `None` when it did not.
-fn graph_cap_line(g: &GraphResult) -> Option<String> {
-    if !g.edges_truncated {
+fn graph_cap_line(level: &str, truncated: bool, limit: u32) -> Option<String> {
+    if !truncated {
         return None;
     }
-    Some(if g.level == "symbol" {
+    Some(if level == "symbol" {
         format!(
-            "importers looked up from the first {} edges into these files (limit reached); \
-             later files may have more",
-            g.edge_limit_applied
+            "  import edges     importers looked up from the first {limit} edges into these \
+             files (limit reached); later files may have more"
         )
     } else {
         format!(
-            "drawn from the first {} (limit reached); totals count all of them",
-            g.edge_limit_applied
+            "  import edges     drawn from the first {limit} (limit reached); totals count all \
+             of them"
         )
+    })
+}
+
+/// What the graph says about edges it dropped because an endpoint left the tree, or `None`
+/// when it dropped none.
+fn graph_stale_line(dropped: u32) -> Option<String> {
+    (dropped > 0).then(|| {
+        format!("  stale edges      {dropped} dropped: an endpoint is no longer in the tree")
     })
 }
 
@@ -1619,14 +1639,11 @@ pub fn graph_level(g: &GraphResult, invocation: &str) {
     );
     println!("{}", graph_totals_line(&g.totals));
     println!("  limit            {}", g.limit_applied);
-    if let Some(line) = graph_cap_line(g) {
-        println!("  import edges     {line}");
+    if let Some(line) = graph_cap_line(&g.level, g.edges_truncated, g.edge_limit_applied) {
+        println!("{line}");
     }
-    if g.edges_dropped_stale > 0 {
-        println!(
-            "  stale edges      {} dropped: an endpoint is no longer in the tree",
-            g.edges_dropped_stale
-        );
+    if let Some(line) = graph_stale_line(g.edges_dropped_stale) {
+        println!("{line}");
     }
 
     if g.nodes.is_empty() {
@@ -1788,6 +1805,47 @@ mod tests {
             "unclassified is exact: {line}"
         );
         assert!(line.contains("lower bound"), "{line}");
+
+        // The entry-point exclusions are matched only against the files that were read, so on a
+        // budget-stopped page their count is a lower bound too.
+        assert_eq!(
+            excluded_header_line(4, false),
+            "Excluded as entry points (4):"
+        );
+        assert_eq!(
+            excluded_header_line(4, true),
+            format!("Excluded as entry points (at least 4 — {LOWER_BOUND}):")
+        );
+    }
+
+    #[test]
+    fn a_capped_or_stale_edge_load_is_stated_on_its_own_line() {
+        // H2: the cap and the stale-edge drop are stated, never silent.
+        assert_eq!(graph_cap_line("file", false, 20_000), None);
+        assert_eq!(
+            graph_cap_line("file", true, 20_000).as_deref(),
+            Some(
+                "  import edges     drawn from the first 20000 (limit reached); totals count \
+                 all of them"
+            )
+        );
+        assert_eq!(
+            graph_cap_line("module", true, 20_000),
+            graph_cap_line("file", true, 20_000),
+            "every level that loads the global edge set says the same thing"
+        );
+        assert_eq!(
+            graph_cap_line("symbol", true, 5_000).as_deref(),
+            Some(
+                "  import edges     importers looked up from the first 5000 edges into these \
+                 files (limit reached); later files may have more"
+            )
+        );
+        assert_eq!(graph_stale_line(0), None);
+        assert_eq!(
+            graph_stale_line(3).as_deref(),
+            Some("  stale edges      3 dropped: an endpoint is no longer in the tree")
+        );
     }
 
     #[test]
