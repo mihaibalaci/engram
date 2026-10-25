@@ -22,6 +22,7 @@ pub mod queries;
 pub mod restores;
 pub mod retention;
 pub mod sync_config;
+pub mod sync_rows;
 
 pub use churn::{BurstChurn, FANOUT_MAX_PAIRS, Fanout};
 pub use cochange::{
@@ -37,7 +38,7 @@ pub use notices::{MAX_DELIVERIES, Notice};
 pub use open::{Store, StoreMode};
 pub use queries::{MAX_PAGE_LIMIT, Page, TimelineCursor};
 pub use restores::{
-    InterruptedRestore, LastRestore, SqliteRestoreJournal, find_interrupted, last_applied,
-    last_restore, restore_op_paths,
+    InterruptedRestore, LastRestore, RestoreLabel, SqliteRestoreJournal, find_interrupted,
+    last_applied, last_restore, restore_op_paths,
 };
 pub use retention::{Candidate as GcCandidate, Kept, Policy as RetentionPolicy, Survey};

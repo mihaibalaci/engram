@@ -12,8 +12,16 @@
 //!   lost to an OS crash. That is survivable here precisely because every operation is
 //!   idempotent: recovery redoing an operation that had already been applied is a no-op,
 //!   and that is the direction the design chooses to be wrong in.
+//!
+//! When the repository is opted in to sync ([`SqliteRestoreJournal::with_sync`]), the
+//! terminal `finish` writes the state change and the restore's outbox reference in one
+//! transaction, so a pushed restore always describes a restore the index recorded as
+//! finished, and a recorded finish is never missing from the outbox.
 
-use engram_core::{RepoId, RestoreId, RestoreOpKind, RestoreState, SnapshotId};
+use engram_core::{
+    IntentId, Micros, OutboxKind, RepoId, RestoreId, RestoreOp, RestoreOpKind, RestoreScope,
+    RestoreState, SnapshotId,
+};
 use engram_git::entry::RelPath;
 use engram_git::restore::{Interrupted, Op, Plan, RestoreJournal};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -36,6 +44,58 @@ pub struct SqliteRestoreJournal<'a> {
     /// the journal records a sequence of restores with no way to tell which of them were
     /// corrections of the one before.
     undoes: Option<RestoreId>,
+    /// What the restore was, for `restore.op/scope/intent_id`.
+    label: Option<RestoreLabel>,
+    /// Whether the terminal `finish` also enqueues the restore for sync. Decided by the
+    /// caller from the in-memory gate before the restore starts.
+    sync: bool,
+    /// How many outbox rows this journal inserted (0 or 1), for the caller's counter.
+    enqueued: u32,
+}
+
+/// What a restore row says it was (design §6.5).
+///
+/// For `undo` and `redo` the `scope` and `intent` given here are ignored: the row copies
+/// both from the restore it reverses or re-applies (`undoes_restore_id`), inside the same
+/// insert, so an undo of an intent restore is reported as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreLabel {
+    pub op: RestoreOp,
+    pub scope: RestoreScope,
+    pub intent: Option<IntentId>,
+}
+
+impl RestoreLabel {
+    /// The §6.5 mapping from a `RestoreApply` request.
+    ///
+    /// `intent` is the intent the request's id resolved to, if it named one (`None` for a
+    /// snapshot id). `before` only matters for intents: `resolve_tree` ignores it for
+    /// snapshots, so a snapshot is `snapshot` either way. Any path filter wins: a
+    /// path-scoped restore is `paths` whatever its target, and keeps the intent it named.
+    #[must_use]
+    pub const fn for_request(intent: Option<IntentId>, before: bool, has_paths: bool) -> Self {
+        let scope = match (has_paths, intent.is_some(), before) {
+            (true, _, _) => RestoreScope::Paths,
+            (false, true, true) => RestoreScope::BeforeIntent,
+            (false, true, false) => RestoreScope::Intent,
+            (false, false, _) => RestoreScope::Snapshot,
+        };
+        Self {
+            op: RestoreOp::Restore,
+            scope,
+            intent,
+        }
+    }
+
+    /// An `undo` or `redo` row; scope and intent come from the reversed restore.
+    #[must_use]
+    pub const fn reversing(op: RestoreOp) -> Self {
+        Self {
+            op,
+            scope: RestoreScope::Snapshot,
+            intent: None,
+        }
+    }
 }
 
 impl<'a> SqliteRestoreJournal<'a> {
@@ -55,7 +115,31 @@ impl<'a> SqliteRestoreJournal<'a> {
             requested_by,
             path_filter_json: None,
             undoes: None,
+            label: None,
+            sync: false,
+            enqueued: 0,
         }
+    }
+
+    /// Record what this restore was (`restore.op/scope/intent_id`).
+    #[must_use]
+    pub const fn with_label(mut self, label: RestoreLabel) -> Self {
+        self.label = Some(label);
+        self
+    }
+
+    /// Enqueue the restore for sync when it reaches a terminal state. `false` (the default)
+    /// writes no outbox row, which is what local mode and a not-opted-in repository get.
+    #[must_use]
+    pub const fn with_sync(mut self, sync: bool) -> Self {
+        self.sync = sync;
+        self
+    }
+
+    /// Outbox rows inserted by this journal so far (0 or 1).
+    #[must_use]
+    pub const fn enqueued(&self) -> u32 {
+        self.enqueued
     }
 
     #[must_use]
@@ -84,6 +168,7 @@ impl RestoreJournal for SqliteRestoreJournal<'_> {
                 requested_by: self.requested_by,
                 path_filter_json: self.path_filter_json.as_deref(),
                 undoes: self.undoes,
+                label: self.label,
             },
         )
         .map_err(to_git_error)
@@ -103,7 +188,14 @@ impl RestoreJournal for SqliteRestoreJournal<'_> {
         state: RestoreState,
         error: Option<&str>,
     ) -> engram_git::Result<()> {
-        set_state(self.conn, id, state, error).map_err(to_git_error)
+        if self.sync && !state.needs_recovery() {
+            let inserted =
+                finish_and_enqueue(self.conn, self.repo, id, state, error).map_err(to_git_error)?;
+            self.enqueued += u32::from(inserted);
+            Ok(())
+        } else {
+            set_state(self.conn, id, state, error).map_err(to_git_error)
+        }
     }
 }
 
@@ -127,6 +219,8 @@ pub struct PlanRecord<'a> {
     pub path_filter_json: Option<&'a str>,
     /// Set when this restore reverses an earlier one.
     pub undoes: Option<RestoreId>,
+    /// `None` leaves `op`, `scope` and `intent_id` NULL, as rows from before 0006 are.
+    pub label: Option<RestoreLabel>,
 }
 
 /// Write the `restore` row and all `restore_op` rows in one committed transaction.
@@ -134,11 +228,17 @@ pub fn persist_plan(conn: &Connection, plan: &Plan, rec: &PlanRecord<'_>) -> Res
     let now = engram_core::Micros::now();
     let tx = conn.unchecked_transaction()?;
 
+    // An undo or redo inherits scope and intent from the row it reverses, read in the
+    // same statement so it cannot disagree with that row.
     tx.execute(
         "INSERT INTO restore(id, repo_id, target_snapshot_id, pre_restore_snapshot_id,
                              undoes_restore_id, requested_by, path_filter_json, state,
-                             ops_total, ops_applied, started_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'planned', ?8, 0, ?9)",
+                             ops_total, ops_applied, started_at, op, scope, intent_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'planned', ?8, 0, ?9, ?10,
+                 CASE WHEN ?10 IN ('undo','redo')
+                      THEN (SELECT scope FROM restore WHERE id = ?5) ELSE ?11 END,
+                 CASE WHEN ?10 IN ('undo','redo')
+                      THEN (SELECT intent_id FROM restore WHERE id = ?5) ELSE ?12 END)",
         params![
             plan.id,
             rec.repo,
@@ -149,6 +249,9 @@ pub fn persist_plan(conn: &Connection, plan: &Plan, rec: &PlanRecord<'_>) -> Res
             rec.path_filter_json,
             i64::try_from(plan.ops.len()).unwrap_or(i64::MAX),
             now,
+            rec.label.map(|l| l.op),
+            rec.label.map(|l| l.scope),
+            rec.label.and_then(|l| l.intent),
         ],
     )?;
 
@@ -208,6 +311,32 @@ pub fn set_state(
         params![id, state, error, finished],
     )?;
     Ok(())
+}
+
+/// A terminal state change and the restore's outbox reference, in one transaction.
+///
+/// Returns whether a new pending outbox row was inserted (see `outbox::enqueue`). On any
+/// error neither the state change nor the reference is kept.
+pub fn finish_and_enqueue(
+    conn: &Connection,
+    repo: RepoId,
+    id: RestoreId,
+    state: RestoreState,
+    error: Option<&str>,
+) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    set_state(&tx, id, state, error)?;
+    let inserted = crate::outbox::enqueue(
+        &tx,
+        &crate::outbox::Enqueue {
+            repo,
+            kind: OutboxKind::Restore,
+            subject: &id.to_string(),
+            now: Micros::now(),
+        },
+    )?;
+    tx.commit()?;
+    Ok(inserted)
 }
 
 /// A restore that was interrupted, as found at daemon startup.

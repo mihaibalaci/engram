@@ -317,6 +317,7 @@ fn ops_are_persisted_with_everything_needed_to_replay_them() {
             requested_by: RestoreRequester::Cli,
             path_filter_json: None,
             undoes: None,
+            label: None,
         },
     )
     .unwrap();
@@ -355,6 +356,7 @@ fn restores_in_other_repositories_are_not_reported() {
             requested_by: RestoreRequester::Cli,
             path_filter_json: None,
             undoes: None,
+            label: None,
         },
     )
     .unwrap();
@@ -375,4 +377,219 @@ fn restores_in_other_repositories_are_not_reported() {
         find_interrupted(store.conn(), other).unwrap().is_empty(),
         "recovery must be scoped per repository"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Sync (migration 0006): the terminal state and its outbox reference commit together
+// (AC-11), and the row says what kind of restore it was (design §6.5).
+// ---------------------------------------------------------------------------
+
+fn outbox_rows(store: &Store) -> Vec<(String, String, i64)> {
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT kind, subject_id, touch FROM sync_outbox ORDER BY seq")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+fn state_of(store: &Store, id: engram_core::RestoreId) -> String {
+    store
+        .conn()
+        .query_row(
+            "SELECT state FROM restore WHERE id = ?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A journal through `mark_applying`, ready for its terminal `finish`.
+fn applying<'a>(
+    f: &Fixture,
+    store: &'a Store,
+    sync: bool,
+) -> (engram_store::SqliteRestoreJournal<'a>, restore::Plan) {
+    let w = f.worktree();
+    let plan = restore::plan(&w, f.pre_tree, f.target_tree, &PathFilter::All).unwrap();
+    let mut journal = engram_store::SqliteRestoreJournal::new(
+        store.conn(),
+        f.repo_id,
+        f.target_snapshot,
+        f.pre_snapshot,
+        RestoreRequester::Cli,
+    )
+    .with_sync(sync);
+    journal.persist_plan(&plan).unwrap();
+    journal.mark_applying(plan.id).unwrap();
+    (journal, plan)
+}
+
+#[test]
+fn a_synced_finish_commits_the_state_and_its_outbox_row_together() {
+    let f = fixture(2);
+    let store = f.open();
+    let (mut journal, plan) = applying(&f, &store, true);
+    journal
+        .finish(plan.id, RestoreState::Applied, None)
+        .unwrap();
+    assert_eq!(journal.enqueued(), 1);
+    assert_eq!(state_of(&store, plan.id), "applied");
+    assert_eq!(
+        outbox_rows(&store),
+        vec![("restore".to_owned(), plan.id.to_string(), 0)]
+    );
+}
+
+#[test]
+fn a_failed_outbox_insert_leaves_neither_the_state_change_nor_a_row() {
+    let f = fixture(2);
+    let store = f.open();
+    let (mut journal, plan) = applying(&f, &store, true);
+    store
+        .conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_outbox BEFORE INSERT ON sync_outbox
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    let err = journal
+        .finish(plan.id, RestoreState::Applied, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("injected"), "got {err}");
+    assert_eq!(journal.enqueued(), 0);
+    assert_eq!(
+        state_of(&store, plan.id),
+        "applying",
+        "the state change must roll back with the outbox insert"
+    );
+    assert!(outbox_rows(&store).is_empty());
+}
+
+#[test]
+fn a_finish_for_an_already_pending_restore_touches_its_row() {
+    let f = fixture(2);
+    let store = f.open();
+    let (mut journal, plan) = applying(&f, &store, true);
+    let id = plan.id.to_string();
+    engram_store::outbox::enqueue(
+        store.conn(),
+        &engram_store::outbox::Enqueue {
+            repo: f.repo_id,
+            kind: engram_core::OutboxKind::Restore,
+            subject: &id,
+            now: engram_core::Micros(1),
+        },
+    )
+    .unwrap();
+    journal
+        .finish(plan.id, RestoreState::Failed, Some("x"))
+        .unwrap();
+    assert_eq!(journal.enqueued(), 0, "a touch is not a new row");
+    assert_eq!(outbox_rows(&store), vec![("restore".to_owned(), id, 1)]);
+}
+
+#[test]
+fn an_unsynced_journal_and_non_terminal_states_write_no_outbox_row() {
+    let f = fixture(2);
+    let store = f.open();
+    let (mut journal, plan) = applying(&f, &store, false);
+    journal
+        .finish(plan.id, RestoreState::Applied, None)
+        .unwrap();
+    assert_eq!(state_of(&store, plan.id), "applied");
+    assert!(outbox_rows(&store).is_empty(), "local mode keeps no outbox");
+
+    // `mark_applying` on a synced journal is not terminal either.
+    let f = fixture(2);
+    let store = f.open();
+    let (_journal, _plan) = applying(&f, &store, true);
+    assert!(outbox_rows(&store).is_empty());
+}
+
+#[test]
+fn the_label_is_recorded_and_an_undo_inherits_scope_and_intent() {
+    use engram_core::{IntentId, RestoreOp, RestoreScope};
+    use engram_store::restores::RestoreLabel;
+
+    let f = fixture(2);
+    let store = f.open();
+    let w = f.worktree();
+    let intent = IntentId::new();
+    let plan = restore::plan(&w, f.pre_tree, f.target_tree, &PathFilter::All).unwrap();
+    let mut journal = engram_store::SqliteRestoreJournal::new(
+        store.conn(),
+        f.repo_id,
+        f.target_snapshot,
+        f.pre_snapshot,
+        RestoreRequester::Cli,
+    )
+    .with_label(RestoreLabel::for_request(Some(intent), true, false));
+    journal.persist_plan(&plan).unwrap();
+
+    let undo_plan = restore::plan(&w, f.target_tree, f.pre_tree, &PathFilter::All).unwrap();
+    let mut undo = engram_store::SqliteRestoreJournal::new(
+        store.conn(),
+        f.repo_id,
+        f.pre_snapshot,
+        f.target_snapshot,
+        RestoreRequester::Cli,
+    )
+    .undoing(plan.id)
+    .with_label(RestoreLabel::reversing(RestoreOp::Undo));
+    undo.persist_plan(&undo_plan).unwrap();
+
+    let row = |id: engram_core::RestoreId| -> (String, String, Option<String>) {
+        store
+            .conn()
+            .query_row(
+                "SELECT op, scope, intent_id FROM restore WHERE id = ?1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        row(plan.id),
+        (
+            "restore".into(),
+            "before_intent".into(),
+            Some(intent.to_string())
+        )
+    );
+    assert_eq!(
+        row(undo_plan.id),
+        (
+            "undo".into(),
+            "before_intent".into(),
+            Some(intent.to_string())
+        )
+    );
+
+    // The §6.5 mapping, every row of the table.
+    let i = Some(intent);
+    assert_eq!(
+        RestoreLabel::for_request(i, true, true).scope,
+        RestoreScope::Paths
+    );
+    assert_eq!(RestoreLabel::for_request(i, true, true).intent, i);
+    assert_eq!(
+        RestoreLabel::for_request(None, false, true).scope,
+        RestoreScope::Paths
+    );
+    assert_eq!(
+        RestoreLabel::for_request(i, true, false).scope,
+        RestoreScope::BeforeIntent
+    );
+    assert_eq!(
+        RestoreLabel::for_request(i, false, false).scope,
+        RestoreScope::Intent
+    );
+    assert_eq!(
+        RestoreLabel::for_request(None, true, false).scope,
+        RestoreScope::Snapshot
+    );
+    assert_eq!(RestoreLabel::for_request(None, false, false).intent, None);
 }
