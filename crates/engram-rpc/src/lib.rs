@@ -777,6 +777,10 @@ pub struct AdapterStatus {
     pub parse_failures: u32,
     /// Set when the adapter could not run at all — not installed, unreadable, locked.
     pub unavailable: Option<String>,
+    /// New sync-outbox rows this pass wrote (intents and newly adopted bursts). Internal to
+    /// the daemon, which adds it to its outbox counter; never on the wire.
+    #[serde(skip)]
+    pub enqueued: u32,
 }
 
 /// Notices waiting for an agent.

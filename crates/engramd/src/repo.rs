@@ -48,6 +48,11 @@ pub struct Watched {
     /// rows the pass never reached are still at their old scanner version, so they are still
     /// counted, and the next start spawns a fresh pass.
     scan_in_progress: AtomicBool,
+    /// This repository is opted in to sync and nothing (server, committed `engram.toml`)
+    /// refuses it: `sync_repo.enabled = 1 AND server_state = 'ok'`. Loaded at attach, right
+    /// after construction and before the boundary snapshot; changed by `engram sync
+    /// enable/disable` and by the sync thread. Read by `SyncGate`, never by anything here.
+    sync_enabled: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -71,6 +76,7 @@ impl Watched {
             suspended: AtomicBool::new(false),
             needs_rescan: AtomicBool::new(false),
             scan_in_progress: AtomicBool::new(false),
+            sync_enabled: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         }
     }
@@ -174,6 +180,15 @@ impl Watched {
 
     pub fn set_scan_in_progress(&self, running: bool) {
         self.scan_in_progress.store(running, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn sync_enabled(&self) -> bool {
+        self.sync_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sync_enabled(&self, enabled: bool) {
+        self.sync_enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub fn stop(&self) {

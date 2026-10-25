@@ -43,9 +43,11 @@ pub mod cursor;
 
 use std::path::{Path, PathBuf};
 
-use engram_core::{Attribution, Micros, RepoId};
+use engram_core::{Attribution, Micros, OutboxKind, RepoId};
 use engram_rpc::AdapterStatus;
 use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::sync_gate::{self, Decision};
 
 /// Longest span a single session is allowed to claim when its end is still unknown.
 ///
@@ -143,7 +145,16 @@ pub fn all() -> Vec<Box<dyn SessionAdapter>> {
 /// Never returns an error: an adapter that cannot run reports `unavailable` and the
 /// others still run. A sync that fails wholesale because one vendor changed a path is a
 /// sync nobody will leave enabled.
-pub fn sync(conn: &Connection, repo: RepoId, repo_root: &Path) -> Vec<AdapterStatus> {
+///
+/// `outbox` is the caller's sync-gate decision for this repository, computed once before the
+/// pass: every intent this pass writes and every burst it newly adopts gets an outbox
+/// reference inside the same `ingest` transaction when it says so (design §4.1).
+pub fn sync(
+    conn: &Connection,
+    repo: RepoId,
+    repo_root: &Path,
+    outbox: Decision,
+) -> Vec<AdapterStatus> {
     let mut out = Vec::new();
 
     for adapter in all() {
@@ -156,6 +167,7 @@ pub fn sync(conn: &Connection, repo: RepoId, repo_root: &Path) -> Vec<AdapterSta
             bursts_attributed: 0,
             parse_failures: 0,
             unavailable: None,
+            enqueued: 0,
         };
 
         let sources = match adapter.sources(repo_root) {
@@ -184,14 +196,19 @@ pub fn sync(conn: &Connection, repo: RepoId, repo_root: &Path) -> Vec<AdapterSta
             status.parse_failures += batch.parse_failures;
 
             for session in &batch.sessions {
-                match ingest(conn, repo, session) {
-                    Ok(Ingested { created, attributed }) => {
+                match ingest(conn, repo, session, outbox) {
+                    Ok(Ingested {
+                        created,
+                        attributed,
+                        enqueued,
+                    }) => {
                         if created {
                             status.intents_created += 1;
                         } else {
                             status.intents_updated += 1;
                         }
                         status.bursts_attributed += attributed;
+                        status.enqueued += enqueued;
                     }
                     Err(e) => {
                         tracing::warn!(adapter = name, %e, "could not ingest session");
@@ -216,10 +233,17 @@ pub fn sync(conn: &Connection, repo: RepoId, repo_root: &Path) -> Vec<AdapterSta
 struct Ingested {
     created: bool,
     attributed: u32,
+    /// New outbox rows (a touch of an existing pending row is not counted).
+    enqueued: u32,
 }
 
 /// Write one session as an intent, and adopt the unattributed bursts it overlaps.
-fn ingest(conn: &Connection, repo: RepoId, s: &SessionIntent) -> rusqlite::Result<Ingested> {
+fn ingest(
+    conn: &Connection,
+    repo: RepoId,
+    s: &SessionIntent,
+    outbox: Decision,
+) -> rusqlite::Result<Ingested> {
     let tx = conn.unchecked_transaction()?;
 
     let existing: Option<engram_core::IntentId> = tx
@@ -301,28 +325,55 @@ fn ingest(conn: &Connection, repo: RepoId, s: &SessionIntent) -> rusqlite::Resul
     let until = s
         .ended_at
         .unwrap_or(Micros(s.started_at.0 + MAX_OPEN_SESSION));
-    let attributed = tx.execute(
-        "UPDATE burst
-            SET intent_id = ?1, attribution = 'adapter_window', attribution_confidence = ?2
-          WHERE repo_id = ?3
-            AND intent_id IS NULL
-            AND attribution = 'none'
-            AND opened_at >= ?4
-            AND opened_at <= ?5",
-        params![
-            id,
-            i64::from(Attribution::AdapterWindow.default_confidence()),
-            repo,
-            s.started_at,
-            until,
-        ],
-    )?;
+    // `RETURNING id` names exactly the bursts this statement adopted, so only they are
+    // re-sent with their new attribution; bursts adopted by an earlier pass are not.
+    let adopted: Vec<String> = tx
+        .prepare(
+            "UPDATE burst
+                SET intent_id = ?1, attribution = 'adapter_window', attribution_confidence = ?2
+              WHERE repo_id = ?3
+                AND intent_id IS NULL
+                AND attribution = 'none'
+                AND opened_at >= ?4
+                AND opened_at <= ?5
+            RETURNING id",
+        )?
+        .query_map(
+            params![
+                id,
+                i64::from(Attribution::AdapterWindow.default_confidence()),
+                repo,
+                s.started_at,
+                until,
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut enqueued =
+        sync_gate::write(&tx, outbox, repo, OutboxKind::Intent, &id.to_string(), now)
+            .map_err(store_error)?;
+    for burst in &adopted {
+        enqueued += sync_gate::write(&tx, outbox, repo, OutboxKind::Burst, burst, now)
+            .map_err(store_error)?;
+    }
 
     tx.commit()?;
     Ok(Ingested {
         created,
-        attributed: u32::try_from(attributed).unwrap_or(u32::MAX),
+        attributed: u32::try_from(adopted.len()).unwrap_or(u32::MAX),
+        enqueued,
     })
+}
+
+/// `sync_gate::write` returns a store error; `ingest` speaks rusqlite. The only store error
+/// it can produce is an SQLite one, and anything else is reported as a failed statement so
+/// the transaction still rolls back.
+fn store_error(e: engram_store::Error) -> rusqlite::Error {
+    match e {
+        engram_store::Error::Sqlite(e) => e,
+        other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
+    }
 }
 
 fn load_resume(conn: &Connection, adapter: &str, source: &Path) -> rusqlite::Result<Resume> {
@@ -495,6 +546,121 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some(era * 146_097 + doe - 719_468)
+}
+
+/// `ingest` and the sync outbox (design §4.1, AC-11): the intent, the adopted bursts and
+/// their outbox references commit together or not at all.
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
+    use engram_core::BurstId;
+    use engram_store::Store;
+
+    fn fx() -> (Store, RepoId, BurstId) {
+        let store = Store::open_in_memory().unwrap();
+        let repo = RepoId::new();
+        let c = store.conn();
+        c.execute(
+            "INSERT INTO repo(id, root_path, git_dir, common_dir, policy_json, policy_hash,
+                              created_at, updated_at)
+             VALUES (?1, '/w', '/w/.git', '/w/.git', '{}', 'p', 0, 0)",
+            [repo],
+        )
+        .unwrap();
+        engram_store::sync_config::enable_repo(c, repo, None, "w", Micros(0)).unwrap();
+        let burst = BurstId::new();
+        c.execute(
+            "INSERT INTO burst(id, repo_id, opened_at) VALUES (?1, ?2, 150)",
+            params![burst, repo],
+        )
+        .unwrap();
+        (store, repo, burst)
+    }
+
+    fn session() -> SessionIntent {
+        SessionIntent {
+            adapter: "claude_code",
+            agent: "claude-code",
+            source_ref: "session-1".into(),
+            session_id: Some("s".into()),
+            title: "refactor".into(),
+            body: Some("prompt".into()),
+            model: None,
+            started_at: Micros(100),
+            ended_at: Some(Micros(200)),
+        }
+    }
+
+    fn outbox(c: &Connection) -> Vec<(String, i64)> {
+        let mut stmt = c
+            .prepare("SELECT kind, touch FROM sync_outbox ORDER BY seq")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    fn count(c: &Connection, q: &str) -> i64 {
+        c.query_row(q, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_failed_reference_rolls_back_the_intent_and_the_adoption() {
+        let (store, repo, _) = fx();
+        let c = store.conn();
+        c.execute_batch(
+            "CREATE TEMP TRIGGER fail_outbox BEFORE INSERT ON sync_outbox
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+        assert!(ingest(c, repo, &session(), Decision::Enqueue).is_err());
+        assert_eq!(count(c, "SELECT COUNT(*) FROM intent"), 0);
+        assert_eq!(
+            count(c, "SELECT COUNT(*) FROM burst WHERE attribution = 'none'"),
+            1,
+            "the adoption rolled back"
+        );
+        assert!(outbox(c).is_empty());
+    }
+
+    #[test]
+    fn the_intent_and_each_newly_adopted_burst_are_enqueued() {
+        let (store, repo, _) = fx();
+        let c = store.conn();
+        let got = ingest(c, repo, &session(), Decision::Enqueue).unwrap();
+        assert_eq!((got.created, got.attributed, got.enqueued), (true, 1, 2));
+        assert_eq!(
+            outbox(c),
+            vec![("intent".to_owned(), 0), ("burst".to_owned(), 0)]
+        );
+    }
+
+    #[test]
+    fn a_re_read_touches_the_intent_and_does_not_re_send_adopted_bursts() {
+        let (store, repo, _) = fx();
+        let c = store.conn();
+        ingest(c, repo, &session(), Decision::Enqueue).unwrap();
+        let again = ingest(c, repo, &session(), Decision::Enqueue).unwrap();
+        assert_eq!(
+            (again.created, again.attributed, again.enqueued),
+            (false, 0, 0)
+        );
+        assert_eq!(
+            outbox(c),
+            vec![("intent".to_owned(), 1), ("burst".to_owned(), 0)],
+            "one touch on the intent, the burst untouched"
+        );
+    }
+
+    #[test]
+    fn skip_writes_no_reference() {
+        let (store, repo, _) = fx();
+        let c = store.conn();
+        let got = ingest(c, repo, &session(), Decision::Skip).unwrap();
+        assert_eq!((got.created, got.attributed, got.enqueued), (true, 1, 0));
+        assert!(outbox(c).is_empty());
+    }
 }
 
 #[cfg(test)]

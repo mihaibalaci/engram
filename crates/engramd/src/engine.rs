@@ -35,6 +35,7 @@ use engram_store::Store;
 use engram_watch::policy::{Policy, PolicyConfig};
 
 use crate::repo::{RepoThread, Watched};
+use crate::sync_gate::{self, Decision, SyncGate};
 
 pub type RpcResult<T> = Result<T, RpcError>;
 
@@ -271,10 +272,13 @@ pub struct Engine {
     /// Roots recorded as attached that the re-attach thread has not reached yet, so `status`
     /// can say "re-attaching" instead of showing nothing (R-FX-1.2).
     reattaching: Mutex<BTreeSet<PathBuf>>,
+    /// Whether events are written to the sync outbox. Two atomics, read on every capture.
+    pub sync_gate: SyncGate,
 }
 
 impl Engine {
     pub fn new(store: Store) -> Arc<Self> {
+        let sync_gate = load_sync_gate(&store);
         Arc::new(Self {
             store: Mutex::new(store),
             repos: Mutex::new(HashMap::new()),
@@ -282,6 +286,7 @@ impl Engine {
             shutdown: AtomicBool::new(false),
             attach_lock: Mutex::new(()),
             reattaching: Mutex::new(BTreeSet::new()),
+            sync_gate,
         })
     }
 
@@ -569,6 +574,12 @@ impl Engine {
         );
 
         let watched = Arc::new(Watched::new(repo_id, root.clone(), git_dir, policy));
+        // Before the boundary snapshot, so an opted-in repository's boundary is enqueued like
+        // every later event (design §4.1).
+        let opted_in = self.with_store(|s| {
+            engram_store::sync_config::is_enabled(s.conn(), repo_id).map_err(internal)
+        })?;
+        watched.set_sync_enabled(opted_in);
 
         // A boundary snapshot on attach. This is the state `restore --before` targets for the
         // very first intent, so without it the first agent session has no restore point.
@@ -586,7 +597,13 @@ impl Engine {
                 )
                 .map_err(internal)?
         };
-        self.record_snapshot(repo_id, &boundary, None)?;
+        self.record_snapshot(
+            repo_id,
+            &boundary,
+            None,
+            None,
+            self.sync_gate.decide(&watched),
+        )?;
         watched.set_last_tree(boundary.tree);
 
         self.repos
@@ -1070,31 +1087,44 @@ impl Engine {
 
         let id = IntentId::new();
         let now = Micros::now();
-        self.with_store(|s| {
-            s.conn()
-                .execute(
-                    "INSERT INTO intent(id, repo_id, title, body, source, agent, status,
-                                        confidence, before_snapshot_id, started_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9, ?9)",
-                    rusqlite::params![
-                        id,
-                        w.repo_id,
-                        title,
-                        body,
-                        source,
-                        agent,
-                        i64::from(if source == IntentSource::Mcp {
-                            100u8
-                        } else {
-                            50u8
-                        }),
-                        pre.id,
-                        now,
-                    ],
-                )
-                .map_err(internal)?;
-            Ok(())
+        let decision = self.sync_gate.decide(&w);
+        let enqueued = self.with_store(|s| {
+            // The intent row and its outbox reference commit together (AC-11).
+            let tx = s.conn().unchecked_transaction().map_err(internal)?;
+            tx.execute(
+                "INSERT INTO intent(id, repo_id, title, body, source, agent, status,
+                                    confidence, before_snapshot_id, started_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9, ?9)",
+                rusqlite::params![
+                    id,
+                    w.repo_id,
+                    title,
+                    body,
+                    source,
+                    agent,
+                    i64::from(if source == IntentSource::Mcp {
+                        100u8
+                    } else {
+                        50u8
+                    }),
+                    pre.id,
+                    now,
+                ],
+            )
+            .map_err(internal)?;
+            let n = sync_gate::write(
+                &tx,
+                decision,
+                w.repo_id,
+                engram_core::OutboxKind::Intent,
+                &id.to_string(),
+                now,
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            Ok(n)
         })?;
+        self.sync_gate.note_enqueued(u64::from(enqueued));
 
         w.set_open_intent(Some(id));
         self.journal(
@@ -1114,19 +1144,69 @@ impl Engine {
         let outcome: engram_core::IntentOutcome =
             outcome.parse().map_err(|_| invalid("unknown outcome"))?;
         let now = Micros::now();
-        let changed = self.with_store(|s| {
+        // The gate needs the intent's repository, and the `repos` lock is never held while the
+        // store lock is taken: read the id, then find its `Watched`, then write (design §4.1).
+        let repo: Option<RepoId> = self.with_store(|s| {
+            use rusqlite::OptionalExtension;
             s.conn()
+                .query_row(
+                    "SELECT repo_id FROM intent WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)
+        })?;
+        let Some(repo) = repo else {
+            return Err(not_found(format!("no open intent {intent_id}")));
+        };
+        let attached: Option<Decision> = self
+            .repos
+            .lock()
+            .map_err(|_| internal("repos lock"))?
+            .values()
+            .find(|w| w.repo_id == repo)
+            .map(|w| self.sync_gate.decide(w));
+        let enqueued = self.with_store(|s| {
+            let tx = s.conn().unchecked_transaction().map_err(internal)?;
+            let changed = tx
                 .execute(
                     "UPDATE intent SET status = 'closed', outcome = ?2, ended_at = ?3,
                                        updated_at = ?3
                      WHERE id = ?1 AND status = 'open'",
                     rusqlite::params![id, outcome, now],
                 )
-                .map_err(internal)
+                .map_err(internal)?;
+            if changed != 1 {
+                // Already closed (or gone): nothing changed, so nothing is re-sent. Dropping
+                // `tx` rolls back.
+                return Ok(None);
+            }
+            // A repository that is not attached (detached, or still re-attaching) has no
+            // `Watched`: its opt-in is read from SQL here, which this RPC thread may do.
+            let decision = match attached {
+                Some(d) => d,
+                None if self.sync_gate.is_client() => self.sync_gate.decide_for(
+                    engram_store::sync_config::is_enabled(&tx, repo).map_err(internal)?,
+                ),
+                None => Decision::Skip,
+            };
+            let n = sync_gate::write(
+                &tx,
+                decision,
+                repo,
+                engram_core::OutboxKind::Intent,
+                &id.to_string(),
+                now,
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            Ok(Some(n))
         })?;
-        if changed == 0 {
+        let Some(enqueued) = enqueued else {
             return Err(not_found(format!("no open intent {intent_id}")));
-        }
+        };
+        self.sync_gate.note_enqueued(u64::from(enqueued));
         // Whichever repo it belonged to should stop attributing bursts to it.
         if let Ok(repos) = self.repos.lock() {
             for w in repos.values() {
@@ -1316,25 +1396,38 @@ impl Engine {
             }
         };
 
-        self.record_snapshot(w.repo_id, &snapshot, intent)?;
+        // The `engram checkpoint -m` label, kept in the row so a synced snapshot can carry it
+        // without reading the commit object (design §4).
+        let note = match kind {
+            SnapshotKind::Checkpoint | SnapshotKind::Manual => title,
+            _ => None,
+        };
+        self.record_snapshot(w.repo_id, &snapshot, intent, note, self.sync_gate.decide(w))?;
         w.set_last_tree(snapshot.tree);
         Ok(snapshot)
     }
 
+    /// Record a snapshot row, its omissions and (per `sync`) its outbox reference, in one
+    /// transaction. `note` is the checkpoint label; `sync` is the caller's gate decision,
+    /// taken before this call from the `Watched` it holds.
     pub fn record_snapshot(
         &self,
         repo: RepoId,
         snap: &engram_git::Snapshot,
         intent: Option<IntentId>,
+        note: Option<&str>,
+        sync: Decision,
     ) -> RpcResult<()> {
-        self.with_store(|s| {
-            let c = s.conn();
+        let enqueued = self.with_store(|s| {
+            let tx = s.conn().unchecked_transaction().map_err(internal)?;
+            let c: &rusqlite::Connection = &tx;
+            let now = Micros::now();
             c.execute(
                 "INSERT INTO snapshot(id, repo_id, commit_sha, tree_sha, ref_name, head_sha,
                                       head_ref, repo_state, kind, fidelity, file_count,
                                       blobs_written, bytes_written, omission_count,
-                                      filters_bypassed, capture_ms, created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                                      filters_bypassed, capture_ms, created_at, note)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 rusqlite::params![
                     snap.id,
                     repo,
@@ -1352,7 +1445,8 @@ impl Engine {
                     u32::try_from(snap.omissions.len()).unwrap_or(u32::MAX),
                     i64::from(snap.filters_bypassed),
                     snap.capture_ms,
-                    Micros::now(),
+                    now,
+                    note,
                 ],
             )
             .map_err(internal)?;
@@ -1372,8 +1466,20 @@ impl Engine {
                 .map_err(internal)?;
             }
             let _ = intent;
-            Ok(())
-        })
+            let n = sync_gate::write(
+                c,
+                sync,
+                repo,
+                engram_core::OutboxKind::Snapshot,
+                &snap.id.to_string(),
+                now,
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            Ok(n)
+        })?;
+        self.sync_gate.note_enqueued(u64::from(enqueued));
+        Ok(())
     }
 
     fn checkpoint(
@@ -2133,6 +2239,13 @@ impl Engine {
         // The same scoping rule the plan used. Applying something wider than what was previewed
         // would make `--dry-run` a lie.
         let filter = self.effective_filter(id, paths, &target_id)?;
+        // What the restore was, for the synced event (design §6.5). The same existence check
+        // `resolve_tree` used: an id is an intent only if such a row exists.
+        let intent = match id.parse::<IntentId>() {
+            Ok(i) if self.intent_exists(i)? => Some(i),
+            _ => None,
+        };
+        let label = engram_store::RestoreLabel::for_request(intent, before, !paths.is_empty());
         self.apply_to_tree(
             &w,
             target_id,
@@ -2142,6 +2255,7 @@ impl Engine {
             requester,
             None,
             NoticeKind::Restore,
+            label,
         )
     }
 
@@ -2184,6 +2298,7 @@ impl Engine {
             RestoreRequester::Cli,
             Some(last.id),
             NoticeKind::Undo,
+            engram_store::RestoreLabel::reversing(engram_core::RestoreOp::Undo),
         )
     }
 
@@ -2232,6 +2347,7 @@ impl Engine {
             RestoreRequester::Cli,
             Some(last.id),
             NoticeKind::Redo,
+            engram_store::RestoreLabel::reversing(engram_core::RestoreOp::Redo),
         )
     }
 
@@ -2246,8 +2362,13 @@ impl Engine {
         requester: RestoreRequester,
         undoes: Option<engram_core::RestoreId>,
         notice_kind: NoticeKind,
+        label: engram_store::RestoreLabel,
     ) -> RpcResult<RestoreResult> {
         let worktree = w.open_worktree()?;
+        // Decided before the restore starts, like every other event (design §4.1). The
+        // restore itself never touches the network: this only decides whether its terminal
+        // state change also writes a reference row in the same transaction.
+        let sync = self.sync_gate.decide(w);
 
         // Suspend the watcher so the restore is not re-captured as a mysterious unattributed
         // burst, which would also snapshot repeatedly as it went.
@@ -2263,26 +2384,37 @@ impl Engine {
             // across filesystem work. That is deliberate: the journal must record every
             // operation as it happens, and a half-journalled restore is unrecoverable in a way
             // a briefly blocked `engram list` is not. Restores are interactive and rare.
-            let applied = self.with_store(|s| {
+            let (applied, enqueued) = self.with_store(|s| {
                 let mut journal = engram_store::SqliteRestoreJournal::new(
                     s.conn(),
                     w.repo_id,
                     target_id,
                     pre.id,
                     requester,
-                );
+                )
+                .with_label(label)
+                .with_sync(sync == Decision::Enqueue);
                 if let Some(undone) = undoes {
                     journal = journal.undoing(undone);
                 }
-                engram_git::apply(
+                let applied = engram_git::apply(
                     &worktree,
                     &plan,
                     &mut journal,
                     &mut engram_git::NoFaults,
                     force,
-                )
-                .map_err(|e| refused(e.to_string()))
+                );
+                // A failed restore is finished (and enqueued) too, so the count is read
+                // whatever the outcome.
+                let enqueued = journal.enqueued();
+                if sync == Decision::Gap {
+                    engram_store::outbox::record_gap(s.conn(), w.repo_id, Micros::now())
+                        .map_err(internal)?;
+                }
+                Ok((applied, enqueued))
             })?;
+            self.sync_gate.note_enqueued(u64::from(enqueued));
+            let applied = applied.map_err(|e| refused(e.to_string()))?;
 
             let result = RestoreResult {
                 restore_id: applied.id.to_string(),
@@ -2588,8 +2720,20 @@ impl Engine {
     /// `repo.rs` acceptable.
     pub fn adapter_sync(&self, path: Option<&str>) -> RpcResult<engram_rpc::AdapterResult> {
         let w = self.resolve(path)?;
-        let adapters =
-            self.with_store(|s| Ok(crate::adapters::sync(s.conn(), w.repo_id, &w.root)))?;
+        // Computed once for the whole sync: every intent and adopted burst of this pass
+        // follows the same decision.
+        let decision = self.sync_gate.decide(&w);
+        let adapters = self.with_store(|s| {
+            Ok(crate::adapters::sync(
+                s.conn(),
+                w.repo_id,
+                &w.root,
+                decision,
+            ))
+        })?;
+        // After the store lock is released, from the counts the commits reported.
+        let enqueued: u64 = adapters.iter().map(|a| u64::from(a.enqueued)).sum();
+        self.sync_gate.note_enqueued(enqueued);
         Ok(engram_rpc::AdapterResult { adapters })
     }
 
@@ -2983,16 +3127,7 @@ impl Engine {
         subject: Option<&str>,
         payload: &str,
     ) -> RpcResult<()> {
-        self.with_store(|s| {
-            s.conn()
-                .execute(
-                    "INSERT INTO journal(repo_id, at, op, actor, subject_id, payload_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![repo, Micros::now(), op, actor, subject, payload],
-                )
-                .map_err(internal)?;
-            Ok(())
-        })
+        self.with_store(|s| insert_journal(s.conn(), repo, op, actor, subject, payload))
     }
 
     /// Record a settled burst and its snapshot. Called from a repo thread.
@@ -3010,8 +3145,13 @@ impl Engine {
             Attribution::Unattributed
         };
 
-        self.with_store(|s| {
-            let c = s.conn();
+        let decision = self.sync_gate.decide(w);
+        let enqueued = self.with_store(|s| {
+            // Burst, its file changes, its journal row and its outbox reference: one
+            // transaction, so they commit together (AC-11) and capture pays one commit where
+            // it used to pay one per statement.
+            let tx = s.conn().unchecked_transaction().map_err(internal)?;
+            let c: &rusqlite::Connection = &tx;
             c.execute(
                 "INSERT INTO burst(id, repo_id, intent_id, attribution, attribution_confidence,
                                    before_snapshot_id, snapshot_id, opened_at, closed_at,
@@ -3055,22 +3195,68 @@ impl Engine {
                 )
                 .map_err(internal)?;
             }
-            Ok(())
+            insert_journal(
+                c,
+                Some(w.repo_id),
+                "burst_close",
+                "daemon",
+                Some(&burst.id.to_string()),
+                &serde_json::json!({
+                    "files": burst.paths.len(),
+                    "reason": burst.reason.as_str(),
+                    "snapshot": snapshot.id.to_string(),
+                })
+                .to_string(),
+            )?;
+            let n = sync_gate::write(
+                c,
+                decision,
+                w.repo_id,
+                engram_core::OutboxKind::Burst,
+                &burst.id.to_string(),
+                burst.closed_at,
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            Ok(n)
         })?;
-
-        self.journal(
-            Some(w.repo_id),
-            "burst_close",
-            "daemon",
-            Some(&burst.id.to_string()),
-            &serde_json::json!({
-                "files": burst.paths.len(),
-                "reason": burst.reason.as_str(),
-                "snapshot": snapshot.id.to_string(),
-            })
-            .to_string(),
-        )
+        self.sync_gate.note_enqueued(u64::from(enqueued));
+        Ok(())
     }
+}
+
+/// One journal row, on the caller's connection (so a caller's open transaction covers it).
+fn insert_journal(
+    conn: &rusqlite::Connection,
+    repo: Option<RepoId>,
+    op: &str,
+    actor: &str,
+    subject: Option<&str>,
+    payload: &str,
+) -> RpcResult<()> {
+    conn.execute(
+        "INSERT INTO journal(repo_id, at, op, actor, subject_id, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![repo, Micros::now(), op, actor, subject, payload],
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// The gate as the index says it was when the daemon last stopped: client mode from
+/// `sync_config`, and the pending outbox count. A read failure starts in local mode, which
+/// writes nothing, and says so.
+fn load_sync_gate(store: &Store) -> SyncGate {
+    let c = store.conn();
+    let client = match engram_store::sync_config::read(c) {
+        Ok(cfg) => cfg.mode == engram_core::SyncMode::Client,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the sync mode; starting in local mode");
+            false
+        }
+    };
+    let pending = engram_store::outbox::pending_count(c).unwrap_or(0);
+    SyncGate::new(client, pending)
 }
 
 /// Store coupling to wire coupling.
@@ -3447,5 +3633,445 @@ mod attach_tests {
         assert_eq!(cut.len(), 512);
         assert_eq!(super::truncate_on_char("short", 512), "short");
         assert_eq!(super::truncate_on_char("aé", 2), "a");
+    }
+}
+
+/// The sync outbox at each write site (design §4.1): AC-11 fault injection (an outbox insert
+/// that fails takes the event row down with it), the plain case (both commit), the touch
+/// case (a later change folds into the pending row), and the gate inputs of §13.1.
+#[cfg(test)]
+mod sync_outbox_tests {
+    use super::*;
+
+    fn git_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["init", "--quiet", "--initial-branch=main"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", dir.path())
+            .output()
+            .expect("run git init");
+        assert!(out.status.success());
+        std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+        dir
+    }
+
+    struct Fx {
+        _dir: tempfile::TempDir,
+        engine: Arc<Engine>,
+        w: Arc<Watched>,
+        root: String,
+    }
+
+    /// A registered repository with no watch thread: every write below is driven by hand, so
+    /// nothing races the assertions.
+    fn fx(client: bool, opted_in: bool) -> Fx {
+        let dir = git_repo();
+        let root_path = dir.path().canonicalize().unwrap();
+        let root = root_path.display().to_string();
+        let engine = Engine::new(Store::open_in_memory().unwrap());
+        engine.sync_gate.set_client(client);
+        let worktree = Worktree::discover(&root).unwrap();
+        let git_dir = worktree.git_dir().to_path_buf();
+        let repo_id = engine
+            .upsert_repo_row(&root_path, &git_dir, &worktree)
+            .unwrap();
+        let policy = Policy::new(
+            PolicyConfig::default(),
+            &root_path,
+            &git_dir,
+            tracked_paths(&worktree),
+        );
+        let w = Arc::new(Watched::new(repo_id, root_path.clone(), git_dir, policy));
+        if opted_in {
+            engine
+                .with_store(|s| {
+                    engram_store::sync_config::enable_repo(
+                        s.conn(),
+                        repo_id,
+                        None,
+                        "repo",
+                        Micros(0),
+                    )
+                    .map_err(internal)
+                })
+                .unwrap();
+        }
+        w.set_sync_enabled(opted_in);
+        engine.repos.lock().unwrap().insert(root_path, w.clone());
+        Fx {
+            _dir: dir,
+            engine,
+            w,
+            root,
+        }
+    }
+
+    fn sql(engine: &Engine, stmt: &str) {
+        engine
+            .with_store(|s| {
+                s.conn().execute_batch(stmt).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn count(engine: &Engine, query: &str) -> i64 {
+        engine
+            .with_store(|s| Ok(s.conn().query_row(query, [], |r| r.get(0)).unwrap()))
+            .unwrap()
+    }
+
+    /// `(kind, subject, touch)` of every outbox row, oldest first.
+    fn outbox(engine: &Engine) -> Vec<(String, String, i64)> {
+        engine
+            .with_store(|s| {
+                let mut stmt = s
+                    .conn()
+                    .prepare("SELECT kind, subject_id, touch FROM sync_outbox ORDER BY seq")
+                    .unwrap();
+                Ok(stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap())
+            })
+            .unwrap()
+    }
+
+    fn outbox_of(engine: &Engine, kind: &str) -> Vec<(String, i64)> {
+        outbox(engine)
+            .into_iter()
+            .filter(|(k, _, _)| k == kind)
+            .map(|(_, s, t)| (s, t))
+            .collect()
+    }
+
+    /// A trigger that fails every outbox insert of one kind, so the other writes of the same
+    /// call (the pre-intent snapshot of `intent_begin`, say) still go through.
+    fn fail_outbox(engine: &Engine, kind: &str) {
+        sql(
+            engine,
+            &format!(
+                "CREATE TEMP TRIGGER fail_outbox BEFORE INSERT ON sync_outbox
+                 WHEN NEW.kind = '{kind}' BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+            ),
+        );
+    }
+
+    fn heal(engine: &Engine) {
+        sql(engine, "DROP TRIGGER temp.fail_outbox;");
+    }
+
+    fn pending(engine: &Engine, kind: engram_core::OutboxKind, subject: &str, repo: RepoId) {
+        engine
+            .with_store(|s| {
+                engram_store::outbox::enqueue(
+                    s.conn(),
+                    &engram_store::outbox::Enqueue {
+                        repo,
+                        kind,
+                        subject,
+                        now: Micros(1),
+                    },
+                )
+                .map_err(internal)
+            })
+            .unwrap();
+    }
+
+    fn begin(f: &Fx) -> RpcResult<IntentDetail> {
+        f.engine
+            .intent_begin(Some(&f.root), "fix the parser", Some("body"), None, None)
+    }
+
+    #[test]
+    fn intent_begin_commits_the_intent_and_its_reference_together() {
+        let f = fx(true, true);
+        fail_outbox(&f.engine, "intent");
+        let err = begin(&f).unwrap_err();
+        assert!(err.message.contains("injected"), "{}", err.message);
+        assert_eq!(count(&f.engine, "SELECT COUNT(*) FROM intent"), 0);
+        assert!(outbox_of(&f.engine, "intent").is_empty());
+
+        heal(&f.engine);
+        let intent = begin(&f).unwrap();
+        assert_eq!(count(&f.engine, "SELECT COUNT(*) FROM intent"), 1);
+        assert_eq!(outbox_of(&f.engine, "intent"), vec![(intent.summary.id, 0)]);
+        assert_eq!(
+            f.engine.sync_gate.outbox_len(),
+            u64::try_from(count(
+                &f.engine,
+                "SELECT COUNT(*) FROM sync_outbox WHERE state='pending'"
+            ))
+            .unwrap(),
+            "the counter follows the commits"
+        );
+    }
+
+    #[test]
+    fn intent_end_closes_and_re_enqueues_atomically_and_only_once() {
+        let f = fx(true, true);
+        let id = begin(&f).unwrap().summary.id;
+
+        // Fault: the end rolls back with its reference.
+        fail_outbox(&f.engine, "intent");
+        assert!(f.engine.intent_end(&id, "success").is_err());
+        assert_eq!(
+            count(
+                &f.engine,
+                "SELECT COUNT(*) FROM intent WHERE status = 'open'"
+            ),
+            1,
+            "the UPDATE rolled back"
+        );
+        assert_eq!(outbox_of(&f.engine, "intent"), vec![(id.clone(), 0)]);
+        heal(&f.engine);
+
+        // Touch: the pending row from begin absorbs the end.
+        f.engine.intent_end(&id, "success").unwrap();
+        assert_eq!(outbox_of(&f.engine, "intent"), vec![(id.clone(), 1)]);
+
+        // A second end changes nothing and writes nothing (review LOW-6).
+        let err = f.engine.intent_end(&id, "failure").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert_eq!(outbox_of(&f.engine, "intent"), vec![(id, 1)]);
+    }
+
+    #[test]
+    fn intent_end_on_a_fresh_outbox_inserts_a_new_row() {
+        let f = fx(true, true);
+        let id = begin(&f).unwrap().summary.id;
+        sql(&f.engine, "DELETE FROM sync_outbox;");
+        f.engine.sync_gate.set_outbox_len(0);
+        f.engine.intent_end(&id, "success").unwrap();
+        assert_eq!(outbox_of(&f.engine, "intent"), vec![(id, 0)]);
+        assert_eq!(f.engine.sync_gate.outbox_len(), 1);
+    }
+
+    #[test]
+    fn intent_end_of_a_detached_opted_in_repository_uses_the_sql_fallback() {
+        let f = fx(true, true);
+        let id = begin(&f).unwrap().summary.id;
+        sql(&f.engine, "DELETE FROM sync_outbox;");
+        f.engine.repos.lock().unwrap().clear();
+        f.engine.intent_end(&id, "success").unwrap();
+        assert_eq!(outbox_of(&f.engine, "intent"), vec![(id, 0)]);
+    }
+
+    #[test]
+    fn a_repository_that_is_not_opted_in_enqueues_nothing() {
+        let f = fx(true, false);
+        let id = begin(&f).unwrap().summary.id;
+        f.engine.intent_end(&id, "success").unwrap();
+        // Detached too: the SQL fallback finds no opt-in either.
+        let id2 = begin(&f).unwrap().summary.id;
+        f.engine.repos.lock().unwrap().clear();
+        f.engine.intent_end(&id2, "success").unwrap();
+        assert!(outbox(&f.engine).is_empty(), "{:?}", outbox(&f.engine));
+        assert_eq!(f.engine.sync_gate.outbox_len(), 0);
+    }
+
+    #[test]
+    fn local_mode_writes_no_outbox_row_anywhere() {
+        let f = fx(false, true);
+        let id = begin(&f).unwrap().summary.id;
+        f.engine.intent_end(&id, "success").unwrap();
+        let snap = f
+            .engine
+            .capture(&f.w, SnapshotKind::Checkpoint, None, Some("label"), None)
+            .unwrap();
+        f.engine
+            .record_burst(&f.w, &closed_burst(), &snap, None)
+            .unwrap();
+        assert!(outbox(&f.engine).is_empty());
+        assert_eq!(
+            count(
+                &f.engine,
+                "SELECT COUNT(*) FROM sync_repo WHERE gap_count > 0"
+            ),
+            0
+        );
+    }
+
+    fn closed_burst() -> engram_watch::ClosedBurst {
+        engram_watch::ClosedBurst {
+            id: engram_core::BurstId::new(),
+            opened_at: Micros(10),
+            closed_at: Micros(20),
+            reason: engram_core::BurstCloseReason::Quiet,
+            paths: [("a.rs".to_owned(), engram_core::Origin::FsWrite)]
+                .into_iter()
+                .collect(),
+            event_count: 3,
+            continues: None,
+        }
+    }
+
+    #[test]
+    fn record_burst_writes_burst_files_journal_and_reference_in_one_transaction() {
+        let f = fx(true, true);
+        let snap = f
+            .engine
+            .capture(&f.w, SnapshotKind::Burst, None, None, None)
+            .unwrap();
+        let burst = closed_burst();
+        let bid = burst.id.to_string();
+
+        fail_outbox(&f.engine, "burst");
+        assert!(f.engine.record_burst(&f.w, &burst, &snap, None).is_err());
+        assert_eq!(count(&f.engine, "SELECT COUNT(*) FROM burst"), 0);
+        assert_eq!(count(&f.engine, "SELECT COUNT(*) FROM file_change"), 0);
+        assert_eq!(
+            count(
+                &f.engine,
+                "SELECT COUNT(*) FROM journal WHERE op = 'burst_close'"
+            ),
+            0
+        );
+        assert!(outbox_of(&f.engine, "burst").is_empty());
+        heal(&f.engine);
+
+        f.engine.record_burst(&f.w, &burst, &snap, None).unwrap();
+        assert_eq!(count(&f.engine, "SELECT COUNT(*) FROM burst"), 1);
+        assert_eq!(count(&f.engine, "SELECT COUNT(*) FROM file_change"), 1);
+        assert_eq!(
+            count(
+                &f.engine,
+                "SELECT COUNT(*) FROM journal WHERE op = 'burst_close'"
+            ),
+            1
+        );
+        assert_eq!(outbox_of(&f.engine, "burst"), vec![(bid, 0)]);
+
+        // Touch: a pending row for the subject already exists.
+        let again = closed_burst();
+        pending(
+            &f.engine,
+            engram_core::OutboxKind::Burst,
+            &again.id.to_string(),
+            f.w.repo_id,
+        );
+        f.engine.record_burst(&f.w, &again, &snap, None).unwrap();
+        assert!(outbox_of(&f.engine, "burst").contains(&(again.id.to_string(), 1)));
+    }
+
+    #[test]
+    fn record_snapshot_commits_the_row_its_omissions_and_its_reference_together() {
+        let f = fx(true, true);
+        fail_outbox(&f.engine, "snapshot");
+        assert!(
+            f.engine
+                .capture(&f.w, SnapshotKind::Checkpoint, None, Some("cp"), None)
+                .is_err()
+        );
+        assert_eq!(count(&f.engine, "SELECT COUNT(*) FROM snapshot"), 0);
+        assert!(outbox(&f.engine).is_empty());
+        heal(&f.engine);
+
+        let snap = f
+            .engine
+            .capture(
+                &f.w,
+                SnapshotKind::Checkpoint,
+                None,
+                Some("before the refactor"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            outbox_of(&f.engine, "snapshot"),
+            vec![(snap.id.to_string(), 0)]
+        );
+        let note: Option<String> = f
+            .engine
+            .with_store(|s| {
+                Ok(s.conn()
+                    .query_row(
+                        "SELECT note FROM snapshot WHERE id = ?1",
+                        rusqlite::params![snap.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap())
+            })
+            .unwrap();
+        assert_eq!(
+            note.as_deref(),
+            Some("before the refactor"),
+            "checkpoint label kept"
+        );
+
+        // Touch, and `Skip` writes nothing.
+        let worktree = f.w.open_worktree().unwrap();
+        let fresh = |kind| {
+            Snapshotter::new(&worktree, f.w.policy())
+                .capture_full(
+                    kind,
+                    &CaptureContext::default(),
+                    &mut *f.w.cache.lock().unwrap(),
+                )
+                .unwrap()
+        };
+        let touched = fresh(SnapshotKind::Manual);
+        pending(
+            &f.engine,
+            engram_core::OutboxKind::Snapshot,
+            &touched.id.to_string(),
+            f.w.repo_id,
+        );
+        f.engine
+            .record_snapshot(f.w.repo_id, &touched, None, None, Decision::Enqueue)
+            .unwrap();
+        assert!(outbox_of(&f.engine, "snapshot").contains(&(touched.id.to_string(), 1)));
+        let skipped = fresh(SnapshotKind::Boundary);
+        f.engine
+            .record_snapshot(f.w.repo_id, &skipped, None, None, Decision::Skip)
+            .unwrap();
+        assert!(
+            !outbox_of(&f.engine, "snapshot")
+                .iter()
+                .any(|(s, _)| *s == skipped.id.to_string())
+        );
+    }
+
+    #[test]
+    fn over_the_cap_an_event_is_counted_as_a_gap_not_queued() {
+        let f = fx(true, true);
+        f.engine.sync_gate.set_outbox_len(sync_gate::OUTBOX_CAP);
+        begin(&f).unwrap();
+        assert!(outbox(&f.engine).is_empty());
+        // The pre-intent snapshot and the intent.
+        assert_eq!(
+            count(&f.engine, "SELECT gap_count FROM sync_repo"),
+            2,
+            "both events are recorded as missing"
+        );
+    }
+
+    #[test]
+    fn attaching_an_opted_in_repository_enqueues_its_boundary_snapshot() {
+        let dir = git_repo();
+        let root_path = dir.path().canonicalize().unwrap();
+        let root = root_path.display().to_string();
+        let engine = Engine::new(Store::open_in_memory().unwrap());
+        engine.sync_gate.set_client(true);
+        // Recorded and opted in by an earlier run.
+        let worktree = Worktree::discover(&root).unwrap();
+        let repo = engine
+            .upsert_repo_row(&root_path, worktree.git_dir(), &worktree)
+            .unwrap();
+        engine
+            .with_store(|s| {
+                engram_store::sync_config::enable_repo(s.conn(), repo, None, "r", Micros(0))
+                    .map_err(internal)
+            })
+            .unwrap();
+        engine.attach(&root).unwrap();
+        let rows = outbox(&engine);
+        engine.shutdown_watchers();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "snapshot");
+        assert_eq!(engine.sync_gate.outbox_len(), 1);
     }
 }
