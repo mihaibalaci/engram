@@ -23,8 +23,11 @@ kept: renders drift from their sources.
 | [`graph-zoom-levels.mmd`](graph-zoom-levels.mmd) | Knowledge Graph levels and canvas zoom | USER-GUIDE §10 |
 | [`deploy-incident-timeline.mmd`](deploy-incident-timeline.mmd) | case study 7 as a timeline | CASE-STUDIES 7 |
 
-`view-request-sequence` and `derivation-ledger-states` draw the intended design. The review of
-`801bc5f` found places where the code does not yet match it; see
+`view-request-sequence` draws the intended design. The review of `801bc5f` found places where the
+code does not yet match it; see
 [README, Known gaps in the views](../../README.md#known-gaps-in-the-views-review-of-801bc5f).
+`derivation-ledger-states` draws what the code does today, except the `NotDerived` box, which is
+marked "design only": no production path reaches it (G7 in
+[README, Known gaps](../../README.md#known-gaps)).
 
 To render one locally: `npx -y @mermaid-js/mermaid-cli -i <name>.mmd -o /tmp/<name>.svg`.

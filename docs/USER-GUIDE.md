@@ -823,8 +823,8 @@ How one view request runs, inside its budget and with no cache, is drawn in
 [DESIGN-PHASE1 §13b, "on demand, under a stated budget"](DESIGN-PHASE1.md#recorded-decision-on-demand-under-a-stated-budget);
 what "complete", "incomplete" and `—` mean is drawn under
 ["the derivation ledger"](DESIGN-PHASE1.md#recorded-decision-the-derivation-ledger) in the same
-section. Both diagrams show the intended design, which the findings marked in this guide depart
-from.
+section. The first shows the intended design, which the findings marked in this guide depart
+from. The second shows current behaviour, apart from one box marked "design only" (G7).
 
 ### `architecture map`: the import graph and its communities
 

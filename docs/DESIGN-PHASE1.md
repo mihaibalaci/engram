@@ -1943,8 +1943,9 @@ graph TD
     GATE -.- NOTDERIVED
 ```
 
-The diagram is the intended design, and the review of `801bc5f` found cases where the code does
-not yet match it: the eight paths below, also listed in
+The diagram draws what the code does today, except the `NotDerived` box, which is marked "design
+only" (G7, explained below). Separately, the review of `801bc5f` found cases where the code breaks
+the ledger's rule: the eight paths below, also listed in
 [README, Known gaps in the views](../README.md#known-gaps-in-the-views-review-of-801bc5f). One more
 departure was found in the review of this diagram (G7, in
 [README, Known gaps](../README.md#known-gaps)): no response ever carries `Absence::NotDerived`.
