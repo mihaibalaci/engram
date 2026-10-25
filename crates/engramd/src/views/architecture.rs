@@ -1275,6 +1275,11 @@ mod tests {
             .find(|n| n.subject == "derivation budget")
             .expect("an incomplete page names its budget");
         assert!(
+            note.blind_spot.contains("lower bound"),
+            "the note states the G7 rule rather than claiming every number is absent: {}",
+            note.blind_spot
+        );
+        assert!(
             note.derived_from.contains("2 of 5"),
             "{}",
             note.derived_from

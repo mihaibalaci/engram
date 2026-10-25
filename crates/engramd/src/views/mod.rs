@@ -329,8 +329,11 @@ pub mod notes {
             derived_from: format!(
                 "{read} of {needed} files were read under a per-request budget of {budget_files}"
             ),
-            blind_spot: "every number whose inputs were not fully read is absent with a reason \
-                         rather than computed from the part that was."
+            // G7: counts are published as labelled lower bounds; only a value that is not a
+            // count is dropped, and this note used to claim the opposite for every number.
+            blind_spot: "a count here covers only the files that were read, so it is a lower \
+                         bound and says so (lower_bound: true); a value that is not a count is \
+                         absent with a reason rather than computed from the part that was."
                 .to_owned(),
         }
     }
