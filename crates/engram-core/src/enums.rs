@@ -469,6 +469,105 @@ sql_enum! {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Migration 0006: sync state. All index-only; none of these changes capture.
+// ---------------------------------------------------------------------------
+
+sql_enum! {
+    /// `sync_config.mode`. No `sync_config` row at all also means `local`, which is how
+    /// every install that predates 0006 stays local without being touched.
+    SyncMode as "sync_config.mode" {
+        Local => "local",
+        Client => "client",
+    }
+}
+
+sql_enum! {
+    /// `sync_config.token_state`: whether this machine holds a device token the server
+    /// still accepts. `rejected` follows a 401 and waits for `engram login`.
+    TokenState as "sync_config.token_state" {
+        None => "none",
+        Ok => "ok",
+        Rejected => "rejected",
+    }
+}
+
+sql_enum! {
+    /// `sync_repo.prompts`: whether intent title/body and checkpoint labels are sent.
+    PromptSetting as "sync_repo.prompts" {
+        Include => "include",
+        Exclude => "exclude",
+    }
+}
+
+sql_enum! {
+    /// `sync_repo.server_state`: what the server (or the committed `engram.toml`) last
+    /// said about this repository. Anything but `ok` turns its gate off.
+    ServerRepoState as "sync_repo.server_state" {
+        Ok => "ok",
+        /// An admin disabled the repository on the server (`repo_disabled` ack).
+        Disabled => "disabled",
+        /// The committed `engram.toml` says `[sync] allow = false`.
+        Forbidden => "forbidden",
+    }
+}
+
+sql_enum! {
+    /// `sync_outbox.kind`: which local table `subject_id` refers to.
+    OutboxKind as "sync_outbox.kind" {
+        Intent => "intent",
+        Burst => "burst",
+        Snapshot => "snapshot",
+        Restore => "restore",
+        ViewSummary => "view_summary",
+    }
+}
+
+sql_enum! {
+    /// `sync_outbox.state`. Only `pending` rows are pushed, counted and capped.
+    OutboxState as "sync_outbox.state" {
+        Pending => "pending",
+        /// Rejected for good (by the server, or locally as `source_gone`/`client_invalid`).
+        Dead => "dead",
+    }
+}
+
+sql_enum! {
+    /// `restore.op`: what kind of restore a row records, so a pushed restore says so
+    /// without re-deriving it from `undoes_restore_id`.
+    RestoreOp as "restore.op" {
+        Restore => "restore",
+        Undo => "undo",
+        Redo => "redo",
+    }
+}
+
+sql_enum! {
+    /// `restore.scope`: what the request asked for (design §6.5 mapping).
+    RestoreScope as "restore.scope" {
+        /// The worktree as it was before an intent started.
+        BeforeIntent => "before_intent",
+        /// The worktree as the intent left it.
+        Intent => "intent",
+        /// A whole snapshot.
+        Snapshot => "snapshot",
+        /// Only some paths, from any target.
+        Paths => "paths",
+    }
+}
+
+sql_enum! {
+    /// `sync_config.last_error_class`: how the last failed push was classified.
+    SyncErrorClass as "sync_config.last_error_class" {
+        /// Network, timeout, 5xx, 429: retried with backoff.
+        Transient => "transient",
+        /// The server refused the batch format or the URL is wrong: retried every 15 min.
+        Misconfigured => "misconfigured",
+        /// 401, or a 403 for this device's user.
+        DeviceRejected => "device_rejected",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +618,15 @@ mod tests {
             RestoreOpKind,
             JournalOp,
             JournalActor,
+            SyncMode,
+            TokenState,
+            PromptSetting,
+            ServerRepoState,
+            OutboxKind,
+            OutboxState,
+            RestoreOp,
+            RestoreScope,
+            SyncErrorClass,
         );
     }
 

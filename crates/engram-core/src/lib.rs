@@ -22,8 +22,9 @@ pub mod time;
 pub use enums::{
     Attribution, BurstCloseReason, ChangeKind, EntryKind, Fidelity, IntentOutcome, IntentSource,
     IntentStatus, JournalActor, JournalOp, NoticeKind, ObjectHash, OmissionReason, Origin,
-    RefBackend, RepoState, RestoreOpKind, RestoreRequester, RestoreState, RetentionClass,
-    SnapshotKind, WatchState,
+    OutboxKind, OutboxState, PromptSetting, RefBackend, RepoState, RestoreOp, RestoreOpKind,
+    RestoreRequester, RestoreScope, RestoreState, RetentionClass, ServerRepoState, SnapshotKind,
+    SyncErrorClass, SyncMode, TokenState, WatchState,
 };
 pub use error::{Error, Result};
 pub use ids::{BurstId, IntentId, NoticeId, RepoId, RestoreId, SnapshotId};

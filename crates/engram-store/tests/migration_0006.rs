@@ -123,6 +123,52 @@ fn a_v5_database_comes_out_with_detached_repos_detached_and_the_rest_active() {
         })
         .unwrap();
     assert_eq!(fk_violations, 0);
+
+    // Part 2: the sync tables arrive empty, so the upgraded install is in local mode with
+    // nothing queued, and the restore table gains its three nullable columns.
+    for table in [
+        "sync_config",
+        "sync_repo",
+        "sync_outbox",
+        "sync_view_summary",
+    ] {
+        let n: i64 = s
+            .conn()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "{table} must start empty");
+    }
+    assert_eq!(
+        engram_store::sync_config::read(s.conn()).unwrap().mode,
+        engram_core::SyncMode::Local
+    );
+    for column in ["op", "scope", "intent_id"] {
+        let notnull: i64 = s
+            .conn()
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('restore') WHERE name = ?1",
+                [column],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("restore.{column} missing: {e}"));
+        assert_eq!(notnull, 0, "restore.{column} must be nullable for old rows");
+    }
+    let indexes: Vec<String> = s
+        .conn()
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'sync_outbox' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        indexes.contains(&"sync_outbox_pending_uq".to_owned()),
+        "{indexes:?}"
+    );
+    assert!(
+        indexes.contains(&"sync_outbox_state_seq_ix".to_owned()),
+        "{indexes:?}"
+    );
 }
 
 #[test]

@@ -19,6 +19,9 @@ pub enum StoreMode {
     /// Concurrent reader. Under WAL these never block the writer and the writer
     /// never blocks them.
     Reader,
+    /// A reader that may write its own connection-local temp schema (see
+    /// [`Store::open_scratch_reader`]).
+    ScratchReader,
 }
 
 /// A connection to the index, plus the policy applied to it.
@@ -78,6 +81,29 @@ impl Store {
             conn,
             path,
             mode: StoreMode::Reader,
+        })
+    }
+
+    /// Open read-only, but with a writable connection-local temp schema.
+    ///
+    /// The sync thread reads through this. `cochange::neighbours` and
+    /// `imports::importers_of` pass their path set through a `TEMP TABLE`, and a
+    /// [`Store::open_reader`] connection refuses that because `query_only` covers temp
+    /// tables too. `SQLITE_OPEN_READ_ONLY` alone still makes every write to the main
+    /// database fail ("attempt to write a readonly database"), so this connection can
+    /// never take the writer's place; it just can build its scratch tables. Temp
+    /// storage is in memory so those tables never touch the state directory.
+    pub fn open_scratch_reader(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        apply_pragmas(&conn, StoreMode::ScratchReader)?;
+        Ok(Self {
+            conn,
+            path,
+            mode: StoreMode::ScratchReader,
         })
     }
 
@@ -161,6 +187,12 @@ fn apply_pragmas(conn: &Connection, mode: StoreMode) -> Result<()> {
             conn.pragma_update(None, "query_only", "ON")?;
             conn.busy_timeout(std::time::Duration::from_millis(2_000))?;
         }
+        StoreMode::ScratchReader => {
+            // No `query_only`: it would refuse the temp tables this mode exists for.
+            // The read-only open flag is what keeps the main database unwritable.
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
+            conn.busy_timeout(std::time::Duration::from_millis(2_000))?;
+        }
     }
     Ok(())
 }
@@ -206,6 +238,37 @@ mod tests {
         assert!(
             !missing.exists(),
             "a reader must never conjure an empty index"
+        );
+    }
+
+    #[test]
+    fn scratch_reader_writes_temp_tables_but_never_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engram.db");
+        drop(Store::open_writer(&path).unwrap());
+        let scratch = Store::open_scratch_reader(&path).unwrap();
+        let c = scratch.conn();
+        c.execute_batch("CREATE TEMP TABLE scope(path TEXT); INSERT INTO scope VALUES('a');")
+            .expect("the temp schema is writable");
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM temp.scope", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        let err = c
+            .execute("INSERT INTO meta(key, value) VALUES('x','y')", [])
+            .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("readonly"),
+            "got: {err}"
+        );
+        // And the reason the plain reader is not enough: `query_only` refuses temp tables.
+        let reader = Store::open_reader(&path).unwrap();
+        assert!(
+            reader
+                .conn()
+                .execute_batch("CREATE TEMP TABLE scope(path TEXT)")
+                .is_err(),
+            "query_only must refuse temp tables, or the scratch reader is unnecessary"
         );
     }
 

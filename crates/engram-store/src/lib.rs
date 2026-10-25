@@ -17,9 +17,11 @@ pub mod imports;
 pub mod migrate;
 pub mod notices;
 pub mod open;
+pub mod outbox;
 pub mod queries;
 pub mod restores;
 pub mod retention;
+pub mod sync_config;
 
 pub use churn::{BurstChurn, FANOUT_MAX_PAIRS, Fanout};
 pub use cochange::{

@@ -176,6 +176,17 @@ fn every_enum_matches_its_check_constraint() {
     assert_enum_matches_schema!(c, JournalActor, "journal", "actor");
 
     assert_enum_matches_schema!(c, NoticeKind, "agent_notice", "kind");
+
+    // Migration 0006: sync state.
+    assert_enum_matches_schema!(c, SyncMode, "sync_config", "mode");
+    assert_enum_matches_schema!(c, TokenState, "sync_config", "token_state");
+    assert_enum_matches_schema!(c, SyncErrorClass, "sync_config", "last_error_class");
+    assert_enum_matches_schema!(c, PromptSetting, "sync_repo", "prompts");
+    assert_enum_matches_schema!(c, ServerRepoState, "sync_repo", "server_state");
+    assert_enum_matches_schema!(c, OutboxKind, "sync_outbox", "kind");
+    assert_enum_matches_schema!(c, OutboxState, "sync_outbox", "state");
+    assert_enum_matches_schema!(c, RestoreOp, "restore", "op");
+    assert_enum_matches_schema!(c, RestoreScope, "restore", "scope");
 }
 
 #[test]
