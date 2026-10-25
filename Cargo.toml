@@ -10,6 +10,7 @@ members = [
     "crates/engram-rpc",
     "crates/engramd",
     "crates/engram-cli",
+    "crates/engram-wire",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ engram-graph = { path = "crates/engram-graph", version = "0.1.0" }
 engram-watch = { path = "crates/engram-watch", version = "0.1.0" }
 engram-intent = { path = "crates/engram-intent", version = "0.1.0" }
 engram-rpc = { path = "crates/engram-rpc", version = "0.1.0" }
+engram-wire = { path = "crates/engram-wire", version = "0.1.0" }
 
 [profile.release]
 # The daemon runs continuously on a laptop, so size and locality matter more than

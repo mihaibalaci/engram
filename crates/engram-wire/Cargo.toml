@@ -1,0 +1,15 @@
+[package]
+name = "engram-wire"
+description = "Engram sync wire protocol v1: metadata-only request and response types, limits, and the boundary validator shared by the laptop client and the server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+engram-core.workspace = true
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+ulid = "1.2.1"

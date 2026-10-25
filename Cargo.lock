@@ -570,6 +570,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-wire"
+version = "0.1.0"
+dependencies = [
+ "engram-core",
+ "serde",
+ "serde_json",
+ "ulid",
+]
+
+[[package]]
 name = "engramd"
 version = "0.1.0"
 dependencies = [
