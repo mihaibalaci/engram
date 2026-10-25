@@ -375,7 +375,28 @@ fn run_mcp() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+/// `engram stop`: stop a running daemon, and never start one to do it.
+///
+/// It is also a service unit's `ExecStop`, so on a unit whose daemon already died it must leave
+/// nothing behind: no daemon started outside the service manager, no file created.
+fn stop(cli: &Cli) -> Result<(), ClientError> {
+    let Some(mut c) = Client::connect_existing()? else {
+        if cli.json {
+            println!("{}", serde_json::json!({ "running": false }));
+        } else {
+            println!("Daemon is not running.");
+        }
+        return Ok(());
+    };
+    let r = c.call(Call::Shutdown)?;
+    emit(cli, &r, |_| println!("Daemon stopped."));
+    Ok(())
+}
+
 fn run(cli: &Cli) -> Result<(), ClientError> {
+    if matches!(cli.command, Command::Stop) {
+        return stop(cli);
+    }
     let mut c = Client::connect()?;
     let repo = cli.repo.clone();
 
@@ -951,11 +972,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                 println!("  ssh -N -L {port}:127.0.0.1:{port} <user>@<host>");
             }
         }
-        Command::Stop => {
-            let r = c.call(Call::Shutdown)?;
-            emit(cli, &r, |_| println!("Daemon stopped."));
-        }
-        Command::Mcp => unreachable!("handled before connecting"),
+        Command::Stop | Command::Mcp => unreachable!("handled before connecting"),
     }
     Ok(())
 }

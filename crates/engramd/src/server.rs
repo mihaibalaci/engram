@@ -5,7 +5,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use engram_rpc::{Connection, Envelope, Outcome, Reply, TransportError};
 use engram_store::Store;
@@ -39,6 +39,15 @@ pub enum ServeError {
 }
 
 pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result<(), ServeError> {
+    // First, so a service manager's stop that arrives while the index is still opening is not
+    // lost. The handler only sets a flag; the accept loop below notices it and leaves through the
+    // same shutdown path as `engram stop`, which joins the watch threads so no burst is cut off
+    // half-written (design §2.3).
+    let term = Arc::new(AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        signal_hook::flag::register(signal, term.clone())?;
+    }
+
     // Held for the whole function: dropping it releases the lock, so this binding is what makes
     // "one daemon per machine" true for the duration.
     let _instance = SingleInstance::acquire(lock)?;
@@ -99,7 +108,7 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
 
     let own_euid = peer::own_euid();
 
-    while !engine.shutdown.load(Ordering::SeqCst) {
+    while !engine.shutdown.load(Ordering::SeqCst) && !term.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 // Before a byte is read and before a thread exists for it (R-FX-2.5). Dropping
@@ -143,8 +152,12 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
         }
     }
 
+    if term.load(Ordering::SeqCst) {
+        reason = StopReason::Signal;
+    }
+
     match reason {
-        StopReason::Requested | StopReason::Idle => {
+        StopReason::Requested | StopReason::Signal | StopReason::Idle => {
             tracing::info!(reason = reason.as_str(), "shutting down");
         }
         // Not routine: something removed a file this process depends on, and anyone debugging a

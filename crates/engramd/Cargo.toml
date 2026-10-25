@@ -28,6 +28,9 @@ gix = { version = "0.87.1", default-features = false, features = ["sha1"] }
 nix = { version = "0.31", default-features = false, features = ["socket", "user"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde_json = "1.0.145"
+# SIGTERM/SIGINT set a flag the accept loop polls, so a service manager's stop runs the same
+# shutdown path as `engram stop`. Design §2.3.
+signal-hook = { version = "0.4", default-features = false }
 # Not test-only: the Cursor adapter copies a live `.vscdb` plus its WAL sidecars to a
 # temporary directory and reads the copy, so it never contends with a running editor.
 tempfile = "3.27.0"

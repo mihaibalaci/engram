@@ -43,6 +43,9 @@ impl FileIdentity {
 pub enum StopReason {
     /// A client asked it to.
     Requested,
+    /// `SIGTERM` or `SIGINT`, from a service manager stopping the unit or a terminal's Ctrl-C.
+    /// The same orderly shutdown as [`StopReason::Requested`].
+    Signal,
     /// Nothing attached, nothing asked, for longer than the idle timeout.
     Idle,
     /// The socket file was removed or replaced, so no client can reach this listener.
@@ -57,6 +60,7 @@ impl StopReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Requested => "requested",
+            Self::Signal => "signal",
             Self::Idle => "idle",
             Self::SocketLost => "socket removed",
             Self::LockLost => "lock lost",
@@ -69,7 +73,7 @@ impl StopReason {
     /// somebody else, and deleting it would break a daemon that is doing nothing wrong.
     #[must_use]
     pub const fn may_remove_socket(self) -> bool {
-        matches!(self, Self::Requested | Self::Idle)
+        matches!(self, Self::Requested | Self::Signal | Self::Idle)
     }
 }
 
@@ -243,6 +247,7 @@ mod tests {
         assert!(!StopReason::SocketLost.may_remove_socket());
         assert!(!StopReason::LockLost.may_remove_socket());
         assert!(StopReason::Requested.may_remove_socket());
+        assert!(StopReason::Signal.may_remove_socket());
         assert!(StopReason::Idle.may_remove_socket());
     }
 
