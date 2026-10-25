@@ -23,6 +23,9 @@ engram-rpc.workspace = true
 directories = "6.0.0"
 getrandom = "0.4.3"
 gix = { version = "0.87.1", default-features = false, features = ["sha1"] }
+# Safe wrappers for the three platform calls `#![forbid(unsafe_code)]` rules out writing by hand:
+# `geteuid`, `getpeereid` (macOS) and `getsockopt(SO_PEERCRED)` (Linux). Design §1.2, §2.2.
+nix = { version = "0.31", default-features = false, features = ["socket", "user"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde_json = "1.0.145"
 # Not test-only: the Cursor adapter copies a live `.vscdb` plus its WAL sidecars to a

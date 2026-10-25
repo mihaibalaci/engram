@@ -82,13 +82,9 @@ pub fn issue_token(state_dir: &std::path::Path) -> std::io::Result<String> {
     getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
     let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
 
-    let path = state_dir.join(TOKEN_NAME);
-    std::fs::write(&path, &token)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // Created 0600 rather than written and then tightened, so the token is never readable by
+    // anyone else even for the moment between the two.
+    crate::private_fs::write_private(&state_dir.join(TOKEN_NAME), token.as_bytes())?;
     Ok(token)
 }
 

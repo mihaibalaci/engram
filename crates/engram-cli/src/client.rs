@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use engram_rpc::{Call, Connection, Envelope, Outcome, Reply, Response, RpcError};
 
+use crate::private_fs;
+
 pub struct Client {
     conn: Connection,
     next_id: u64,
@@ -103,14 +105,23 @@ pub fn socket_path() -> Result<PathBuf, ClientError> {
 fn spawn_daemon() -> Result<(), ClientError> {
     let exe = daemon_binary()?;
     let state = state_dir()?;
-    std::fs::create_dir_all(&state).map_err(|e| ClientError::Spawn(e.to_string()))?;
+    // First, before anything is created in it: a refused directory gets nothing, not even a log,
+    // and the message is the one the daemon would print (design §2.2).
+    let outcome = private_fs::ensure_state_dir(&state).map_err(ClientError::Spawn)?;
 
     let log_path = state.join("engramd.log");
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
+    let mut log = private_fs::open_private_append(&log_path)
         .map_err(|e| ClientError::Spawn(format!("{}: {e}", log_path.display())))?;
+    // The daemon logs this when it tightens the directory itself; here the CLI got there first,
+    // so it leaves the same line where the daemon's would have gone.
+    if let private_fs::StateDir::Tightened { from } = outcome {
+        use std::io::Write;
+        let _ = writeln!(
+            log,
+            "engram: tightened state directory permissions from {from:04o} to 0700: {}",
+            state.display()
+        );
+    }
 
     std::process::Command::new(&exe)
         // Passed explicitly so a test harness pointing at a scratch state directory is honoured.

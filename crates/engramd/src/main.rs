@@ -24,6 +24,7 @@ mod engine;
 mod http;
 mod imports;
 mod lifecycle;
+mod private_fs;
 mod repo;
 mod server;
 mod views;
@@ -85,7 +86,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Invocation, String>
 fn main() -> ExitCode {
     // First, before the tracing subscriber and before `Paths::resolve()`. The invariant this
     // ordering carries: no database, state directory, socket or lock is created on any path that
-    // does not return `Invocation::Serve`. `Paths::resolve()` calls `create_dir_all`, so even
+    // does not return `Invocation::Serve`. `Paths::resolve()` creates the state directory, so even
     // `--help` would otherwise leave a mark on a machine that has never run Engram.
     match parse_args(std::env::args().skip(1)) {
         // Version and help are the user's requested output, so stdout. Diagnostics go to stderr,
@@ -134,6 +135,18 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // An install from before the state directory was owner-only has a 0644 index and log; this is
+    // the one moment sure to come after an upgrade. Then the index is created 0600 if it is new,
+    // so SQLite gives its -wal and -shm the same bits.
+    let tightened = private_fs::tighten_existing(&paths.root);
+    if !tightened.is_empty() {
+        tracing::info!(files = ?tightened, "set state files to 0600");
+    }
+    if let Err(e) = private_fs::create_private_if_missing(&paths.db) {
+        eprintln!("engramd: cannot create {}: {e}", paths.db.display());
+        return ExitCode::FAILURE;
+    }
+
     let store = match Store::open_writer(&paths.db) {
         Ok(s) => s,
         Err(e) => {
@@ -179,7 +192,14 @@ impl Paths {
                 .data_local_dir()
                 .to_path_buf(),
         };
-        std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+        // Owner-only, whatever the umask, or a refusal that creates nothing (design §2.2).
+        match private_fs::ensure_state_dir(&root)? {
+            private_fs::StateDir::Tightened { from } => tracing::info!(
+                dir = %root.display(),
+                "tightened state directory permissions from {from:04o} to 0700"
+            ),
+            private_fs::StateDir::Created | private_fs::StateDir::Kept => {}
+        }
         Ok(Self {
             db: root.join("engram.db"),
             socket: root.join(engram_rpc::SOCKET_NAME),

@@ -15,6 +15,7 @@
 
 mod client;
 mod mcp_backend;
+mod private_fs;
 mod render;
 
 use clap::{Parser, Subcommand};

@@ -1,6 +1,7 @@
 //! Socket server: single-instance guard, accept loop, request handling.
 
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -10,8 +11,8 @@ use engram_rpc::{Connection, Envelope, Outcome, Reply, TransportError};
 use engram_store::Store;
 
 use crate::engine::Engine;
-use crate::http;
 use crate::lifecycle::{self, Sentinel, StopReason};
+use crate::{http, private_fs};
 
 /// UI port, or 0 to let the OS pick a free one.
 fn ui_port() -> u16 {
@@ -51,6 +52,9 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
         path: socket.display().to_string(),
         source,
     })?;
+    // Owner-only right after bind. The 0700 state directory is what closes the window between
+    // the two calls, and the peer check in the accept loop is the wall behind both.
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
 
     let engine = Engine::new(store);
     report_unresolved_restores(&engine);
@@ -61,7 +65,7 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
         .and_then(|token| http::start(engine.clone(), token, ui_port()).map(|addr| (addr, ())))
     {
         Ok((addr, ())) => {
-            std::fs::write(state_dir.join("ui.addr"), addr.to_string()).ok();
+            private_fs::write_private(&state_dir.join("ui.addr"), addr.to_string().as_bytes()).ok();
             tracing::info!(%addr, "web ui listening on loopback");
         }
         Err(e) => tracing::warn!(%e, "web ui unavailable"),
@@ -236,7 +240,10 @@ impl SingleInstance {
             .truncate(false)
             .read(true)
             .write(true)
+            .mode(0o600)
             .open(path)?;
+        // The mode above applies only to a new file; this covers one an earlier build left 0644.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
 
         // try_lock is non-blocking: losing the race means another daemon is live, which is a
         // normal outcome when several CLI invocations start at once, not an error.
