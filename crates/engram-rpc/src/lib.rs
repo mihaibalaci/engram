@@ -596,6 +596,23 @@ pub struct RepoInfo {
     pub intents: u64,
     /// Set when the incremental view is not trusted and a rescan is pending.
     pub needs_full_scan: bool,
+    /// `watching`, `not_watching`, `reattaching` (recorded as attached, and the daemon is
+    /// re-attaching it after a start) or `error` (recorded as attached, and re-attaching it
+    /// failed; [`RepoInfo::error`] says why). Defaulted so a reply from an older daemon, which
+    /// has neither field, still parses.
+    #[serde(default)]
+    pub state: String,
+    /// Why a recorded repository could not be re-attached, when `state` is `error`.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Values of [`RepoInfo::state`].
+pub mod repo_state {
+    pub const WATCHING: &str = "watching";
+    pub const NOT_WATCHING: &str = "not_watching";
+    pub const REATTACHING: &str = "reattaching";
+    pub const ERROR: &str = "error";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1847,6 +1864,17 @@ mod tests {
             }
             Outcome::Ok(_) => panic!("expected an error"),
         }
+    }
+
+    #[test]
+    fn a_repo_info_from_an_older_daemon_still_parses() {
+        // A CLI upgraded before its daemon reads a reply with neither `state` nor `error`.
+        let old = r#"{"repo_id":"R","root":"/w","watching":true,"head_ref":null,"head":null,
+                      "repo_state":"clean","snapshots":1,"intents":0,"needs_full_scan":false}"#;
+        let info: RepoInfo = serde_json::from_str(old).unwrap();
+        assert!(info.watching);
+        assert_eq!(info.state, "");
+        assert_eq!(info.error, None);
     }
 
     #[test]

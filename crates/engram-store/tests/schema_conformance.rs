@@ -359,8 +359,9 @@ fn a_database_at_version_four_upgrades_in_place_and_back_fills_the_scanner() {
     }
 
     let s = Store::open_writer(&path).unwrap();
-    assert_eq!(engram_store::applied_version(s.conn()).unwrap(), 5);
-    assert_eq!(engram_store::SCHEMA_VERSION, 5);
+    // Through every later migration too: 0006 (attachments) was added after this fixture.
+    assert_eq!(engram_store::applied_version(s.conn()).unwrap(), 6);
+    assert_eq!(engram_store::SCHEMA_VERSION, 6);
 
     let (scanner, seq, blob): (u32, i64, String) = s
         .conn()

@@ -15,7 +15,7 @@
 //! released. The lock is taken only to write rows, which is milliseconds. A watcher thread
 //! doing a full rescan therefore cannot block `engram list`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -254,12 +254,23 @@ fn graph_depth(
     }
 }
 
+/// Longest `repo.watch_error` kept, in bytes. The reason is a one-line display text; this bounds
+/// what an odd filesystem error can put in the index and on every `status`.
+pub const MAX_WATCH_ERROR: usize = 512;
+
 /// Shared daemon state.
 pub struct Engine {
     store: Mutex<Store>,
     repos: Mutex<HashMap<PathBuf, Arc<Watched>>>,
     threads: Mutex<Vec<RepoThread>>,
     pub shutdown: AtomicBool,
+    /// Held for the whole of [`Engine::attach`]. Two attaches of one root could otherwise both
+    /// pass the `lookup` check and start two watch threads for it; `engram init` racing the
+    /// re-attach thread at start makes that likely rather than theoretical.
+    attach_lock: Mutex<()>,
+    /// Roots recorded as attached that the re-attach thread has not reached yet, so `status`
+    /// can say "re-attaching" instead of showing nothing (R-FX-1.2).
+    reattaching: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl Engine {
@@ -269,6 +280,8 @@ impl Engine {
             repos: Mutex::new(HashMap::new()),
             threads: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
+            attach_lock: Mutex::new(()),
+            reattaching: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -290,7 +303,10 @@ impl Engine {
     /// relying on it to capture their edits.
     #[must_use]
     pub fn attached_count(&self) -> usize {
-        self.repos.lock().map(|r| r.len()).unwrap_or(0)
+        // A repository still waiting to be re-attached counts: it is about to be watched, and an
+        // idle exit in between would forget it again until the next start.
+        let watching = self.repos.lock().map(|r| r.len()).unwrap_or(0);
+        watching + self.reattaching.lock().map(|r| r.len()).unwrap_or(0)
     }
 
     /// Stop every watch thread and wait for them.
@@ -523,6 +539,19 @@ impl Engine {
         worktree
             .check_supported()
             .map_err(|e| refused(e.to_string()))?;
+        let _serial = self
+            .attach_lock
+            .lock()
+            .map_err(|_| internal("attach lock"))?;
+        self.attach_locked(&worktree, false)
+    }
+
+    /// The body of [`Engine::attach`], for a caller holding `attach_lock`.
+    ///
+    /// `reattach` marks the journal row as the daemon's own re-attach at start rather than an
+    /// `engram init`; everything else, the boundary snapshot included, is the same code path
+    /// (R-FX-1.5).
+    fn attach_locked(self: &Arc<Self>, worktree: &Worktree, reattach: bool) -> RpcResult<RepoInfo> {
         let root = worktree.root().to_path_buf();
 
         if let Some(existing) = self.lookup(&root)? {
@@ -530,13 +559,13 @@ impl Engine {
         }
 
         let git_dir = worktree.git_dir().to_path_buf();
-        let repo_id = self.upsert_repo_row(&root, &git_dir, &worktree)?;
+        let repo_id = self.upsert_repo_row(&root, &git_dir, worktree)?;
 
         let policy = Policy::new(
             PolicyConfig::default(),
             &root,
             &git_dir,
-            tracked_paths(&worktree),
+            tracked_paths(worktree),
         );
 
         let watched = Arc::new(Watched::new(repo_id, root.clone(), git_dir, policy));
@@ -544,7 +573,7 @@ impl Engine {
         // A boundary snapshot on attach. This is the state `restore --before` targets for the
         // very first intent, so without it the first agent session has no restore point.
         let boundary = {
-            let snapshotter = Snapshotter::new(&worktree, watched.policy());
+            let snapshotter = Snapshotter::new(worktree, watched.policy());
             let mut cache = watched.cache.lock().map_err(|_| internal("cache lock"))?;
             snapshotter
                 .capture_full(
@@ -587,48 +616,286 @@ impl Engine {
             );
         }
 
-        self.journal(
-            Some(repo_id),
-            "repo_attach",
-            "daemon",
-            None,
-            &format!("{{\"root\":{:?}}}", root.display().to_string()),
-        )?;
+        let payload = if reattach {
+            serde_json::json!({ "root": root.display().to_string(), "reattach": true }).to_string()
+        } else {
+            format!("{{\"root\":{:?}}}", root.display().to_string())
+        };
+        self.journal(Some(repo_id), "repo_attach", "daemon", None, &payload)?;
         self.repo_info(&watched)
     }
 
+    /// Re-attach every repository recorded as attached, oldest first. Runs once, on the
+    /// `engram-reattach` thread, after the socket is answering (design §2.1).
+    ///
+    /// A root that is gone, or is no longer a supported git worktree, keeps its row and history
+    /// and is marked `error` with the reason, for `status` and `doctor` to show; `engram init`
+    /// there clears it. Any other failure is logged and leaves the row `active`, so the next
+    /// start tries again: that is the direction that never loses a watch.
+    pub fn reattach_all(self: &Arc<Self>) {
+        let roots = self.with_store(|s| {
+            let mut stmt = s
+                .conn()
+                .prepare(
+                    "SELECT root_path FROM repo WHERE watch_state = 'active' ORDER BY updated_at",
+                )
+                .map_err(internal)?;
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .map_err(internal)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(internal)
+        });
+        let roots: Vec<PathBuf> = match roots {
+            Ok(r) => r.into_iter().map(PathBuf::from).collect(),
+            Err(e) => {
+                tracing::warn!(error = %e.message, "could not read the repositories to re-attach");
+                return;
+            }
+        };
+        if roots.is_empty() {
+            return;
+        }
+        tracing::info!(
+            count = roots.len(),
+            "re-attaching repositories recorded as attached"
+        );
+        if let Ok(mut pending) = self.reattaching.lock() {
+            pending.extend(roots.iter().cloned());
+        }
+        for root in &roots {
+            // Stop between repositories, never inside one: a shutdown waits for at most the
+            // boundary snapshot in progress.
+            if self.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            self.reattach_one(root);
+            if let Ok(mut pending) = self.reattaching.lock() {
+                pending.remove(root);
+            }
+        }
+        if let Ok(mut pending) = self.reattaching.lock() {
+            pending.clear();
+        }
+    }
+
+    fn reattach_one(self: &Arc<Self>, root: &Path) {
+        let Ok(_serial) = self.attach_lock.lock() else {
+            return;
+        };
+        // Detached while it waited its turn: `detach` took it out of the set under this lock.
+        if !self.reattaching.lock().is_ok_and(|p| p.contains(root)) {
+            return;
+        }
+        let shown = root.display().to_string();
+        let worktree = match Worktree::discover(&shown) {
+            Ok(w) => w,
+            Err(e) => return self.mark_watch_error(root, &e.to_string()),
+        };
+        if let Err(e) = worktree.check_supported() {
+            return self.mark_watch_error(root, &e.to_string());
+        }
+        // Discovery walks upwards, so a removed repository nested in another one would otherwise
+        // quietly re-attach as its parent.
+        if worktree.root() != root {
+            return self.mark_watch_error(
+                root,
+                &format!(
+                    "no longer the root of a git worktree (the nearest one is {})",
+                    worktree.root().display()
+                ),
+            );
+        }
+        match self.attach_locked(&worktree, true) {
+            Ok(info) => tracing::info!(root = %shown, watching = info.watching, "re-attached"),
+            Err(e) => tracing::warn!(
+                root = %shown,
+                error = %e.message,
+                "could not re-attach; it stays recorded as attached and is retried at the next start"
+            ),
+        }
+    }
+
+    /// Record why a recorded root could not be re-attached (R-FX-1.3). The row is kept.
+    fn mark_watch_error(&self, root: &Path, reason: &str) {
+        let reason = truncate_on_char(reason, MAX_WATCH_ERROR);
+        tracing::warn!(
+            root = %root.display(),
+            reason,
+            "could not re-attach a repository recorded as attached"
+        );
+        let result = self.with_store(|s| {
+            s.conn()
+                .execute(
+                    "UPDATE repo SET watch_state = 'error', watch_error = ?2, updated_at = ?3
+                      WHERE root_path = ?1 AND watch_state = 'active'",
+                    rusqlite::params![root.display().to_string(), reason, Micros::now()],
+                )
+                .map_err(internal)
+        });
+        if let Err(e) = result {
+            tracing::warn!(error = %e.message, "could not record the re-attach error");
+        }
+    }
+
     fn detach(&self, path: &str) -> RpcResult<()> {
-        let root = canonical(path)?;
+        // A root whose directory is gone cannot be canonicalised, and that is exactly the
+        // repository `doctor` tells the user to detach, so the recorded path is matched as given.
+        let (root, resolved) = match canonical(path) {
+            Ok(root) => (root, None),
+            Err(e) => (PathBuf::from(path), Some(e)),
+        };
+        // Serialised with attach, so a detach cannot land between the re-attach thread's check
+        // and its attach, and neither can be lost.
+        let _serial = self
+            .attach_lock
+            .lock()
+            .map_err(|_| internal("attach lock"))?;
         let removed = self
             .repos
             .lock()
             .map_err(|_| internal("repos lock"))?
             .remove(&root);
-        match removed {
-            Some(w) => {
-                w.stop();
-                self.journal(Some(w.repo_id), "repo_detach", "cli", None, "{}")?;
-                Ok(())
-            }
-            None => Err(not_found(format!("{} is not attached", root.display()))),
+        let pending = self
+            .reattaching
+            .lock()
+            .map_err(|_| internal("reattaching lock"))?
+            .remove(&root);
+        if let Some(w) = removed {
+            w.stop();
+            return self.persist_detach(w.repo_id);
+        }
+        // Recorded but not watched: still waiting to be re-attached, or re-attaching failed.
+        let recorded: Option<RepoId> = self.with_store(|s| {
+            s.conn()
+                .query_row(
+                    "SELECT id FROM repo
+                      WHERE root_path = ?1
+                        AND (watch_state = 'error' OR (?2 AND watch_state = 'active'))",
+                    rusqlite::params![root.display().to_string(), pending],
+                    |r| r.get(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(internal(e)),
+                })
+        })?;
+        match (recorded, resolved) {
+            (Some(id), _) => self.persist_detach(id),
+            (None, Some(e)) => Err(e),
+            (None, None) => Err(not_found(format!("{} is not attached", root.display()))),
         }
     }
 
+    /// `watch_state = 'detached'` and the `repo_detach` journal row, in one transaction, so a
+    /// restart can never see one without the other (design §2.1).
+    fn persist_detach(&self, repo: RepoId) -> RpcResult<()> {
+        self.with_store(|s| {
+            let tx = s.conn().unchecked_transaction().map_err(internal)?;
+            tx.execute(
+                "UPDATE repo SET watch_state = 'detached', watch_error = NULL, updated_at = ?2
+                  WHERE id = ?1",
+                rusqlite::params![repo, Micros::now()],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "INSERT INTO journal(repo_id, at, op, actor, subject_id, payload_json)
+                 VALUES (?1, ?2, 'repo_detach', 'cli', NULL, '{}')",
+                rusqlite::params![repo, Micros::now()],
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)
+        })
+    }
+
     fn status(&self, path: Option<&str>) -> RpcResult<Vec<RepoInfo>> {
+        let filter = path.map(canonical).transpose()?;
+        let selected = |root: &Path| filter.as_ref().is_none_or(|f| f.starts_with(root));
+
         let repos = self.repos.lock().map_err(|_| internal("repos lock"))?;
-        let selected: Vec<Arc<Watched>> = match path {
-            Some(p) => {
-                let root = canonical(p)?;
-                repos
-                    .iter()
-                    .filter(|(k, _)| root.starts_with(k.as_path()))
-                    .map(|(_, v)| v.clone())
-                    .collect()
-            }
-            None => repos.values().cloned().collect(),
-        };
+        let watched: Vec<Arc<Watched>> = repos
+            .iter()
+            .filter(|(k, _)| selected(k))
+            .map(|(_, v)| v.clone())
+            .collect();
+        let in_memory: BTreeSet<PathBuf> = repos.keys().cloned().collect();
         drop(repos);
-        selected.iter().map(|w| self.repo_info(w)).collect()
+        let pending: Vec<PathBuf> = self
+            .reattaching
+            .lock()
+            .map_err(|_| internal("reattaching lock"))?
+            .iter()
+            .filter(|r| selected(r) && !in_memory.contains(*r))
+            .cloned()
+            .collect();
+
+        let mut out = watched
+            .iter()
+            .map(|w| self.repo_info(w))
+            .collect::<RpcResult<Vec<_>>>()?;
+        for (id, root, error) in self.recorded_not_watched(&pending)? {
+            if !selected(Path::new(&root)) || in_memory.contains(Path::new(&root)) {
+                continue;
+            }
+            let (snapshots, intents, needs_full_scan) = self.repo_counts(id)?;
+            out.push(RepoInfo {
+                repo_id: id.to_string(),
+                root,
+                watching: false,
+                head_ref: None,
+                head: None,
+                repo_state: "unknown".into(),
+                snapshots,
+                intents,
+                needs_full_scan,
+                state: if error.is_some() {
+                    engram_rpc::repo_state::ERROR
+                } else {
+                    engram_rpc::repo_state::REATTACHING
+                }
+                .into(),
+                error,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Rows recorded as attached that no watch thread is serving: those in `pending` (waiting to
+    /// be re-attached, error `None`) and every `error` row (error `Some(reason)`).
+    fn recorded_not_watched(
+        &self,
+        pending: &[PathBuf],
+    ) -> RpcResult<Vec<(RepoId, String, Option<String>)>> {
+        self.with_store(|s| {
+            let mut out = Vec::new();
+            let mut stmt = s
+                .conn()
+                .prepare(
+                    "SELECT id, root_path, COALESCE(watch_error, 'unknown error') FROM repo
+                      WHERE watch_state = 'error' ORDER BY root_path",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, Some(r.get(2)?))))
+                .map_err(internal)?;
+            for row in rows {
+                out.push(row.map_err(internal)?);
+            }
+            for root in pending {
+                let id: Option<RepoId> = s
+                    .conn()
+                    .query_row(
+                        "SELECT id FROM repo WHERE root_path = ?1 AND watch_state = 'active'",
+                        rusqlite::params![root.display().to_string()],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(id) = id {
+                    out.push((id, root.display().to_string(), None));
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Resolve the repository a command applies to.
@@ -677,42 +944,55 @@ impl Engine {
 
     fn repo_info(&self, w: &Watched) -> RpcResult<RepoInfo> {
         let worktree = w.open_worktree()?;
-        let (snapshots, intents, needs_full_scan) = self.with_store(|s| {
-            let c = s.conn();
-            let snapshots: i64 = c
-                .query_row(
-                    "SELECT COUNT(*) FROM snapshot WHERE repo_id = ?1",
-                    rusqlite::params![w.repo_id],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            let intents: i64 = c
-                .query_row(
-                    "SELECT COUNT(*) FROM intent WHERE repo_id = ?1",
-                    rusqlite::params![w.repo_id],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            let needs: i64 = c
-                .query_row(
-                    "SELECT needs_full_scan FROM repo WHERE id = ?1",
-                    rusqlite::params![w.repo_id],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            Ok((snapshots.unsigned_abs(), intents.unsigned_abs(), needs == 1))
-        })?;
+        let (snapshots, intents, needs_full_scan) = self.repo_counts(w.repo_id)?;
+        let watching = w.is_running();
 
         Ok(RepoInfo {
             repo_id: w.repo_id.to_string(),
             root: w.root.display().to_string(),
-            watching: w.is_running(),
+            watching,
             head_ref: worktree.head_ref_name(),
             head: worktree.head_commit().map(|c| c.to_string()),
             repo_state: worktree.state().to_string(),
             snapshots,
             intents,
             needs_full_scan,
+            state: if watching {
+                engram_rpc::repo_state::WATCHING
+            } else {
+                engram_rpc::repo_state::NOT_WATCHING
+            }
+            .into(),
+            error: None,
+        })
+    }
+
+    /// Snapshots, intents, and whether a rescan is pending, for one repository row.
+    fn repo_counts(&self, repo: RepoId) -> RpcResult<(u64, u64, bool)> {
+        self.with_store(|s| {
+            let c = s.conn();
+            let snapshots: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM snapshot WHERE repo_id = ?1",
+                    rusqlite::params![repo],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            let intents: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM intent WHERE repo_id = ?1",
+                    rusqlite::params![repo],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            let needs: i64 = c
+                .query_row(
+                    "SELECT needs_full_scan FROM repo WHERE id = ?1",
+                    rusqlite::params![repo],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            Ok((snapshots.unsigned_abs(), intents.unsigned_abs(), needs == 1))
         })
     }
 
@@ -735,7 +1015,8 @@ impl Engine {
             if let Some(id) = existing {
                 s.conn()
                     .execute(
-                        "UPDATE repo SET watch_state = 'active', updated_at = ?2 WHERE id = ?1",
+                        "UPDATE repo SET watch_state = 'active', watch_error = NULL, updated_at = ?2
+                          WHERE id = ?1",
                         rusqlite::params![id, now],
                     )
                     .map_err(internal)?;
@@ -2345,9 +2626,51 @@ impl Engine {
         })
     }
 
+    /// One failing check per recorded repository that could not be re-attached (R-FX-1.3),
+    /// limited to `path` when one is given. The path is compared as given as well as
+    /// canonicalised, because the usual reason is that the directory no longer exists.
+    fn reattach_error_checks(&self, path: Option<&str>) -> RpcResult<Vec<DoctorCheck>> {
+        let wanted: Vec<PathBuf> = match path {
+            None => Vec::new(),
+            Some(p) => std::iter::once(PathBuf::from(p))
+                .chain(canonical(p).ok())
+                .collect(),
+        };
+        Ok(self
+            .recorded_not_watched(&[])?
+            .into_iter()
+            .filter(|(_, root, _)| wanted.is_empty() || wanted.iter().any(|w| w.starts_with(root)))
+            .map(|(_, root, error)| DoctorCheck {
+                name: "re-attach".into(),
+                ok: false,
+                detail: format!(
+                    "{root}: could not re-attach after a restart, so edits there are not being \
+                     captured: {}. Run `engram init` there once it is a git worktree again, or \
+                     `engram detach --repo {root}` to stop tracking it.",
+                    error.unwrap_or_default()
+                ),
+            })
+            .collect())
+    }
+
     fn doctor(&self, path: Option<&str>) -> RpcResult<DoctorResult> {
+        let reattach_errors = self.reattach_error_checks(path)?;
         let mut checks = Vec::new();
-        let w = self.resolve(path)?;
+        let w = match self.resolve(path) {
+            Ok(w) => w,
+            // Nothing watched that matches, but something recorded failed to come back: that is
+            // the answer, and a "not attached" error would hide it.
+            Err(e)
+                if !reattach_errors.is_empty()
+                    && (e.kind == ErrorKind::NotFound
+                        || path.is_some_and(|p| canonical(p).is_err())) =>
+            {
+                return Ok(DoctorResult {
+                    checks: reattach_errors,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let worktree = w.open_worktree()?;
 
         checks.push(DoctorCheck {
@@ -2415,6 +2738,7 @@ impl Engine {
             },
         });
 
+        checks.extend(reattach_errors);
         Ok(DoctorResult { checks })
     }
 
@@ -2850,6 +3174,18 @@ fn source_actor(source: IntentSource) -> &'static str {
     }
 }
 
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn truncate_on_char(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn canonical(path: &str) -> RpcResult<PathBuf> {
     PathBuf::from(path)
         .canonicalize()
@@ -3031,5 +3367,85 @@ mod view_validation_tests {
             COUPLING_MAX_LIMIT,
             "the maximum itself is allowed"
         );
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::Engine;
+    use engram_store::Store;
+
+    fn git_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["init", "--quiet", "--initial-branch=main"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", dir.path())
+            .output()
+            .expect("run git init");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn two_concurrent_attaches_of_one_root_start_one_watch_thread() {
+        // Both used to pass the `lookup` check before either inserted, and each started its own
+        // watcher. The re-attach thread racing an `engram init` at start made it likely.
+        let repo = git_repo();
+        let root = repo.path().canonicalize().unwrap().display().to_string();
+        let engine = Engine::new(Store::open_in_memory().unwrap());
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let engine = engine.clone();
+                let barrier = barrier.clone();
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    engine.attach(&root).map(|info| info.repo_id)
+                })
+            })
+            .collect();
+        let ids: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().expect("attach"))
+            .collect();
+
+        assert_eq!(ids[0], ids[1], "one repository row");
+        assert_eq!(engine.threads.lock().unwrap().len(), 1, "one watch thread");
+        assert_eq!(engine.repos.lock().unwrap().len(), 1);
+        let attaches: i64 = engine
+            .with_store(|s| {
+                Ok(s.conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM journal WHERE op = 'repo_attach'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap())
+            })
+            .unwrap();
+        assert_eq!(
+            attaches, 1,
+            "the second attach found the first and did nothing"
+        );
+        engine.shutdown_watchers();
+    }
+
+    #[test]
+    fn a_long_reason_is_cut_on_a_character_boundary() {
+        let text = "é".repeat(400); // 800 bytes, two per character
+        let cut = super::truncate_on_char(&text, super::MAX_WATCH_ERROR);
+        assert!(cut.len() <= super::MAX_WATCH_ERROR);
+        assert_eq!(cut.len(), 512);
+        assert_eq!(super::truncate_on_char("short", 512), "short");
+        assert_eq!(super::truncate_on_char("aé", 2), "a");
     }
 }

@@ -191,6 +191,36 @@ pub fn status(repos: &[RepoInfo]) {
     }
     for r in repos {
         println!("{}", r.root);
+        // Recorded as attached but not being served by a watcher yet, or at all. These rows come
+        // from the index rather than a live worktree, so there is no head or state to print.
+        match r.state.as_str() {
+            engram_rpc::repo_state::REATTACHING => {
+                println!("  watching    not yet — re-attaching after the daemon started");
+                println!(
+                    "  recorded    {} intent(s), {} snapshot(s)",
+                    r.intents, r.snapshots
+                );
+                continue;
+            }
+            engram_rpc::repo_state::ERROR => {
+                println!("  watching    NO — could not re-attach after the daemon started");
+                println!(
+                    "  reason      {}",
+                    r.error.as_deref().unwrap_or("not recorded")
+                );
+                println!(
+                    "  recorded    {} intent(s), {} snapshot(s), kept",
+                    r.intents, r.snapshots
+                );
+                println!(
+                    "  next        `engram init` there once it is a git worktree again, or \
+                     `engram detach --repo {}`",
+                    r.root
+                );
+                continue;
+            }
+            _ => {}
+        }
         println!(
             "  watching    {}",
             if r.watching {

@@ -71,6 +71,16 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
         Err(e) => tracing::warn!(%e, "web ui unavailable"),
     }
 
+    // Re-attach what was being watched before this start, on its own thread so the socket is
+    // already answering while a large repository takes its boundary snapshot (R-FX-1.2).
+    let reattach = {
+        let engine = engine.clone();
+        std::thread::Builder::new()
+            .name("engram-reattach".into())
+            .spawn(move || engine.reattach_all())
+            .map_err(ServeError::Io)?
+    };
+
     // Recorded straight after binding and locking, so the sentinel knows which inodes are ours.
     let mut sentinel = Sentinel::new(socket, lock);
     tracing::info!(
@@ -152,6 +162,12 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
         }
     }
 
+    // Every way out sets the flag, so the re-attach thread stops before its next repository, and
+    // is joined before the watchers are: a watcher it started after `shutdown_watchers` had run
+    // would be left capturing while the process exits under it. Bounded by one repository's
+    // boundary snapshot.
+    engine.shutdown.store(true, Ordering::SeqCst);
+    let _ = reattach.join();
     engine.shutdown_watchers();
     if reason.may_remove_socket() {
         let _ = std::fs::remove_file(socket);
