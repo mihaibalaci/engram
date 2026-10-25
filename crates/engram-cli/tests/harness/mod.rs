@@ -274,8 +274,10 @@ impl Drop for Harness {
     fn drop(&mut self) {
         // Stop the daemon so it does not outlive the test, keeping the scratch state directory alive
         // or holding a lock against the next run.
+        // From the state directory, which outlives the repository: a test that removes the
+        // repository must still get its daemon stopped.
         let _ = Command::new(cli_binary())
-            .current_dir(&self.repo_path)
+            .current_dir(self.state())
             .args(["stop"])
             .env("ENGRAM_STATE_DIR", self.state())
             .output();
