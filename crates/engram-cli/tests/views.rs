@@ -113,6 +113,7 @@ fn every_command_form_answers_with_its_documented_keys() {
 
     let map = &h.json(&["architecture", "map"])["arch_map"];
     for key in [
+        "scope",
         "nodes",
         "edges",
         "communities",
@@ -778,6 +779,43 @@ fn a_symbol_imported_by_a_file_on_the_same_page_names_that_file() {
         "a sibling imports helper, so this is false:\n{after_helper}"
     );
     assert!(after_helper.contains("src/a.rs"), "{after_helper}");
+}
+
+#[test]
+fn the_communities_scope_draws_communities_in_both_graph_formats() {
+    // M5. The emitters walked only `nodes`/`edges`, which the communities scope leaves empty,
+    // so `--scope communities --format dot|mermaid` printed an empty diagram.
+    let h = fixture();
+    attach_and_scan(&h);
+    let grouped = &h.json(&["architecture", "map", "--scope", "communities"])["arch_map"];
+    let label = grouped["communities"][0]["label"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the fixture has a community: {grouped}"))
+        .to_owned();
+
+    let dot = h.ok(&[
+        "architecture",
+        "map",
+        "--scope",
+        "communities",
+        "--format",
+        "dot",
+    ]);
+    assert!(dot.contains("c0"), "{dot}");
+    assert!(dot.contains(&label), "{dot}");
+    assert!(!dot.starts_with("digraph arch_map"), "{dot}");
+
+    let mermaid = h.ok(&[
+        "architecture",
+        "map",
+        "--scope",
+        "communities",
+        "--format",
+        "mermaid",
+    ]);
+    assert!(mermaid.contains("c0["), "{mermaid}");
+    assert!(mermaid.contains(&label), "{mermaid}");
+    assert_eq!(grouped["scope"], "communities");
 }
 
 fn symbol_triples(r: &Value) -> Vec<(String, String, u64)> {

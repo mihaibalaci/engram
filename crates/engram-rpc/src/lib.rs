@@ -1211,6 +1211,9 @@ pub struct Detection {
 /// The import graph as a map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchMapResult {
+    /// `"files"` or `"communities"`: which of the two answers this is. The communities scope
+    /// leaves `nodes` and `edges` empty and answers with `communities` and `community_edges`.
+    pub scope: String,
     pub nodes: Vec<MapNode>,
     pub edges: Vec<MapEdge>,
     pub communities: Vec<CommunityInfo>,
@@ -1420,6 +1423,9 @@ impl ArchMapResult {
     /// convention per format rather than one per emitter.
     #[must_use]
     pub fn to_dot(&self) -> String {
+        if self.scope == "communities" {
+            return self.communities_dot();
+        }
         let mut s = String::from("digraph arch_map {\n  rankdir=LR;\n  node [shape=box];\n");
         for n in &self.nodes {
             s.push_str(&format!(
@@ -1446,6 +1452,9 @@ impl ArchMapResult {
     /// repository content reaches an identifier position.
     #[must_use]
     pub fn to_mermaid(&self) -> String {
+        if self.scope == "communities" {
+            return self.communities_mermaid();
+        }
         let mut s = String::from("flowchart LR\n");
         let index: std::collections::BTreeMap<&str, usize> = self
             .nodes
@@ -1460,6 +1469,45 @@ impl ArchMapResult {
             if let (Some(a), Some(b)) = (index.get(e.from.as_str()), index.get(e.to.as_str())) {
                 s.push_str(&format!("  n{a} --> |{}| n{b}\n", escape(&e.how)));
             }
+        }
+        s
+    }
+
+    /// The communities scope in DOT: one node per community, one undirected edge per aggregate
+    /// edge, labelled with the number of file edges it stands for. Identifiers are synthetic
+    /// `c<id>`; the label (a directory prefix or a path) goes through `quote()`.
+    fn communities_dot(&self) -> String {
+        let mut s = String::from("graph arch_communities {\n  node [shape=box];\n");
+        for c in &self.communities {
+            s.push_str(&format!(
+                "  c{} [label={}];\n",
+                c.id,
+                quote(&format!("{} ({} files)", c.label, c.size))
+            ));
+        }
+        for e in &self.community_edges {
+            s.push_str(&format!(
+                "  c{} -- c{} [label=\"{}\"];\n",
+                e.a, e.b, e.weight
+            ));
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    /// The communities scope in Mermaid. Identifiers are synthetic `c<id>`; labels are escaped.
+    fn communities_mermaid(&self) -> String {
+        let mut s = String::from("flowchart LR\n");
+        for c in &self.communities {
+            s.push_str(&format!(
+                "  c{}[\"{} ({} files)\"]\n",
+                c.id,
+                escape(&c.label),
+                c.size
+            ));
+        }
+        for e in &self.community_edges {
+            s.push_str(&format!("  c{} --- |{}| c{}\n", e.a, e.weight, e.b));
         }
         s
     }
@@ -2053,6 +2101,7 @@ mod tests {
             bursts_ignored_as_bulk: 0,
         };
         let map = ArchMapResult {
+            scope: "files".into(),
             nodes: vec![MapNode {
                 path: label.clone(),
                 community: Some(0),
@@ -2178,13 +2227,69 @@ mod tests {
             notes: vec![],
             coverage: coverage(),
         };
+        let grouped = communities_map(&label);
         vec![
             ("blast", blast.to_dot(), blast.to_mermaid()),
             ("arch_map", map.to_dot(), map.to_mermaid()),
+            ("arch_communities", grouped.to_dot(), grouped.to_mermaid()),
             ("coupling", coupling.to_dot(), coupling.to_mermaid()),
             ("health", health.to_dot(), health.to_mermaid()),
             ("graph", graph.to_dot(), graph.to_mermaid()),
         ]
+    }
+
+    /// A communities-scope map: two communities named `label` and `other`, one edge between.
+    fn communities_map(label: &str) -> ArchMapResult {
+        ArchMapResult {
+            scope: "communities".into(),
+            nodes: vec![],
+            edges: vec![],
+            communities: vec![
+                CommunityInfo {
+                    id: 0,
+                    size: 3,
+                    label: label.to_owned(),
+                    internal_edges: 2,
+                    external_edges: 1,
+                },
+                CommunityInfo {
+                    id: 1,
+                    size: 2,
+                    label: "other".into(),
+                    internal_edges: 1,
+                    external_edges: 1,
+                },
+            ],
+            community_edges: vec![AggregateEdge { a: 0, b: 1, weight: 4 }],
+            detection: Detection {
+                algorithm: "label_propagation".into(),
+                iterations: 1,
+                converged: true,
+            },
+            limit_applied: 1,
+            edges_truncated: false,
+            edges_dropped_stale: 0,
+            notes: vec![],
+            coverage: coverage(),
+        }
+    }
+
+    #[test]
+    fn a_communities_map_draws_its_communities_in_dot_and_mermaid() {
+        // M5: the communities scope leaves nodes/edges empty, so walking only those drew an
+        // empty diagram for a command the README advertises.
+        let map = communities_map("crates/engramd");
+        let dot = map.to_dot();
+        assert!(dot.starts_with("graph arch_communities {"), "{dot}");
+        assert!(dot.contains("c0 [label=\"crates/engramd (3 files)\"]"), "{dot}");
+        assert!(dot.contains("c1 [label=\"other (2 files)\"]"), "{dot}");
+        assert!(dot.contains("c0 -- c1 [label=\"4\"]"), "{dot}");
+
+        let mermaid = map.to_mermaid();
+        assert!(mermaid.starts_with("flowchart LR\n"), "{mermaid}");
+        assert!(mermaid.contains("c0[\"crates/engramd (3 files)\"]"), "{mermaid}");
+        assert!(mermaid.contains("c1[\"other (2 files)\"]"), "{mermaid}");
+        assert!(mermaid.contains("c0 --- |4| c1"), "{mermaid}");
     }
 
     #[test]
@@ -2270,7 +2375,7 @@ mod tests {
                 assert!(
                     id.len() <= 4
                         && id
-                            .strip_prefix(['n', 's'])
+                            .strip_prefix(['n', 's', 'c'])
                             .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit())),
                     "{name}: {id} is not a synthetic identifier"
                 );

@@ -159,6 +159,11 @@ pub fn map_from(
     }
 
     ArchMapResult {
+        scope: match scope {
+            MapScope::Files => "files",
+            MapScope::Communities => "communities",
+        }
+        .to_owned(),
         nodes,
         edges: edge_rows,
         communities: community_rows,
