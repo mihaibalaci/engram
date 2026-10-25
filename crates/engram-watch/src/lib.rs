@@ -21,7 +21,9 @@ pub mod burst;
 pub mod events;
 pub mod excludes;
 pub mod policy;
-pub mod secrets;
+/// The secret patterns moved to `engram-core` (the sync path redacts with them too); this
+/// re-export keeps every `engram_watch::secrets` path, and capture's `scan`, unchanged.
+pub use engram_core::secrets;
 
 #[cfg(feature = "notify-backend")]
 pub mod watcher;

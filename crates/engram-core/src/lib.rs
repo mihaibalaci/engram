@@ -16,6 +16,7 @@
 pub mod enums;
 pub mod error;
 pub mod ids;
+pub mod secrets;
 pub mod time;
 
 pub use enums::{
