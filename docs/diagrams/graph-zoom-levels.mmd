@@ -1,0 +1,44 @@
+---
+title: Engram — Knowledge Graph levels, and what the canvas draws at each zoom
+---
+graph TD
+    subgraph levels["levels: each one is its own GET /api/graph request"]
+        REPO["repo<br/>repo:"]
+        MOD["module, a directory<br/>mod:DIR"]
+        FILE["file, the default<br/>file:PATH"]
+        SYM["symbol<br/>sym:PATH#35;NAME<br/>needs a focus; reads blobs under the 1 000-file budget"]
+        REPO -->|"descend"| MOD
+        MOD -->|"descend into mod:DIR:<br/>the file level focused on it"| FILE
+        FILE -->|"descend into file:PATH"| SYM
+        SYM -.->|"ascend"| FILE
+        FILE -.->|"ascend"| MOD
+        MOD -.->|"ascend"| REPO
+    end
+
+    PAGE["one page from the daemon: up to 2 000 nodes by default, 5 000 at most;<br/>built from at most 20 000 import edges, and the cap is not reported (H2)"]
+    levels --> PAGE
+
+    subgraph canvas["on the canvas, inside the loaded level: camera scale 0.05 to 8.0"]
+        SCALE{"camera scale"}
+        D1["below 0.25:<br/>clusters at directory depth 1"]
+        D2["0.25 to below 0.90:<br/>clusters at directory depth 2"]
+        LEAF{"0.90 and above:<br/>more than 2 000 nodes in view?"}
+        DRAW["draw the level's own nodes"]
+        UP["aggregate upward, one directory depth at a time,<br/>until it fits or depth 1 is reached"]
+        SCALE --> D1
+        SCALE --> D2
+        SCALE --> LEAF
+        LEAF -->|"no"| DRAW
+        LEAF -->|"yes"| UP
+        D2 -->|"more than 2 000 boxes and loose nodes in view"| UP
+    end
+    PAGE --> SCALE
+
+    CLUSTER["a cluster box is labelled with its count, ×N,<br/>or 'count unavailable on a partial page'"]
+    EDGES["edges are summed through the clusters;<br/>over 4 000 in a frame, the 4 000 heaviest are drawn,<br/>and the caption says how many were drawn of how many in view"]
+    LABELS["labels only at scale 0.60 and above, on boxes at least 36 px wide,<br/>at most 300 per frame"]
+    D1 -.- CLUSTER
+    D2 -.- CLUSTER
+    UP -.- CLUSTER
+    canvas -.- EDGES
+    canvas -.- LABELS

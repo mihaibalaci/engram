@@ -1,0 +1,34 @@
+---
+title: Engram — restore, undo and redo, and the paths each one touches
+---
+sequenceDiagram
+    actor U as You
+    participant D as engramd
+    participant J as index: restore, restore_op
+    participant W as working tree
+
+    U->>D: engram restore --before #lt;intent#gt; --yes
+    D->>D: capture pre-restore snapshot P1
+    D->>J: restore R1: target T, pre_restore_snapshot_id P1 (NOT NULL)<br/>restore_op: one row per planned path, committed before any write
+    D->>W: write the restore_op(R1) paths, nothing else
+
+    Note over U,W: You create AFTER.txt. No restore_op row names it.
+
+    U->>D: engram undo
+    D->>J: last applied restore is R1, scope = restore_op(R1) paths
+    D->>D: capture pre-restore snapshot P2
+    D->>J: restore R2: target P1, undoes_restore_id R1
+    D->>W: put the restore_op(R1) paths back as they were in P1
+    Note over W: AFTER.txt is outside that scope and survives
+
+    U->>D: engram redo
+    D->>J: last applied restore is R2, which undoes R1, scope = restore_op(R1) paths
+    D->>D: capture pre-restore snapshot P3
+    D->>J: restore R3: target T again, undoes_restore_id R2
+    D->>W: re-apply T over the restore_op(R1) paths
+
+    U->>D: engram undo
+    D->>J: last applied restore is R3, scope = restore_op(R3) paths, target P3
+    D->>W: put those paths back. AFTER.txt is still untouched
+
+    Note over U,J: redo straight after a restore that is not an undo is refused:<br/>"the last thing that happened was a restore, not an undo"

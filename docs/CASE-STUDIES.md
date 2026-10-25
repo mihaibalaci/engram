@@ -51,6 +51,40 @@ ls: /tmp/engram-docs/argv-probe: No such file or directory
 One edge remains: a non-UTF-8 argument panics with exit 101, still before any state is touched
 (N5).
 
+The start sequence as it is now. Source: [`diagrams/engramd-startup.mmd`](diagrams/engramd-startup.mmd),
+drawn from `main()` and `Paths::resolve` in `crates/engramd/src/main.rs`, `Store::open_writer` in
+`crates/engram-store/src/open.rs` and `server::run` in `crates/engramd/src/server.rs`. Before the
+fix, every path in it led to the "no argument" branch.
+
+```mermaid
+graph TD
+    START["engramd starts"]
+    PARSE{"parse_args(std::env::args().skip(1))<br/>the first statement in main()"}
+    START --> PARSE
+
+    PARSE -->|"--version or -V"| VER["print 'engramd VERSION' to stdout<br/>exit 0"]
+    PARSE -->|"--help or -h"| HELP["print the usage text to stdout<br/>exit 0"]
+    PARSE -->|"any other argument,<br/>or a second argument"| BAD["print the error and the usage text to stderr<br/>exit 1"]
+    PARSE -->|"a non-UTF-8 argument (N5)"| PANIC["std::env::args() panics<br/>exit 101"]
+
+    NOTHING["nothing has been created:<br/>no state directory, database, socket or lock"]
+    VER -.- NOTHING
+    HELP -.- NOTHING
+    BAD -.- NOTHING
+    PANIC -.- NOTHING
+
+    PARSE -->|"no argument"| TRACE["start tracing on stderr (ENGRAM_LOG)"]
+    TRACE --> PATHS["Paths::resolve()<br/>ENGRAM_STATE_DIR, or the platform data directory;<br/>create_dir_all"]
+    PATHS -->|"error"| PATHSFAIL["print the error<br/>exit 1"]
+    PATHS --> FITS{"socket path within the sockaddr_un limit?"}
+    FITS -->|"no"| TOOLONG["exit 1"]
+    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 5"]
+    OPEN -->|"error"| OPENFAIL["engramd: cannot open index<br/>exit 1"]
+    OPEN -->|"index ready"| LOCK{"server::run: flock on the lock file"}
+    LOCK -->|"another daemon holds it"| RUNNING["another daemon already holds the lock<br/>exit 0"]
+    LOCK -->|"acquired"| SERVE["bind the Unix socket, web UI on 127.0.0.1,<br/>lifecycle::Sentinel, then serve"]
+```
+
 **Sources.** Commit `d8e8032` (item 2); the `parse_args` doc comment in
 `crates/engramd/src/main.rs`; test `engramd_prints_its_version_without_opening_anything`
 (`crates/engram-cli/tests/views.rs`), which asserts an empty `ENGRAM_STATE_DIR` stays empty;
@@ -86,6 +120,43 @@ with no file edited, and while that pass runs the views report `scan_in_progress
 `scan_stale_files` rather than a stale graph presented as current. Measured on a 20 522-file corpus,
 release build: the pass declined 30 writes, one per file a burst had rewritten while it ran
 (`writes_declined=30`), and `scan_stale_files` settled to 0.
+
+The upgrade and the fence, in order. Source: [`diagrams/scan-memo-fence.mmd`](diagrams/scan-memo-fence.mmd),
+drawn from `crates/engramd/src/imports.rs`, `crates/engram-store/src/imports.rs`,
+`crates/engramd/src/repo.rs` and `schema/0005_scan_version.sql`. Each of the 30 declined writes is
+the `replace_for_file_if_older` step in the middle of it.
+
+```mermaid
+sequenceDiagram
+    participant H as watch thread: Housekeeping::tick
+    participant P as engram-scan thread: imports::spawn_full_scan
+    participant S as file_import_scan + meta.derive_seq
+    participant B as watch thread: capture_burst
+
+    Note over S: memo key = (blob_sha, scanner). After an upgrade, every row with<br/>scanner #lt; SCANNER_VERSION is stale. Migration 0005 back-filled scanner = 0
+    H->>P: first tick with a snapshot: spawn the one full pass for this repository in this process
+    Note over H: the tick's cost is a thread spawn, so bursts keep closing
+    P->>S: begin_pass(): pass_seq = next derive_seq, taken before anything is read
+    P->>S: resolve the newest snapshot tree
+    loop every source file in that tree
+        P->>S: scan_state(path)
+        alt blob_sha and scanner both match (is_fresh)
+            P->>P: unchanged, skipped
+        else stale or never scanned
+            P->>P: read the blob and derive its edges, holding no store lock
+        end
+    end
+
+    B->>S: a burst rewrote path X during the pass: replace_for_file,<br/>unconditional, derived_seq = next, so newer than pass_seq
+    P->>S: replace_for_file_if_older(X, pass_seq)
+    S-->>P: X's derived_seq ≥ pass_seq: declined, writes_declined + 1
+    P->>S: every other path: written, derived_seq = next
+    Note over B,S: a burst that writes X after the pass did also wins: its write is unconditional
+
+    P->>S: prune: re-read the newest snapshot. For each scanned path no longer in it,<br/>forget_file_if_not_newer than pass_seq, or than the pass's own write of that path
+    P->>P: log "scanned imports": files, edges, unchanged, writes_declined, prunes_skipped
+    Note over P,S: while the pass runs, views report scan_in_progress and<br/>scan_stale_files (rows with scanner #lt; SCANNER_VERSION)
+```
 
 **Sources.** Commit `d8e8032` (item 1); `schema/0005_scan_version.sql` header;
 `schema/0004_import_symbols.sql`; tests `a_scanner_bump_re_derives_edges_with_no_file_content_changing`
@@ -236,6 +307,19 @@ for the watcher to be running before it prints "Watching".
 **What Engram guarantees now.** One writer per index, checked by identity rather than existence.
 `engram stop` stops the daemon; every example in the user guide ends with `engram stop` followed by
 an empty `pgrep -x engramd`.
+
+The case as a timeline. It holds only what this entry states: the record does not say in which
+order the four bugs appeared, so the diagram gives them one period. Source:
+[`diagrams/deploy-incident-timeline.mmd`](diagrams/deploy-incident-timeline.mmd), drawn from this
+entry alone.
+
+```mermaid
+timeline
+    Installed on a remote test host : the test suite could not reach any of what follows
+    Within minutes, four bugs (the record gives no order) : engram stop reported success while the daemon kept running, leaving four orphaned daemons in one run : a daemon whose socket file had been removed kept running, unreachable : a cleanup command that deleted the lock file produced two live daemons, each certain it was the only writer : an idle daemon never exited
+    The fix : all four go through the lifecycle Sentinel, which re-checks that the socket and lock paths still resolve to this process's own inodes, and the idle timeout of an unattached daemon : losing a resource exits without deleting whatever now sits at that path : a fifth fix, engram init waits, bounded, for the watcher before it prints Watching
+    What is guaranteed now : one writer per index, checked by identity rather than existence : engram stop stops the daemon
+```
 
 **Sources.** Commit `b189137`; tests `a_removed_socket_stops_the_daemon`,
 `a_replaced_lock_file_stops_the_daemon` and

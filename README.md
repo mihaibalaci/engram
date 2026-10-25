@@ -148,7 +148,7 @@ tiers: burst co-change, resolved import edges and symbol-level narrowing.
 |---|---|
 | [`DESIGN.md`](DESIGN.md) | Problem, prior art, strategic bet, phasing |
 | [`docs/DESIGN-PHASE1.md`](docs/DESIGN-PHASE1.md) | Phase 1 engineering design: architecture, snapshot/restore algorithms, capture policy, MCP, recorded decisions |
-| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the diagrams embedded in these documents, including [`codemap-views.mmd`](docs/diagrams/codemap-views.mmd) — where each view's numbers come from — and [`restore-decision.mmd`](docs/diagrams/restore-decision.mmd) — which restore to run |
+| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the diagrams embedded in these documents, including [`codemap-views.mmd`](docs/diagrams/codemap-views.mmd) — where each view's numbers come from — and [`restore-decision.mmd`](docs/diagrams/restore-decision.mmd) — which restore to run. Each diagram's section names the code it was drawn from; [`docs/diagrams/README.md`](docs/diagrams/README.md) lists them all |
 | [`schema/0001_init.sql`](schema/0001_init.sql) | The data model, with the measurements that justify its shape |
 | [`schema/0002_notices.sql`](schema/0002_notices.sql) | `agent_notice` — telling an agent the tree moved under it |
 | [`schema/0003_imports.sql`](schema/0003_imports.sql) | `file_import`, `file_import_scan` — import edges |
@@ -201,9 +201,10 @@ This tool writes to your working tree, so the contract is the product:
   running agent believes about the filesystem, and MCP has no way for a server to interrupt
   one. So the news rides along on the agent's next tool call, durably, and repeats until the
   agent calls `engram_ack_notices` — bounded at three repeats, because an agent that ignored the
-  warning three times will not read the fourth. A restore the agent itself requested over MCP
-  records no notice: that caller already had the full result in the same response. Without this,
-  restore fights the agent whose damage it was undoing.
+  warning three times will not read the fourth. A restore the agent itself requested over MCP was
+  meant to record no notice, since that caller already had the full result in the same response;
+  today it records one anyway (G6, below). Without this, restore fights the agent whose damage it
+  was undoing.
 - **A scoped restore says what it is leaving behind.** Reverting one session's files can
   strand a file outside the scope that moves with them. The restore plan names those files, and
   states its basis per file: co-change from your own edit history says *changed together*, and
@@ -283,6 +284,26 @@ Found while writing the [user guide](docs/USER-GUIDE.md), each reproduced there 
   where `--hotspots` on the same repository reports when the first burst was seen. Both pass
   `None` for the first-burst time (`crates/engramd/src/views/health.rs:636`, `:748`).
 
+Found while checking the diagrams against the code, each reproduced on the scratch repository of
+the user guide:
+
+- **G5. `restore <intent>` on an intent with no recorded paths restores the whole worktree.**
+  `effective_filter` falls through to the whole tree when the intent touched nothing and `--before`
+  was not given (`crates/engramd/src/engine.rs:1364-1374`). Its plan deletes files created after
+  the target snapshot. `restore --before` on the same intent restores nothing.
+- **G6. A restore the agent requests over MCP still sends that agent a notice.** The daemon records
+  every restore as `requested_by = 'cli'` (`crates/engramd/src/engine.rs:1782`, `:1824`, `:1872`),
+  so the `requester != Mcp` check never skips one. After an approved `engram_restore`, the agent's
+  next tool call is told "The user restored files in this repository".
+
+Found while fixing the review of those diagrams, by reading the code:
+- **G7. No view response carries `Absence::NotDerived`.** The design drops a value built on a
+  partial read (`views::ledger::publishable`), but the only production call passes the hotspot
+  ledger, which is always complete (`crates/engramd/src/views/health.rs:489-507`). When the read
+  budget runs out, `architecture symbols`, `graph --level symbol` and `health --dead-code` publish
+  what they read as a lower bound with a budget note, and dead code marks a file it did not read
+  `Unclassified`. Not reproduced.
+
 ### Known gaps in the views (review of `801bc5f`)
 
 A code review of `801bc5f` returned NEEDS_CHANGES. None of these is fixed. The ids are the
@@ -324,8 +345,20 @@ review's and are used across these documents.
   view queries. Not measured in a release build.
 - **L4. The DOT and Mermaid emitters strip no bidi or C1 characters and cap no label length**, and
   their output does not mention truncation, `next_cursor` or absences.
+- **N5. A non-UTF-8 argument makes `engramd` panic** with exit 101 instead of printing the usage
+  text, because `std::env::args()` panics on it (`crates/engramd/src/main.rs:90`). It happens
+  before any state directory, database, socket or lock is created.
 - **N6. The zero-default guard is narrow.** `no_number_under_views_is_defaulted_to_zero` covers
   three spellings in seven files and runs only under a local `cargo test`; there is no CI here.
+- **N7. `prunes_skipped` counts an absent row.** `forget_file_if_not_newer` returns `false` both
+  when the fence declines and when there is no row (`crates/engram-store/src/imports.rs:281`), and
+  the full pass counts both as skipped prunes (`crates/engramd/src/imports.rs:311`), so the logged
+  number can overstate the fence.
+- **N8. Two different empties read the same on the symbols surface.** `derive_symbols` drops files
+  in languages with no scanner before the budget counts what is needed
+  (`crates/engramd/src/views/derive.rs:197`), so an `architecture symbols --file` filter that
+  matches only such files prints "0 of 0 file(s) … Complete", the same as a filter that matches
+  nothing.
 
 Not verified at all, as opposed to verified and broken: the capture path was measured before and
 after on debug builds only, and its medians moved (checkpoint 83 → 101 ms, burst-to-snapshot
@@ -343,7 +376,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 target/release/engramd --version   # prints the version, opens nothing
 ```
 
-`engramd` is normally spawned by `engram` and serves until stopped or idle for 30 minutes; run with
+`engramd` is normally spawned by `engram` and serves until stopped or, with no repository
+attached, idle for 30 minutes (`ENGRAM_IDLE_TIMEOUT_SECS`; `0` turns the timeout off); run with
 no argument, it opens the index in the default state directory. `ENGRAM_STATE_DIR` relocates all of
 its state (index, socket, lock, UI token), which is how every example in the user guide was run
 without touching a real index. An argument other than `--version`, `-V`, `--help` or `-h` exits 1

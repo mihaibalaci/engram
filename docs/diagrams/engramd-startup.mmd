@@ -1,0 +1,29 @@
+---
+title: Engram — what engramd does at start, in order
+---
+graph TD
+    START["engramd starts"]
+    PARSE{"parse_args(std::env::args().skip(1))<br/>the first statement in main()"}
+    START --> PARSE
+
+    PARSE -->|"--version or -V"| VER["print 'engramd VERSION' to stdout<br/>exit 0"]
+    PARSE -->|"--help or -h"| HELP["print the usage text to stdout<br/>exit 0"]
+    PARSE -->|"any other argument,<br/>or a second argument"| BAD["print the error and the usage text to stderr<br/>exit 1"]
+    PARSE -->|"a non-UTF-8 argument (N5)"| PANIC["std::env::args() panics<br/>exit 101"]
+
+    NOTHING["nothing has been created:<br/>no state directory, database, socket or lock"]
+    VER -.- NOTHING
+    HELP -.- NOTHING
+    BAD -.- NOTHING
+    PANIC -.- NOTHING
+
+    PARSE -->|"no argument"| TRACE["start tracing on stderr (ENGRAM_LOG)"]
+    TRACE --> PATHS["Paths::resolve()<br/>ENGRAM_STATE_DIR, or the platform data directory;<br/>create_dir_all"]
+    PATHS -->|"error"| PATHSFAIL["print the error<br/>exit 1"]
+    PATHS --> FITS{"socket path within the sockaddr_un limit?"}
+    FITS -->|"no"| TOOLONG["exit 1"]
+    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 5"]
+    OPEN -->|"error"| OPENFAIL["engramd: cannot open index<br/>exit 1"]
+    OPEN -->|"index ready"| LOCK{"server::run: flock on the lock file"}
+    LOCK -->|"another daemon holds it"| RUNNING["another daemon already holds the lock<br/>exit 0"]
+    LOCK -->|"acquired"| SERVE["bind the Unix socket, web UI on 127.0.0.1,<br/>lifecycle::Sentinel, then serve"]

@@ -19,8 +19,9 @@ were used:
 Each run had its own `ENGRAM_STATE_DIR` under `/tmp`, so no real Engram index was opened.
 Relative times ("1m ago") and ids are the ones those runs printed.
 
-Finding ids such as **H1** or **M4** refer to the code review of `801bc5f`, and **G1–G4** to gaps
-found while writing this guide. Both lists are in
+Finding ids such as **H1** or **M4** refer to the code review of `801bc5f`, **G1–G4** to gaps
+found while writing this guide, and **G5–G7** to gaps found while checking its diagrams against
+the code. All of them are in
 [README, Known gaps](../README.md#known-gaps). The commands for one scenario at a time are in
 [`USE-CASES.md`](USE-CASES.md).
 
@@ -94,6 +95,43 @@ engramd: expected at most one argument
 $ ls -d /tmp/engram-docs/argv-probe
 ls: /tmp/engram-docs/argv-probe: No such file or directory
 [exit 1]
+```
+
+What `engramd` does at start, in order. Source:
+[`diagrams/engramd-startup.mmd`](diagrams/engramd-startup.mmd), drawn from `main()` and
+`Paths::resolve` in `crates/engramd/src/main.rs`, `Store::open_writer` in
+`crates/engram-store/src/open.rs` and `server::run` in `crates/engramd/src/server.rs`. Only a start
+with no argument reaches the database. A second daemon opens the index and applies any pending
+migration before it finds the lock taken, then exits 0 with "another daemon already holds the
+lock".
+
+```mermaid
+graph TD
+    START["engramd starts"]
+    PARSE{"parse_args(std::env::args().skip(1))<br/>the first statement in main()"}
+    START --> PARSE
+
+    PARSE -->|"--version or -V"| VER["print 'engramd VERSION' to stdout<br/>exit 0"]
+    PARSE -->|"--help or -h"| HELP["print the usage text to stdout<br/>exit 0"]
+    PARSE -->|"any other argument,<br/>or a second argument"| BAD["print the error and the usage text to stderr<br/>exit 1"]
+    PARSE -->|"a non-UTF-8 argument (N5)"| PANIC["std::env::args() panics<br/>exit 101"]
+
+    NOTHING["nothing has been created:<br/>no state directory, database, socket or lock"]
+    VER -.- NOTHING
+    HELP -.- NOTHING
+    BAD -.- NOTHING
+    PANIC -.- NOTHING
+
+    PARSE -->|"no argument"| TRACE["start tracing on stderr (ENGRAM_LOG)"]
+    TRACE --> PATHS["Paths::resolve()<br/>ENGRAM_STATE_DIR, or the platform data directory;<br/>create_dir_all"]
+    PATHS -->|"error"| PATHSFAIL["print the error<br/>exit 1"]
+    PATHS --> FITS{"socket path within the sockaddr_un limit?"}
+    FITS -->|"no"| TOOLONG["exit 1"]
+    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 5"]
+    OPEN -->|"error"| OPENFAIL["engramd: cannot open index<br/>exit 1"]
+    OPEN -->|"index ready"| LOCK{"server::run: flock on the lock file"}
+    LOCK -->|"another daemon holds it"| RUNNING["another daemon already holds the lock<br/>exit 0"]
+    LOCK -->|"acquired"| SERVE["bind the Unix socket, web UI on 127.0.0.1,<br/>lifecycle::Sentinel, then serve"]
 ```
 
 Environment variables, each read in the file named:
@@ -367,7 +405,7 @@ graph TD
     START{"What do you want back?"}
 
     START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
-    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
+    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it;<br/>an intent with no recorded paths:<br/>the whole worktree (G5)"]
     START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
     START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
     UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
@@ -490,6 +528,27 @@ Restoring to snapshot 1C6CBEF9 would change 2 file(s):
 ```
 
 Compare the snapshot named in the first line of the plan with `restore to` in `engram show`.
+
+**Watch out (G5).** An intent that recorded no paths has no scope to restrict to, and
+`restore <intent>` then restores the **whole worktree**. On a second run of the scratch repository,
+an intent was begun and ended over MCP with no edits, and `LATER.txt` was written afterwards
+(transcript kept with the documentation work, outside the repository):
+
+```text
+$ engram restore --before 01M5R6KFX8S9GAA6WJQKP73PG5 --dry-run
+Nothing to restore: the working tree already matches that snapshot.
+[exit 0]
+$ engram restore 01M5R6KFX8S9GAA6WJQKP73PG5 --dry-run
+Restoring to snapshot RA2EEAVX would change 1 file(s):
+  0 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
+
+  LATER.txt
+
+Your branch, HEAD and staged changes are not touched. This is undoable.
+[exit 0]
+```
+
+Check that `engram show <intent>` lists files before running `restore <intent>`.
 
 ### `--paths`: exact paths, one per flag
 
@@ -623,6 +682,45 @@ $ git status --short
 snapshot each undo names (`Q5RH1KEH`, `1Y021D1S`) is the pre-image taken just before the restore it
 reverses. Undo is itself snapshotted, so undo and redo alternate indefinitely.
 
+The same sequence, step by step. Source:
+[`diagrams/undo-redo-sequence.mmd`](diagrams/undo-redo-sequence.mmd), drawn from `undo`, `redo`
+and `apply_to_tree` in `crates/engramd/src/engine.rs` and `last_restore` and `restore_op_paths` in
+`crates/engram-store/src/restores.rs`.
+
+```mermaid
+sequenceDiagram
+    actor U as You
+    participant D as engramd
+    participant J as index: restore, restore_op
+    participant W as working tree
+
+    U->>D: engram restore --before #lt;intent#gt; --yes
+    D->>D: capture pre-restore snapshot P1
+    D->>J: restore R1: target T, pre_restore_snapshot_id P1 (NOT NULL)<br/>restore_op: one row per planned path, committed before any write
+    D->>W: write the restore_op(R1) paths, nothing else
+
+    Note over U,W: You create AFTER.txt. No restore_op row names it.
+
+    U->>D: engram undo
+    D->>J: last applied restore is R1, scope = restore_op(R1) paths
+    D->>D: capture pre-restore snapshot P2
+    D->>J: restore R2: target P1, undoes_restore_id R1
+    D->>W: put the restore_op(R1) paths back as they were in P1
+    Note over W: AFTER.txt is outside that scope and survives
+
+    U->>D: engram redo
+    D->>J: last applied restore is R2, which undoes R1, scope = restore_op(R1) paths
+    D->>D: capture pre-restore snapshot P3
+    D->>J: restore R3: target T again, undoes_restore_id R2
+    D->>W: re-apply T over the restore_op(R1) paths
+
+    U->>D: engram undo
+    D->>J: last applied restore is R3, scope = restore_op(R3) paths, target P3
+    D->>W: put those paths back. AFTER.txt is still untouched
+
+    Note over U,J: redo straight after a restore that is not an undo is refused:<br/>"the last thing that happened was a restore, not an undo"
+```
+
 Flags: none.
 
 ## 7. Blast radius
@@ -720,6 +818,13 @@ Every view answer ends with **honesty notes** (a subject, what it was derived fr
 see) and a **coverage** line saying how many files were scanned for imports and which file types
 have no scanner. `—` in a table means not measured, never zero. The notes are cut from most
 examples below; the first example keeps them.
+
+How one view request runs, inside its budget and with no cache, is drawn in
+[DESIGN-PHASE1 §13b, "on demand, under a stated budget"](DESIGN-PHASE1.md#recorded-decision-on-demand-under-a-stated-budget);
+what "complete", "incomplete" and `—` mean is drawn under
+["the derivation ledger"](DESIGN-PHASE1.md#recorded-decision-the-derivation-ledger) in the same
+section. Both diagrams show the intended design, which the findings marked in this guide depart
+from.
 
 ### `architecture map`: the import graph and its communities
 
@@ -1034,6 +1139,12 @@ Coverage: 96 of 125 file(s) scanned for imports, from snapshot JAX79G74 taken 2m
 
 Compare with the `client.rs` answer above, where `Client` is named by `main.rs` and
 `mcp_backend.rs`. To find who names a symbol, pass the exact file that declares it to `--file`.
+
+**Watch out (N8).** "Derivation: 0 of 0 file(s) this answer needed were read. Complete." does not
+tell two empties apart. A `--file` filter that matches only files in a language with no scanner
+(`docs/` here) prints it, and so does a filter that matches no file at all. The coverage line's
+"no import scanner for" list covers the whole tree, not the filter. Not run for this guide; from
+the code (`derive_symbols`, `crates/engramd/src/views/derive.rs:197`) and the review.
 
 A tree with more than 1 000 scanned files must be narrowed with `--file` or `--symbol`, and a
 page that the 1 000-file read budget stopped says so and prints a `-- more:` line with the cursor
@@ -1596,6 +1707,60 @@ engram: unknown --format bogus; expected text, dot or mermaid
 [exit 1]
 ```
 
+The web UI's Knowledge Graph tab draws the same levels on a canvas. Each level is a separate
+request, and zooming only changes how the loaded level is drawn. Source:
+[`diagrams/graph-zoom-levels.mmd`](diagrams/graph-zoom-levels.mmd), drawn from
+`crates/engramd/ui/view-graph.js` (`CAMERA_MIN_SCALE` 0.05, `CAMERA_MAX_SCALE` 8.0,
+`LOD_REPO_BELOW` 0.25, `LOD_MODULE_BELOW` 0.90, `MAX_NODES_PER_FRAME` 2000, `MAX_EDGES_PER_FRAME`
+4000, `MAX_LABELS_PER_FRAME` 300, `LABEL_MIN_SCALE` 0.60, `LABEL_MIN_PX` 36; `depthForScale`,
+`drawSet`, `paint`, `descend`, `ascend`) and `crates/engramd/src/views/graph.rs` (`DEFAULT_LIMIT`,
+`MAX_LIMIT`, `MAP_MAX_EDGES`). `view-graph.js` also declares `LOD_FILE_BELOW = 3.00`, and nothing
+reads it.
+
+```mermaid
+graph TD
+    subgraph levels["levels: each one is its own GET /api/graph request"]
+        REPO["repo<br/>repo:"]
+        MOD["module, a directory<br/>mod:DIR"]
+        FILE["file, the default<br/>file:PATH"]
+        SYM["symbol<br/>sym:PATH#35;NAME<br/>needs a focus; reads blobs under the 1 000-file budget"]
+        REPO -->|"descend"| MOD
+        MOD -->|"descend into mod:DIR:<br/>the file level focused on it"| FILE
+        FILE -->|"descend into file:PATH"| SYM
+        SYM -.->|"ascend"| FILE
+        FILE -.->|"ascend"| MOD
+        MOD -.->|"ascend"| REPO
+    end
+
+    PAGE["one page from the daemon: up to 2 000 nodes by default, 5 000 at most;<br/>built from at most 20 000 import edges, and the cap is not reported (H2)"]
+    levels --> PAGE
+
+    subgraph canvas["on the canvas, inside the loaded level: camera scale 0.05 to 8.0"]
+        SCALE{"camera scale"}
+        D1["below 0.25:<br/>clusters at directory depth 1"]
+        D2["0.25 to below 0.90:<br/>clusters at directory depth 2"]
+        LEAF{"0.90 and above:<br/>more than 2 000 nodes in view?"}
+        DRAW["draw the level's own nodes"]
+        UP["aggregate upward, one directory depth at a time,<br/>until it fits or depth 1 is reached"]
+        SCALE --> D1
+        SCALE --> D2
+        SCALE --> LEAF
+        LEAF -->|"no"| DRAW
+        LEAF -->|"yes"| UP
+        D2 -->|"more than 2 000 boxes and loose nodes in view"| UP
+    end
+    PAGE --> SCALE
+
+    CLUSTER["a cluster box is labelled with its count, ×N,<br/>or 'count unavailable on a partial page'"]
+    EDGES["edges are summed through the clusters;<br/>over 4 000 in a frame, the 4 000 heaviest are drawn,<br/>and the caption says how many were drawn of how many in view"]
+    LABELS["labels only at scale 0.60 and above, on boxes at least 36 px wide,<br/>at most 300 per frame"]
+    D1 -.- CLUSTER
+    D2 -.- CLUSTER
+    UP -.- CLUSTER
+    canvas -.- EDGES
+    canvas -.- LABELS
+```
+
 Flags: `--level repo|module|file|symbol`, `--focus file:P|mod:P|sym:P#NAME`, `--depth N` (default 1,
 maximum 4), `--limit N` (default 2 000, maximum 5 000), `--cursor C`, `--format text|dot|mermaid`.
 
@@ -1651,6 +1816,33 @@ needs `confirm: true`.
 you sit at, replacing `<user>@<host>`, then open the printed URL there. The server cannot be bound
 to anything but loopback. This line was not run for this guide: no SSH server was listening on the
 machine that produced these examples, and connecting to any other host was out of scope for this run.
+
+The path a request takes through the tunnel. `PORT`, `TOKEN` and `USER@HOST` are placeholders for
+what `engram ui --print` prints. Source: [`diagrams/ui-ssh-tunnel.mmd`](diagrams/ui-ssh-tunnel.mmd),
+drawn from `start`, `check_origin`, `authorised` and `asset_reply` in `crates/engramd/src/http.rs`
+and `ui_port` in `crates/engramd/src/server.rs`. The bind was checked with `lsof` on a scratch
+daemon, which listened on `127.0.0.1` only; the tunnel itself is still unrun.
+
+```mermaid
+graph LR
+    subgraph yours["the machine you sit at"]
+        BROWSER["browser<br/>http://127.0.0.1:PORT/?token=TOKEN"]
+        CLIENT["ssh -N -L PORT:127.0.0.1:PORT USER@HOST<br/>the line engram ui --print prints"]
+    end
+
+    subgraph host["the host running engramd"]
+        SSHD["sshd"]
+        UI["engramd web UI<br/>bound to 127.0.0.1:PORT only;<br/>PORT is ENGRAM_UI_PORT, or one the OS picks"]
+        CHECKS["every request: a loopback Host, a loopback Origin if one is sent,<br/>and the token: ?token= for the page, Authorization: Bearer for /api/*;<br/>a new token at each daemon start"]
+        UI --- CHECKS
+    end
+
+    BROWSER -->|"loopback on your machine"| CLIENT
+    CLIENT ==>|"one SSH connection"| SSHD
+    SSHD -->|"loopback on the host"| UI
+
+    OTHER["any other machine"] -.->|"nothing listens on a non-loopback address"| UI
+```
 
 What the page shows: a timeline of intents as its home page, with a restore button behind a plan
 and a confirmation, plus three tabs, **Architecture** (map, coupling, deps, symbols), **Code
@@ -1710,7 +1902,75 @@ $ printf '%s\n' '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta"
 
 Everything written while an intent is open is attributed to it, so calling `engram_intent_end`
 matters. `engram_restore` asks for human approval first; the approval is single-use, expires in two
-minutes, and is bound to the exact plan. That path was not exercised here.
+minutes, and is bound to the exact plan. That path was not exercised for the outputs in this guide.
+A later probe on the scratch repository drove it once (first call `input_required` with a
+`confirm_restore` request, then an accepted retry that applied one file), which is how G6 below
+was confirmed.
+
+How the agent hears about a restore it did not make, and what happens with one it did make.
+Source: [`diagrams/mcp-notice-loop.mmd`](diagrams/mcp-notice-loop.mmd), drawn from `call_tool` and
+`gated_restore` in `crates/engram-intent/src/mcp/server.rs` (notices ride on every successful result except
+`engram_ack_notices` and the gated `engram_restore`), `take_notices` and `apply_restore` in
+`crates/engram-cli/src/mcp_backend.rs`, `apply_to_tree` and `record_restore_notice` in
+`crates/engramd/src/engine.rs`, and `pending`, `peek`, `acknowledge` and `MAX_DELIVERIES = 3` in
+`crates/engram-store/src/notices.rs`.
+
+```mermaid
+sequenceDiagram
+    participant A as agent
+    participant M as engram mcp (stdio)
+    participant D as engramd
+    participant N as agent_notice
+    actor U as You (CLI or web UI)
+
+    A->>M: engram_intent_begin, then edits and other tool calls
+    U->>D: engram restore, undo or redo, or the web UI's restore, undo, redo
+    D->>D: apply it (recorded with requested_by = cli)
+    D->>N: record a notice: kind restore, undo or redo, message, up to 50 paths named
+
+    loop each later successful tool call, except engram_ack_notices and engram_restore
+        A->>M: tools/call
+        M->>D: the tool's own Call
+        M->>D: NoticeList, consume = true
+        D->>N: pending(): unacknowledged and delivered fewer than 3 times.<br/>Count this delivery, retire any that reached 3
+        D-->>M: notices
+        M-->>A: result, with "[engram] The user restored files …" first in the text
+    end
+
+    A->>M: engram_ack_notices(ids)
+    M->>D: NoticeAck
+    D->>N: acknowledged_at = now, unknown ids ignored
+    M-->>A: {"acknowledged": number of ids sent}, with no notice attached
+
+    Note over U,N: engram notices and the web UI only peek: they never spend a delivery
+
+    opt the agent restores through MCP itself (G6)
+        A->>M: engram_restore, then the approved retry
+        M->>D: RestoreApply. The Call carries no requester
+        D->>D: recorded as requested_by = cli, so the requester != mcp check passes
+        D->>N: a notice IS recorded
+        M-->>A: the restore result, with no notice attached
+        A->>M: next tool call
+        M-->>A: "[engram] The user restored files …" about the agent's own restore
+    end
+```
+
+**Watch out (G6).** The design says a restore the agent itself requests over MCP records no
+notice. The daemon records every restore as requested by `cli`, so it does, and the agent's next
+call tells it "The user restored files". From the probe:
+
+```text
+$ engram notices
+1 notice(s) waiting to be delivered to an agent:
+
+  9F9XEH43  just now
+    The user restored files in this repository since your last call. 1 file(s) on disk were rewritten and no longer match anything you did earlier. Re-read any file you are about to edit; do not re-apply edits from memory. Affected: src/report.ts.
+    delivered 0 of 3 time(s)
+
+A notice stops repeating once an agent acknowledges it, or after the
+last delivery. Nothing here affects your files.
+[exit 0]
+```
 
 Limits: `engram mcp` writes only JSON-RPC to stdout. The Claude Code and Cursor session adapters
 (§15) have been tested against fixtures only.
@@ -1719,8 +1979,8 @@ Limits: `engram mcp` writes only JSON-RPC to stdout. The Claude Code and Cursor 
 
 When you restore, undo or redo behind an agent's back, Engram queues a notice. It is delivered
 with the agent's next tool call, repeated up to three times until the agent acknowledges it. A
-restore the agent itself requested records none. `engram notices` looks without spending a
-delivery.
+restore the agent itself requested was meant to record none, and today records one (G6, §12).
+`engram notices` looks without spending a delivery.
 
 After the restore, undo, redo and undo in §5–§6:
 
@@ -1771,6 +2031,52 @@ last snapshot of each intent plus explicit ones (checkpoints); after that, expli
 things are never dropped: a snapshot a restore references (undo needs it), an intent's restore point, a pinned
 snapshot, and the newest snapshot. Automatic sweeping is off unless `ENGRAM_GC_INTERVAL_SECS` is
 set.
+
+The order in which one pass decides. Source: [`diagrams/retention-gc.mmd`](diagrams/retention-gc.mmd),
+drawn from `Policy::default`, `Policy::conservative` and `survey` in
+`crates/engram-store/src/retention.rs`, `gc` in `crates/engramd/src/engine.rs` and
+`Housekeeping` in `crates/engramd/src/repo.rs`. An automatic sweep uses the conservative policy
+(30 d / 90 d), never the 14 d / 30 d one above, and `--max` only logs a warning: it never drops a
+snapshot the bands would keep.
+
+```mermaid
+graph TD
+    MANUAL["engram gc, by hand<br/>--dry-run · --keep-days N · --thin-days N · --max N<br/>Policy::default(): hot 14 d, thin 30 d, max 5 000"]
+    AUTO["automatic sweep, on the repository's watch thread<br/>off by default: ENGRAM_GC_INTERVAL_SECS unset or 0<br/>when on: Policy::conservative(), hot 30 d, thin 90 d, max 20 000"]
+    SURVEY["retention::survey()<br/>every snapshot, oldest first; the first rule that matches decides"]
+    MANUAL --> SURVEY
+    AUTO --> SURVEY
+
+    subgraph never["never dropped, whatever the policy or --max"]
+        PIN{"pinned?"}
+        RREF{"a restore's target or pre-image?"}
+        IREF{"an intent.before_snapshot_id?"}
+        NEWEST{"the newest snapshot?"}
+    end
+
+    SURVEY --> PIN
+    PIN -->|"yes"| K1["kept: pinned"]
+    PIN -->|"no"| RREF
+    RREF -->|"yes"| K2["kept: referenced by a restore<br/>(undo needs it)"]
+    RREF -->|"no"| IREF
+    IREF -->|"yes"| K3["kept: an intent's restore point<br/>(restore --before needs it; no FK protects it)"]
+    IREF -->|"no"| NEWEST
+    NEWEST -->|"yes"| K4["kept: the base for the next snapshot"]
+    NEWEST -->|"no"| HOT{"younger than the hot horizon?"}
+
+    HOT -->|"yes"| K5["kept: recent"]
+    HOT -->|"no"| NAMED{"checkpoint, manual or pre_intent?"}
+    NAMED -->|"yes"| K6["kept: explicit"]
+    NAMED -->|"no"| EDGE{"in the thin band and the first or last<br/>burst snapshot of an intent?"}
+    EDGE -->|"yes"| K7["kept, counted as explicit"]
+    EDGE -->|"no"| DROP["dropped: the ref, then the snapshot row;<br/>burst.snapshot_id becomes NULL"]
+
+    DROP --> DISK["objects stay on disk until you run git gc;<br/>Engram never runs it"]
+    CAP["--max / max_snapshots: if more than this survive,<br/>a warning is logged and nothing more is dropped"]
+    SURVEY -.- CAP
+    DRY["--dry-run: the same survey, nothing deleted"]
+    SURVEY -.- DRY
+```
 
 ```text
 $ engram gc --dry-run
@@ -2019,11 +2325,13 @@ Not built: `extract`, `forget --purge`, `search`, `policy show`, `watch`, `gc --
 
 ## 18. The scratch repository script
 
-The synthetic repository used above was built with this script (`gcommit` commits with the given
-author name and email). Synthetic code, synthetic authors, `.invalid` email addresses:
+The synthetic repository used above was built with this script. `gcommit`, defined on its second
+line, stages everything and commits with the given author name, email and message. Synthetic
+code, synthetic authors, `.invalid` email addresses:
 
 ```sh
 # Builds the synthetic scratch repository. Synthetic code, synthetic authors.
+gcommit() { git add -A; git -c user.name="$1" -c user.email="$2" commit -q -m "$3"; }
 S=/tmp/engram-docs/scratch
 mkdir -p "$S/src" "$S/docs"; cd "$S" && git init -q -b main
 cat > package.json <<'EOF'

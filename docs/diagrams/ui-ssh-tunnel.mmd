@@ -1,0 +1,21 @@
+---
+title: Engram — reaching the web UI from another machine
+---
+graph LR
+    subgraph yours["the machine you sit at"]
+        BROWSER["browser<br/>http://127.0.0.1:PORT/?token=TOKEN"]
+        CLIENT["ssh -N -L PORT:127.0.0.1:PORT USER@HOST<br/>the line engram ui --print prints"]
+    end
+
+    subgraph host["the host running engramd"]
+        SSHD["sshd"]
+        UI["engramd web UI<br/>bound to 127.0.0.1:PORT only;<br/>PORT is ENGRAM_UI_PORT, or one the OS picks"]
+        CHECKS["every request: a loopback Host, a loopback Origin if one is sent,<br/>and the token: ?token= for the page, Authorization: Bearer for /api/*;<br/>a new token at each daemon start"]
+        UI --- CHECKS
+    end
+
+    BROWSER -->|"loopback on your machine"| CLIENT
+    CLIENT ==>|"one SSH connection"| SSHD
+    SSHD -->|"loopback on the host"| UI
+
+    OTHER["any other machine"] -.->|"nothing listens on a non-loopback address"| UI

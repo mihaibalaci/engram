@@ -1,7 +1,9 @@
 # Engram use cases
 
 Five situations, each with the commands to run in order. Every command here was run for the
-[user guide](USER-GUIDE.md), and the link beside it goes to the section with its real output.
+[user guide](USER-GUIDE.md), and the comment beside it names the guide section that documents it.
+Most of those sections show that exact invocation with its real output. Three show a different
+invocation of the same command, and their comments say which one.
 `<intent>` and `<snapshot>` stand for full 26-character ids; the short ids `engram list` prints are
 refused (G1, [README Known gaps](../README.md#known-gaps)).
 
@@ -48,7 +50,7 @@ were written against the version you are about to throw away.
 **Commands.**
 
 ```sh
-engram blast-radius --paths src/models.ts                              # guide §7
+engram blast-radius --paths src/models.ts       # guide §7 shows --paths src/handler.ts
 engram restore <snapshot> --dry-run --paths src/models.ts --paths docs/api.md   # guide §5
 ```
 
@@ -108,7 +110,7 @@ and that one person mostly wrote.
 
 ```sh
 engram health --limit 10                                          # guide §9
-engram health --hotspots --lens churn --window 30 --limit 10      # guide §9
+engram health --hotspots --lens churn --window 30 --limit 10      # guide §9 shows --lens churn --window 30
 engram health --ownership                                         # guide §9
 engram blast-radius --paths src/handler.ts                        # guide §7
 ```
@@ -138,7 +140,7 @@ together but that no import statement connects.
 
 ```sh
 engram architecture coupling                                      # guide §8
-engram architecture coupling --format mermaid                     # guide §8
+engram architecture coupling --format mermaid                     # guide §8 shows it without --format
 engram blast-radius --paths src/handler.ts                        # guide §7
 ```
 

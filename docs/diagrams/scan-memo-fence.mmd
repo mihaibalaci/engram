@@ -1,0 +1,32 @@
+---
+title: Engram — the scan memo after a scanner upgrade, and the fence on the full pass
+---
+sequenceDiagram
+    participant H as watch thread: Housekeeping::tick
+    participant P as engram-scan thread: imports::spawn_full_scan
+    participant S as file_import_scan + meta.derive_seq
+    participant B as watch thread: capture_burst
+
+    Note over S: memo key = (blob_sha, scanner). After an upgrade, every row with<br/>scanner #lt; SCANNER_VERSION is stale. Migration 0005 back-filled scanner = 0
+    H->>P: first tick with a snapshot: spawn the one full pass for this repository in this process
+    Note over H: the tick's cost is a thread spawn, so bursts keep closing
+    P->>S: begin_pass(): pass_seq = next derive_seq, taken before anything is read
+    P->>S: resolve the newest snapshot tree
+    loop every source file in that tree
+        P->>S: scan_state(path)
+        alt blob_sha and scanner both match (is_fresh)
+            P->>P: unchanged, skipped
+        else stale or never scanned
+            P->>P: read the blob and derive its edges, holding no store lock
+        end
+    end
+
+    B->>S: a burst rewrote path X during the pass: replace_for_file,<br/>unconditional, derived_seq = next, so newer than pass_seq
+    P->>S: replace_for_file_if_older(X, pass_seq)
+    S-->>P: X's derived_seq ≥ pass_seq: declined, writes_declined + 1
+    P->>S: every other path: written, derived_seq = next
+    Note over B,S: a burst that writes X after the pass did also wins: its write is unconditional
+
+    P->>S: prune: re-read the newest snapshot. For each scanned path no longer in it,<br/>forget_file_if_not_newer than pass_seq, or than the pass's own write of that path
+    P->>P: log "scanned imports": files, edges, unchanged, writes_declined, prunes_skipped
+    Note over P,S: while the pass runs, views report scan_in_progress and<br/>scan_stale_files (rows with scanner #lt; SCANNER_VERSION)

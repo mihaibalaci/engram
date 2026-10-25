@@ -1,0 +1,40 @@
+---
+title: Engram — telling an agent the tree moved, over MCP
+---
+sequenceDiagram
+    participant A as agent
+    participant M as engram mcp (stdio)
+    participant D as engramd
+    participant N as agent_notice
+    actor U as You (CLI or web UI)
+
+    A->>M: engram_intent_begin, then edits and other tool calls
+    U->>D: engram restore, undo or redo, or the web UI's restore, undo, redo
+    D->>D: apply it (recorded with requested_by = cli)
+    D->>N: record a notice: kind restore, undo or redo, message, up to 50 paths named
+
+    loop each later successful tool call, except engram_ack_notices and engram_restore
+        A->>M: tools/call
+        M->>D: the tool's own Call
+        M->>D: NoticeList, consume = true
+        D->>N: pending(): unacknowledged and delivered fewer than 3 times.<br/>Count this delivery, retire any that reached 3
+        D-->>M: notices
+        M-->>A: result, with "[engram] The user restored files …" first in the text
+    end
+
+    A->>M: engram_ack_notices(ids)
+    M->>D: NoticeAck
+    D->>N: acknowledged_at = now, unknown ids ignored
+    M-->>A: {"acknowledged": number of ids sent}, with no notice attached
+
+    Note over U,N: engram notices and the web UI only peek: they never spend a delivery
+
+    opt the agent restores through MCP itself (G6)
+        A->>M: engram_restore, then the approved retry
+        M->>D: RestoreApply. The Call carries no requester
+        D->>D: recorded as requested_by = cli, so the requester != mcp check passes
+        D->>N: a notice IS recorded
+        M-->>A: the restore result, with no notice attached
+        A->>M: next tool call
+        M-->>A: "[engram] The user restored files …" about the agent's own restore
+    end

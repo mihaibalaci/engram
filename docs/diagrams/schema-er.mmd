@@ -40,7 +40,7 @@ erDiagram
         TEXT id PK
         TEXT repo_id FK
         TEXT title
-        TEXT attribution
+        TEXT source
         INTEGER confidence
         TEXT before_snapshot_id "restore --before resolves this"
     }
@@ -52,7 +52,8 @@ erDiagram
         TEXT ref_name "refs/engram/snapshot/ULID"
         TEXT kind
         TEXT fidelity
-        INTEGER pinned
+        TEXT retention_class "hot, thin, cold, pinned"
+        INTEGER pinned_at
     }
     snapshot_omission {
         TEXT snapshot_id PK, FK
@@ -66,19 +67,20 @@ erDiagram
         TEXT snapshot_id FK
         TEXT before_snapshot_id FK
         TEXT continues_burst_id FK
+        TEXT attribution
         TEXT close_reason
     }
     file_change {
         TEXT burst_id PK, FK
         TEXT path PK
         TEXT repo_id FK
-        TEXT change
+        TEXT change_kind
         TEXT origin "editor_save vs fs_write"
     }
     journal {
         INTEGER seq PK
         TEXT repo_id FK
-        TEXT event
+        TEXT op
     }
     restore {
         TEXT id PK
@@ -87,7 +89,7 @@ erDiagram
         TEXT pre_restore_snapshot_id FK "NOT NULL: restores are always undoable"
         TEXT undoes_restore_id FK "what makes redo possible"
         TEXT state
-        TEXT requester "cli, extension, hook, mcp"
+        TEXT requested_by "cli, extension, mcp, hook"
     }
     restore_op {
         TEXT restore_id PK, FK

@@ -1,0 +1,39 @@
+---
+title: Engram — what one GC pass keeps and drops
+---
+graph TD
+    MANUAL["engram gc, by hand<br/>--dry-run · --keep-days N · --thin-days N · --max N<br/>Policy::default(): hot 14 d, thin 30 d, max 5 000"]
+    AUTO["automatic sweep, on the repository's watch thread<br/>off by default: ENGRAM_GC_INTERVAL_SECS unset or 0<br/>when on: Policy::conservative(), hot 30 d, thin 90 d, max 20 000"]
+    SURVEY["retention::survey()<br/>every snapshot, oldest first; the first rule that matches decides"]
+    MANUAL --> SURVEY
+    AUTO --> SURVEY
+
+    subgraph never["never dropped, whatever the policy or --max"]
+        PIN{"pinned?"}
+        RREF{"a restore's target or pre-image?"}
+        IREF{"an intent.before_snapshot_id?"}
+        NEWEST{"the newest snapshot?"}
+    end
+
+    SURVEY --> PIN
+    PIN -->|"yes"| K1["kept: pinned"]
+    PIN -->|"no"| RREF
+    RREF -->|"yes"| K2["kept: referenced by a restore<br/>(undo needs it)"]
+    RREF -->|"no"| IREF
+    IREF -->|"yes"| K3["kept: an intent's restore point<br/>(restore --before needs it; no FK protects it)"]
+    IREF -->|"no"| NEWEST
+    NEWEST -->|"yes"| K4["kept: the base for the next snapshot"]
+    NEWEST -->|"no"| HOT{"younger than the hot horizon?"}
+
+    HOT -->|"yes"| K5["kept: recent"]
+    HOT -->|"no"| NAMED{"checkpoint, manual or pre_intent?"}
+    NAMED -->|"yes"| K6["kept: explicit"]
+    NAMED -->|"no"| EDGE{"in the thin band and the first or last<br/>burst snapshot of an intent?"}
+    EDGE -->|"yes"| K7["kept, counted as explicit"]
+    EDGE -->|"no"| DROP["dropped: the ref, then the snapshot row;<br/>burst.snapshot_id becomes NULL"]
+
+    DROP --> DISK["objects stay on disk until you run git gc;<br/>Engram never runs it"]
+    CAP["--max / max_snapshots: if more than this survive,<br/>a warning is logged and nothing more is dropped"]
+    SURVEY -.- CAP
+    DRY["--dry-run: the same survey, nothing deleted"]
+    SURVEY -.- DRY

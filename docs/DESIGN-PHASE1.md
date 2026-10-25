@@ -225,6 +225,12 @@ This heading said "at version 4" until migration 0005. The diagram was updated i
 changed from version 4 is `file_import_scan.scanner`, `file_import_scan.derived_seq`, and the
 `derive_seq` key in `meta`.
 
+*Correction:* checked column by column against `schema/0001_init.sql` later, five attribute names
+in the diagram were not the columns' names, and they were renamed in place: `intent.attribution`
+is `intent.source` (attribution is a `burst` column, now shown there), `snapshot.pinned` is
+`pinned_at` beside `retention_class`, `file_change.change` is `change_kind`, `journal.event` is
+`op`, and `restore.requester` is `requested_by`.
+
 ```mermaid
 erDiagram
     repo ||--o{ intent : "repo_id"
@@ -265,7 +271,7 @@ erDiagram
         TEXT id PK
         TEXT repo_id FK
         TEXT title
-        TEXT attribution
+        TEXT source
         INTEGER confidence
         TEXT before_snapshot_id "restore --before resolves this"
     }
@@ -277,7 +283,8 @@ erDiagram
         TEXT ref_name "refs/engram/snapshot/ULID"
         TEXT kind
         TEXT fidelity
-        INTEGER pinned
+        TEXT retention_class "hot, thin, cold, pinned"
+        INTEGER pinned_at
     }
     snapshot_omission {
         TEXT snapshot_id PK, FK
@@ -291,19 +298,20 @@ erDiagram
         TEXT snapshot_id FK
         TEXT before_snapshot_id FK
         TEXT continues_burst_id FK
+        TEXT attribution
         TEXT close_reason
     }
     file_change {
         TEXT burst_id PK, FK
         TEXT path PK
         TEXT repo_id FK
-        TEXT change
+        TEXT change_kind
         TEXT origin "editor_save vs fs_write"
     }
     journal {
         INTEGER seq PK
         TEXT repo_id FK
-        TEXT event
+        TEXT op
     }
     restore {
         TEXT id PK
@@ -312,7 +320,7 @@ erDiagram
         TEXT pre_restore_snapshot_id FK "NOT NULL: restores are always undoable"
         TEXT undoes_restore_id FK "what makes redo possible"
         TEXT state
-        TEXT requester "cli, extension, hook, mcp"
+        TEXT requested_by "cli, extension, mcp, hook"
     }
     restore_op {
         TEXT restore_id PK, FK
@@ -1074,6 +1082,18 @@ call**. So:
   agents to ignore the field.
 - A notice names the affected paths, capped at 50. "Something changed" is not actionable.
 
+*Correction (G6):* the `mcp` exclusion is written and never reached. `apply_to_tree` skips the
+notice when `requester == Mcp` (`crates/engramd/src/engine.rs:1939`), but `Call::RestoreApply`
+carries no requester, and `restore_apply`, `undo` and `redo` all pass `RestoreRequester::Cli`
+(`engine.rs:1782`, `:1824`, `:1872`). An `engram_restore` the agent requests, and the human
+approves, is therefore recorded as `requested_by = 'cli'` and does record a notice, which the
+agent's next tool call delivers as "The user restored files in this repository since your last
+call". Run on the synthetic scratch repository while the diagrams were checked: the approved
+`engram_restore` returned no notice, `engram notices` then listed one, the next
+`engram_list_intents` carried it, and the `restore` row read `cli|applied|1`. Nothing in the code
+records `extension` or `hook` either, since no such client exists. Source of the diagram in
+[`USER-GUIDE.md`](USER-GUIDE.md) §12: [`diagrams/mcp-notice-loop.mmd`](diagrams/mcp-notice-loop.mmd).
+
 What this does **not** solve: conversation state. Claude Code's `/rewind`, Cursor's checkpoints and
 Copilot CLI's `/undo` all roll back chat history alongside files, and Engram cannot reach inside an
 agent host to do that. Telling the agent is strictly weaker than rewinding it, and that remains a
@@ -1565,6 +1585,15 @@ it. 1C6CBEF9 is the intent's `pre_intent` snapshot, so the command had quietly b
 `restore --before <intent>`. Found while writing the user guide, after the review of `801bc5f`, and
 listed in README's Known gaps.
 
+*Correction (G5):* "only the paths the intent touched" has one exception, for `restore <intent>`
+without `--before`. When the intent recorded no paths, `effective_filter` returns the whole
+worktree (`crates/engramd/src/engine.rs:1364-1374`); with `--before` the scope is empty and nothing
+is restored. Run on the synthetic scratch repository while the diagrams were checked: an intent
+begun and closed over MCP with no edits in between, then `LATER.txt` written by hand.
+`restore --before <intent> --dry-run` printed "Nothing to restore", and `restore <intent> --dry-run`
+planned `1 delete` for `LATER.txt`, a file the intent never saw. The diagram's `restore <intent>`
+box was updated in place to say so.
+
 Source: [`diagrams/restore-decision.mmd`](diagrams/restore-decision.mmd).
 
 ```mermaid
@@ -1572,7 +1601,7 @@ graph TD
     START{"What do you want back?"}
 
     START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
-    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
+    START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it;<br/>an intent with no recorded paths:<br/>the whole worktree (G5)"]
     START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
     START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
     UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
@@ -1815,6 +1844,59 @@ unstated key source. The caches and the warm-up were deleted rather than patched
 nothing is cached is behavioural: no endpoint gets faster over three repeated requests (Measured,
 below).
 
+How one request runs, from the command or the tab to the answer. Source:
+[`diagrams/view-request-sequence.mmd`](diagrams/view-request-sequence.mmd), drawn from
+`crates/engramd/src/server.rs` and `http.rs` (a thread per connection, the GET routes),
+`engine.rs` (`dispatch`), `views/mod.rs` (`base`, `tree_source`), `views/derive.rs` (the four
+constants and `read_texts`), `views/health.rs` with `crates/engram-git/src/history.rs` (the
+history walk and its 2 000-commit cap) and `crates/engramd/src/repo.rs` (what the watch thread
+runs, which is none of this).
+
+```mermaid
+sequenceDiagram
+    actor U as You
+    participant C as engram CLI or web UI tab
+    participant T as engramd connection thread
+    participant V as engramd::views
+    participant S as engram-store (SQLite)
+    participant G as git object database
+    participant B as watch thread (closes bursts)
+
+    alt CLI
+        U->>C: engram architecture, health or graph
+        C->>T: JSON-RPC Call over the Unix socket, one thread per connection
+    else web UI
+        U->>C: open the tab, or press Refresh
+        C->>T: HTTP GET /api/arch/*, /api/health or /api/graph on 127.0.0.1, one thread per connection
+    end
+    T->>V: Engine::dispatch(Call)
+    V->>S: newest snapshot row, scan rows, stale-scan count
+    alt no snapshot captured yet
+        V-->>C: refused: run engram checkpoint
+    end
+    V->>G: list the newest snapshot tree, never the working tree
+    opt health --hotspots, --ownership, --trend
+        V->>G: first-parent git log walk over --window days (default 90), at most 2 000 commits, cap_hit when reached
+    end
+    opt architecture symbols, health --dead-code, graph --level symbol
+        V->>G: derive::read_texts, budget checked before every read
+        Note over V,G: SYMBOL_FILES_PER_REQUEST = 1 000 files (symbols, graph symbol level)<br/>DEADCODE_FILES_PER_REQUEST = 500, or the row limit when smaller<br/>DERIVE_BUDGET_MS = 1 200 ms wall clock<br/>MAX_BLOB_BYTES = 1 MiB, a larger blob is not read and counts as over budget
+    end
+    V->>V: views::ledger: Derivation settles complete or incomplete
+    V-->>T: answer + Derivation + honesty notes + coverage
+    T-->>C: one response, rendered by either surface
+    C-->>U: measured, absent with a reason (—), or INCOMPLETE as a lower bound
+
+    Note over V,G: computed inside this request: no cache, no derived table, no warm-up
+    Note over B: nothing above runs on the watch thread that closes bursts
+```
+
+The diagram is the intended design. The review of `801bc5f` found places where the code does not
+yet match it (H1, H2, M1–M6): mostly answers that publish unmeasured or truncated data as measured,
+request parameters that are accepted and then ignored (M4), and an empty communities diagram in
+DOT and Mermaid (M5). They are listed in
+[README, Known gaps in the views](../README.md#known-gaps-in-the-views-review-of-801bc5f).
+
 ### Recorded decision: the derivation ledger
 
 Every number a view publishes is meant to be either measured or absent with a reason. A response
@@ -1823,6 +1905,52 @@ build time, `complete`) and notes that each name a subject, what it was derived 
 cannot see. `views::ledger::publishable` is the single gate: an incomplete derivation drops the
 value and names the budget, and a missing value with a complete derivation becomes an absence with
 a reason. Renderers print `—` for a value the response marks absent.
+
+The three states and how each reaches the screen. Source:
+[`diagrams/derivation-ledger-states.mmd`](diagrams/derivation-ledger-states.mmd), drawn from
+`views/ledger.rs` (`Derivation`, `settle`, `Absence`, `publishable`, `MAX_NAMED_UNREADABLE`),
+`views/derive.rs` (`read_texts`) and the renderers, `derivation`, `emptiness` and `cell` in
+`crates/engram-cli/src/render.rs` and `vEmptiness` in `crates/engramd/ui/common.js`. In the code
+`publishable` itself is called for the hotspot composite (`views/health.rs`); the symbol index,
+dead code and the graph's symbol level carry the `Derivation` and add a budget note instead
+(`views/architecture.rs`, `views/graph.rs`, `views/health.rs`, and `tier_for` in
+`crates/engram-graph/src/entrypoints.rs` for the `Unclassified` row).
+
+```mermaid
+graph TD
+    REQ["one view request"]
+    NEED{"does the answer need file content?"}
+    REQ --> NEED
+
+    NEED -->|"no: index rows, the tree listing, git history"| NOREAD["no blob is read<br/>Derivation::nothing(): 0 of 0 needed, complete;<br/>graph repo, module and file levels carry no ledger at all"]
+    NEED -->|"yes: architecture symbols,<br/>health --dead-code, graph --level symbol"| READ["derive::read_texts under the budget<br/>files_needed is set before the first read"]
+
+    READ --> SETTLE{"Derivation::settle():<br/>files_over_budget = 0 and files_unreadable = 0?"}
+    SETTLE -->|"yes"| COMPLETE["complete = true"]
+    SETTLE -->|"no"| INCOMPLETE["complete = false<br/>over-budget count, the budget by value,<br/>up to 20 unreadable paths named"]
+
+    NOREAD --> VALUE{"did the analysis produce this value?"}
+    COMPLETE --> VALUE
+    VALUE -->|"yes"| MEASURED["MEASURED<br/>the number is printed;<br/>an empty list reads 'No … This answer read<br/>everything it needed, so that is a measurement.'"]
+    VALUE -->|"no"| NODATA["EXPLICITLY ABSENT: Absence::NoData(reason)<br/>— in the cell, never 0, with the reason beside it<br/>(no git history, a language with no scanner, …)"]
+
+    INCOMPLETE --> PARTIAL["INCOMPLETE: what was read is published as a lower bound<br/>architecture symbols: declarations of the files read, and a next cursor;<br/>graph --level symbol: nodes from the files read;<br/>health --dead-code: a file not read is Unclassified,<br/>'this request did not read the file; re-run to classify it'"]
+    PARTIAL --> SHOWN["each adds a budget note;<br/>'INCOMPLETE, so every count above is a lower bound';<br/>an empty list reads '… that is not a finding'"]
+
+    GATE["views::ledger::publishable(value, ledger, reason)<br/>the gate: there is no Ok(None) outcome.<br/>Called only for the hotspot composite, whose ledger is always complete"]
+    NOTDERIVED["design only (G7): an incomplete ledger turns the value<br/>into Absence::NotDerived and drops it.<br/>No production path reaches this"]
+    GATE -.- VALUE
+    GATE -.- NOTDERIVED
+```
+
+The diagram is the intended design, and the review of `801bc5f` found cases where the code does
+not yet match it: the eight paths below, also listed in
+[README, Known gaps in the views](../README.md#known-gaps-in-the-views-review-of-801bc5f). One more
+departure was found in the review of this diagram (G7, in
+[README, Known gaps](../README.md#known-gaps)): no response ever carries `Absence::NotDerived`.
+The only production call to `publishable` passes the hotspot ledger, which is always complete, so
+the "drop the value" arm of the gate is reached only by its unit tests. The blob-reading surfaces
+publish the files they read as a lower bound instead, which is what the INCOMPLETE box draws.
 
 **The gate holds where it is used. Eight paths do not go through it**, and on each of them a view
 publishes something the ledger never saw (README, Known gaps in the views):
@@ -1871,8 +1999,53 @@ pass took before reading. Measured live on a 20 522-file corpus, release build: 
 `writes_declined=30`, one per file a burst had rewritten during the pass, and `scan_stale_files`
 settled to 0. `prunes_skipped` was never seen non-zero on a running daemon; the
 delete-then-recreate race it counts is covered by
-`imports::tests::the_full_prune_fences_a_path_it_wrote_on_its_own_write` only. While the pass runs,
-views report `scan_stale_files` and `scan_in_progress`.
+`imports::tests::the_full_prune_fences_a_path_it_wrote_on_its_own_write` only. The count also
+overstates the fence (N7): `forget_file_if_not_newer` returns `false` when there is no row at all
+(`crates/engram-store/src/imports.rs:281`), and the pass counts that as a skipped prune
+(`crates/engramd/src/imports.rs:311`). While the pass runs, views report `scan_stale_files` and
+`scan_in_progress`.
+
+The pass and a burst writing the same path, in order. Source:
+[`diagrams/scan-memo-fence.mmd`](diagrams/scan-memo-fence.mmd), drawn from
+`crates/engramd/src/imports.rs` (`is_fresh`, `ScanMode`, `scan_tree`, `prune_fence`,
+`spawn_full_scan`, `full_scan`), `crates/engram-store/src/imports.rs` (`replace_for_file`,
+`replace_for_file_if_older`, `forget_file_if_not_newer`, `stale_scans`),
+`crates/engramd/src/repo.rs` (`Housekeeping::tick`, `capture_burst`) and
+`schema/0005_scan_version.sql`. A row a burst writes after the pass took `pass_seq` wins either
+way: written before the pass reaches that path, it makes the pass decline; written after, it
+overwrites the pass's row unconditionally.
+
+```mermaid
+sequenceDiagram
+    participant H as watch thread: Housekeeping::tick
+    participant P as engram-scan thread: imports::spawn_full_scan
+    participant S as file_import_scan + meta.derive_seq
+    participant B as watch thread: capture_burst
+
+    Note over S: memo key = (blob_sha, scanner). After an upgrade, every row with<br/>scanner #lt; SCANNER_VERSION is stale. Migration 0005 back-filled scanner = 0
+    H->>P: first tick with a snapshot: spawn the one full pass for this repository in this process
+    Note over H: the tick's cost is a thread spawn, so bursts keep closing
+    P->>S: begin_pass(): pass_seq = next derive_seq, taken before anything is read
+    P->>S: resolve the newest snapshot tree
+    loop every source file in that tree
+        P->>S: scan_state(path)
+        alt blob_sha and scanner both match (is_fresh)
+            P->>P: unchanged, skipped
+        else stale or never scanned
+            P->>P: read the blob and derive its edges, holding no store lock
+        end
+    end
+
+    B->>S: a burst rewrote path X during the pass: replace_for_file,<br/>unconditional, derived_seq = next, so newer than pass_seq
+    P->>S: replace_for_file_if_older(X, pass_seq)
+    S-->>P: X's derived_seq ≥ pass_seq: declined, writes_declined + 1
+    P->>S: every other path: written, derived_seq = next
+    Note over B,S: a burst that writes X after the pass did also wins: its write is unconditional
+
+    P->>S: prune: re-read the newest snapshot. For each scanned path no longer in it,<br/>forget_file_if_not_newer than pass_seq, or than the pass's own write of that path
+    P->>P: log "scanned imports": files, edges, unchanged, writes_declined, prunes_skipped
+    Note over P,S: while the pass runs, views report scan_in_progress and<br/>scan_stale_files (rows with scanner #lt; SCANNER_VERSION)
+```
 
 The burst path is not untouched (L3). `replace_for_file` now allocates a `derived_seq` (an upsert
 and a select on `meta`) per rescanned file inside its transaction, and the full pass and view SQL

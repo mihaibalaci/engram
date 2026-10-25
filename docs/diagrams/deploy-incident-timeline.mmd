@@ -1,0 +1,8 @@
+---
+title: Engram — case study 7, four daemon lifecycle bugs on a remote test host (commit b189137)
+---
+timeline
+    Installed on a remote test host : the test suite could not reach any of what follows
+    Within minutes, four bugs (the record gives no order) : engram stop reported success while the daemon kept running, leaving four orphaned daemons in one run : a daemon whose socket file had been removed kept running, unreachable : a cleanup command that deleted the lock file produced two live daemons, each certain it was the only writer : an idle daemon never exited
+    The fix : all four go through the lifecycle Sentinel, which re-checks that the socket and lock paths still resolve to this process's own inodes, and the idle timeout of an unattached daemon : losing a resource exits without deleting whatever now sits at that path : a fifth fix, engram init waits, bounded, for the watcher before it prints Watching
+    What is guaranteed now : one writer per index, checked by identity rather than existence : engram stop stops the daemon

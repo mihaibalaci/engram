@@ -725,7 +725,10 @@ yet a fact.
   rejected** rather than overlooked: revision 2026-07-28 has no such mechanism and the server
   advertises `tools.listChanged: false`, so the agent's next tool call is the only channel that
   exists. A restore the agent itself requested over MCP records no notice, because that caller
-  already received the result synchronously.
+  already received the result synchronously. *Correction (G6):* that is the design, and the code
+  does not do it. The daemon records every restore as requested by `cli`, so an `engram_restore`
+  the agent made does queue a notice, delivered on its next call as news of a restore by "the
+  user" ([DESIGN-PHASE1 §9](docs/DESIGN-PHASE1.md#telling-an-agent-the-tree-moved-under-it)).
 
   Still open: the same problem for *conversation* state, which Engram cannot reach at all —
   the agent's own history lives inside the host, and every in-agent checkpointer rewinds it

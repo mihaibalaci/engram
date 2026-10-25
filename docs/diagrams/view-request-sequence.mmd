@@ -1,0 +1,39 @@
+---
+title: Engram — how one Architecture, Code Health or Knowledge Graph request runs
+---
+sequenceDiagram
+    actor U as You
+    participant C as engram CLI or web UI tab
+    participant T as engramd connection thread
+    participant V as engramd::views
+    participant S as engram-store (SQLite)
+    participant G as git object database
+    participant B as watch thread (closes bursts)
+
+    alt CLI
+        U->>C: engram architecture, health or graph
+        C->>T: JSON-RPC Call over the Unix socket, one thread per connection
+    else web UI
+        U->>C: open the tab, or press Refresh
+        C->>T: HTTP GET /api/arch/*, /api/health or /api/graph on 127.0.0.1, one thread per connection
+    end
+    T->>V: Engine::dispatch(Call)
+    V->>S: newest snapshot row, scan rows, stale-scan count
+    alt no snapshot captured yet
+        V-->>C: refused: run engram checkpoint
+    end
+    V->>G: list the newest snapshot tree, never the working tree
+    opt health --hotspots, --ownership, --trend
+        V->>G: first-parent git log walk over --window days (default 90), at most 2 000 commits, cap_hit when reached
+    end
+    opt architecture symbols, health --dead-code, graph --level symbol
+        V->>G: derive::read_texts, budget checked before every read
+        Note over V,G: SYMBOL_FILES_PER_REQUEST = 1 000 files (symbols, graph symbol level)<br/>DEADCODE_FILES_PER_REQUEST = 500, or the row limit when smaller<br/>DERIVE_BUDGET_MS = 1 200 ms wall clock<br/>MAX_BLOB_BYTES = 1 MiB, a larger blob is not read and counts as over budget
+    end
+    V->>V: views::ledger: Derivation settles complete or incomplete
+    V-->>T: answer + Derivation + honesty notes + coverage
+    T-->>C: one response, rendered by either surface
+    C-->>U: measured, absent with a reason (—), or INCOMPLETE as a lower bound
+
+    Note over V,G: computed inside this request: no cache, no derived table, no warm-up
+    Note over B: nothing above runs on the watch thread that closes bursts
