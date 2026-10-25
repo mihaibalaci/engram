@@ -24,6 +24,7 @@ mod engine;
 mod http;
 mod imports;
 mod lifecycle;
+mod peer;
 mod private_fs;
 mod repo;
 mod server;

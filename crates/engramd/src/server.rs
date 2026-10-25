@@ -12,7 +12,7 @@ use engram_store::Store;
 
 use crate::engine::Engine;
 use crate::lifecycle::{self, Sentinel, StopReason};
-use crate::{http, private_fs};
+use crate::{http, peer, private_fs};
 
 /// UI port, or 0 to let the OS pick a free one.
 fn ui_port() -> u16 {
@@ -87,9 +87,25 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
     let mut connections: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let mut reason = StopReason::Requested;
 
+    let own_euid = peer::own_euid();
+
     while !engine.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // Before a byte is read and before a thread exists for it (R-FX-2.5). Dropping
+                // the stream closes it with no reply: another user learns nothing from us.
+                if let peer::PeerDecision::Reject { uid, pid, reason } =
+                    peer::decide(own_euid, peer::peer_cred(&stream))
+                {
+                    tracing::warn!(
+                        peer_uid = ?uid,
+                        peer_pid = ?pid,
+                        reason,
+                        "refused a socket connection from another user"
+                    );
+                    drop(stream);
+                    continue;
+                }
                 // Blocking again for the connection itself: a request handler should wait on its
                 // peer, and only the accept loop needs to stay responsive to shutdown.
                 stream.set_nonblocking(false)?;
