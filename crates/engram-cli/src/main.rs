@@ -14,9 +14,6 @@
 #![forbid(unsafe_code)]
 
 mod client;
-// The unit and plist renderers land before the installer that writes them (plan item 5), so
-// nothing in the binary calls them yet; their tests are what uses them.
-#[allow(dead_code)]
 mod install;
 mod mcp_backend;
 mod private_fs;
@@ -222,6 +219,55 @@ enum Command {
     /// Stop the daemon.
     Stop,
 
+    /// Install engram on this machine: `local`, `client` (local plus metadata sync to a
+    /// central server) or `server` (hands over to `engram-server install`).
+    ///
+    /// Plans first and prints the plan with --dry-run; a re-run with the same flags changes
+    /// nothing. Never touches the index, `refs/engram/*`, backups or `daemon.lock`.
+    Install {
+        /// `local`, `client` or `server`. `server` must come right after `install`, so the
+        /// server installer's flags are passed on untouched.
+        #[arg(long, value_parser = ["local", "client", "server"])]
+        mode: String,
+        /// Where engram and engramd go. Default /usr/local/bin as root, else ~/.local/bin.
+        #[arg(long)]
+        prefix: Option<std::path::PathBuf>,
+        /// The daemon's state directory. Default ENGRAM_STATE_DIR, else the platform default.
+        #[arg(long)]
+        state_dir: Option<std::path::PathBuf>,
+        /// Run engramd under systemd or launchd (the default when one is present).
+        #[arg(long, conflicts_with = "no_service")]
+        service: bool,
+        /// Keep the model where engram starts engramd when needed.
+        #[arg(long)]
+        no_service: bool,
+        /// Client mode: the central server, e.g. https://engram.example.com.
+        #[arg(long)]
+        server_url: Option<String>,
+        /// Client mode: how this machine appears in the server's device list.
+        #[arg(long)]
+        device_name: Option<String>,
+        /// Client mode: a PEM file whose certificates become the only trusted roots.
+        #[arg(long)]
+        ca_bundle: Option<String>,
+        /// Client mode: attach this repository and opt it in to sync. Repeatable; nothing is
+        /// opted in unless named.
+        #[arg(long)]
+        enroll: Vec<std::path::PathBuf>,
+        /// Client mode: enrolled repositories do not send prompt text.
+        #[arg(long)]
+        no_prompts: bool,
+        /// Client mode: print the login URL and code instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Do not ask before applying the plan.
+        #[arg(long)]
+        yes: bool,
+        /// Print the plan and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Sign this machine in to a central Engram server and switch it to client mode.
     ///
     /// Device login: the server shows a code to approve in the browser, signed in with your
@@ -403,6 +449,15 @@ fn invocation(command: &str, flags: &[(&str, Option<String>)]) -> String {
 }
 
 fn main() -> std::process::ExitCode {
+    // `engram install --mode server …` becomes `engram-server install …` before this binary
+    // parses anything, so the server installer's flags reach it unchanged (design §10.1).
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(rest) = install::server_delegation(&args) {
+        let e = install::exec_server_installer(rest);
+        eprintln!("engram: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+
     let cli = Cli::parse();
 
     // `engram mcp` speaks a different protocol on stdio and must not print anything else, so it
@@ -454,9 +509,65 @@ fn stop(cli: &Cli) -> Result<(), ClientError> {
     Ok(())
 }
 
+/// `engram install --mode local|client`. Runs before any daemon connection: the plan decides
+/// whether a daemon is needed at all.
+fn install_command(command: &Command) -> Result<(), ClientError> {
+    let Command::Install {
+        mode,
+        prefix,
+        state_dir,
+        service,
+        no_service,
+        server_url,
+        device_name,
+        ca_bundle,
+        enroll,
+        no_prompts,
+        no_browser,
+        yes,
+        dry_run,
+    } = command
+    else {
+        unreachable!("only called for install");
+    };
+    let mode = match mode.as_str() {
+        "local" => install::Mode::Local,
+        "client" => install::Mode::Client,
+        _ => {
+            return Err(ClientError::Config(
+                "--mode server must come right after `engram install` (engram install --mode \
+                 server ...), so its flags reach engram-server install"
+                    .into(),
+            ));
+        }
+    };
+    let opts = install::Options {
+        mode,
+        prefix: prefix.clone(),
+        state_dir: state_dir.clone(),
+        service: if *service {
+            Some(true)
+        } else if *no_service {
+            Some(false)
+        } else {
+            None
+        },
+        server_url: server_url.clone(),
+        device_name: device_name.clone(),
+        ca_bundle: ca_bundle.clone(),
+        enroll: enroll.clone(),
+        no_prompts: *no_prompts,
+        no_browser: *no_browser,
+    };
+    install::run(opts, *yes, *dry_run)
+}
+
 fn run(cli: &Cli) -> Result<(), ClientError> {
     if matches!(cli.command, Command::Stop) {
         return stop(cli);
+    }
+    if matches!(cli.command, Command::Install { .. }) {
+        return install_command(&cli.command);
     }
     let mut c = Client::connect()?;
     let repo = cli.repo.clone();
@@ -1039,7 +1150,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
             ca_bundle,
             no_browser,
         } => login(
-            cli,
+            cli.json,
             &mut c,
             url,
             device_name.clone(),
@@ -1136,7 +1247,9 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                 }
             }
         }
-        Command::Stop | Command::Mcp => unreachable!("handled before connecting"),
+        Command::Stop | Command::Mcp | Command::Install { .. } => {
+            unreachable!("handled before connecting")
+        }
     }
     Ok(())
 }
@@ -1148,7 +1261,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
 /// after a second check that needs no network code: an `http://`/`https://` prefix and no byte
 /// outside `0x21..=0x7e`.
 fn login(
-    cli: &Cli,
+    json: bool,
     c: &mut Client,
     url: &str,
     device_name: Option<String>,
@@ -1167,8 +1280,8 @@ fn login(
         .verification_uri_complete
         .clone()
         .unwrap_or_else(|| info.verification_uri.clone());
-    if cli.json {
-        emit(cli, &r, |_| {});
+    if json {
+        emit_as(json, &r, |_| {});
     } else {
         println!("To sign this device in to {}, open", info.server_url);
         println!();
@@ -1177,10 +1290,10 @@ fn login(
         println!("and enter the code   {}", info.user_code);
         println!();
     }
-    if !no_browser && has_display() && safe_to_open(&open) && open_browser(&open) && !cli.json {
+    if !no_browser && has_display() && safe_to_open(&open) && open_browser(&open) && !json {
         println!("(Opened it in your browser.)");
     }
-    if !cli.json {
+    if !json {
         println!("Waiting for approval…");
     }
     let started = std::time::Instant::now();
@@ -1214,7 +1327,7 @@ fn login(
                 ));
             }
             "approved" => {
-                emit(cli, &r, |_| {
+                emit_as(json, &r, |_| {
                     println!();
                     println!(
                         "Signed in as {} on {}. If that is not you, run 'engram logout' now.",
@@ -1254,7 +1367,11 @@ fn has_display() -> bool {
 
 /// Print either JSON or the human rendering.
 fn emit(cli: &Cli, response: &Response, human: impl FnOnce(&Response)) {
-    if cli.json {
+    emit_as(cli.json, response, human);
+}
+
+fn emit_as(json: bool, response: &Response, human: impl FnOnce(&Response)) {
+    if json {
         println!(
             "{}",
             serde_json::to_string_pretty(response)

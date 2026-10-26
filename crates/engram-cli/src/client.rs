@@ -38,16 +38,24 @@ impl Client {
     /// machine would run outside the unit, with this shell's environment instead of the unit's,
     /// so it could idle out or point at the wrong state directory (R-FX-3.2, design §2.3).
     pub fn connect() -> Result<Self, ClientError> {
-        let socket = socket_path()?;
+        Self::connect_in(&state_dir()?, &daemon_binary()?)
+    }
+
+    /// [`Client::connect`] for an explicit state directory, forking `daemon` if nothing is
+    /// listening and no service is set up.
+    ///
+    /// The installer uses it: its `--state-dir` and the `engramd` it just installed are what a
+    /// started daemon must use, not this process's environment or the unpacked copy it runs from.
+    pub fn connect_in(state: &Path, daemon: &Path) -> Result<Self, ClientError> {
+        let socket = state.join(engram_rpc::SOCKET_NAME);
 
         if let Ok(conn) = Connection::connect(&socket) {
             return Ok(Self { conn, next_id: 1 });
         }
 
-        let state = state_dir()?;
-        let plan = start_plan(&state)?;
+        let plan = start_plan(state)?;
         match &plan {
-            StartPlan::Spawn => spawn_daemon()?,
+            StartPlan::Spawn => spawn_daemon(state, daemon)?,
             StartPlan::Service(service) => service.start()?,
         }
 
@@ -66,7 +74,7 @@ impl Client {
             "daemon did not start listening on {} within 10s{}. See {} for why.",
             socket.display(),
             last.map(|e| format!(" ({e})")).unwrap_or_default(),
-            plan.log_hint(&state)
+            plan.log_hint(state)
         )))
     }
 
@@ -76,7 +84,12 @@ impl Client {
     /// `ExecStop`: a stop that started a daemon to stop it would, on a dead unit, leave a second
     /// daemon running outside the service manager.
     pub fn connect_existing() -> Result<Option<Self>, ClientError> {
-        let socket = socket_path()?;
+        Self::connect_existing_in(&state_dir()?)
+    }
+
+    /// [`Client::connect_existing`] for an explicit state directory.
+    pub fn connect_existing_in(state: &Path) -> Result<Option<Self>, ClientError> {
+        let socket = state.join(engram_rpc::SOCKET_NAME);
         match Connection::connect(&socket) {
             Ok(conn) => Ok(Some(Self { conn, next_id: 1 })),
             // No socket, or a socket file left by a daemon that died: either way nobody is there.
@@ -116,10 +129,6 @@ pub fn state_dir() -> Result<PathBuf, ClientError> {
     }
 }
 
-pub fn socket_path() -> Result<PathBuf, ClientError> {
-    Ok(state_dir()?.join(engram_rpc::SOCKET_NAME))
-}
-
 /// Start the daemon detached, so it outlives this command.
 ///
 /// # Why stderr goes to a file and never to ours
@@ -132,12 +141,10 @@ pub fn socket_path() -> Result<PathBuf, ClientError> {
 ///
 /// Discarding the output instead would make a failed launch undiagnosable, so it goes to a log
 /// file in the state directory, which is both safe and somewhere a user can be pointed at.
-fn spawn_daemon() -> Result<(), ClientError> {
-    let exe = daemon_binary()?;
-    let state = state_dir()?;
+fn spawn_daemon(state: &Path, exe: &Path) -> Result<(), ClientError> {
     // First, before anything is created in it: a refused directory gets nothing, not even a log,
     // and the message is the one the daemon would print (design §2.2).
-    let outcome = private_fs::ensure_state_dir(&state).map_err(ClientError::Spawn)?;
+    let outcome = private_fs::ensure_state_dir(state).map_err(ClientError::Spawn)?;
 
     let log_path = state.join("engramd.log");
     let mut log = private_fs::open_private_append(&log_path)
@@ -153,7 +160,7 @@ fn spawn_daemon() -> Result<(), ClientError> {
         );
     }
 
-    std::process::Command::new(&exe)
+    std::process::Command::new(exe)
         // Passed explicitly so a test harness pointing at a scratch state directory is honoured.
         .env("ENGRAM_STATE_DIR", state.as_os_str())
         .stdin(std::process::Stdio::null())

@@ -73,8 +73,9 @@ fn ensure_state_dir_as(path: &Path, euid: u32) -> Result<StateDir, String> {
 
 /// Write `bytes` to `path` as an owner-only file, replacing what was there.
 ///
-/// Unused until the installer writes `service.json` (design §10.2); kept with
-/// [`ensure_state_dir`] so the two copies of these rules stay side by side.
+/// Unused by the binary: the installer writes `service.json` with `install::exec::write_atomic`
+/// (temporary file and rename). Kept with [`ensure_state_dir`] so the two copies of these rules
+/// stay side by side.
 #[allow(dead_code)]
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = OpenOptions::new()
