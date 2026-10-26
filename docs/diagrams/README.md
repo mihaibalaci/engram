@@ -22,6 +22,7 @@ kept: renders drift from their sources.
 | [`retention-gc.mmd`](retention-gc.mmd) | what one GC pass keeps and drops | USER-GUIDE §14 |
 | [`graph-zoom-levels.mmd`](graph-zoom-levels.mmd) | Knowledge Graph levels and canvas zoom | USER-GUIDE §10 |
 | [`deploy-incident-timeline.mmd`](deploy-incident-timeline.mmd) | case study 7 as a timeline | CASE-STUDIES 7 |
+| [`central-tier.mmd`](central-tier.mmd) | the centralized tier: the laptop's outbox and sync thread, `engram-server`, Postgres, the identity providers, browsers, and the trust boundaries | README, The centralized tier · DESIGN-PHASE1 §13c |
 
 Every diagram draws what the code on `main` does. The review fixes redrew
 six of them: `restore-decision` (an intent with no recorded paths is refused, G5),

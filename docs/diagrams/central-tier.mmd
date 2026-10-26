@@ -1,0 +1,41 @@
+---
+title: Engram — the centralized tier (client mode, engram-server, trust boundaries)
+---
+graph LR
+    subgraph laptop["laptop in client mode (one per developer)"]
+        WATCH["watch thread per repository<br/>bursts, snapshots, restores<br/>(no network code; one gate check)"]
+        RPCT["RPC threads<br/>engram login / logout / sync …<br/>SyncLoginStart, SyncLoginPoll"]
+        SQLITE[("SQLite index, schema v6<br/>sync_outbox row written in the<br/>same transaction as its event")]
+        SYNC["engram-sync thread<br/>read-only connection; builds the<br/>engram-wire payload at push time,<br/>redacts secrets; backoff, offline catch-up"]
+        TOKEN["device.token<br/>0600, state dir 0700"]
+        WATCH -->|"insert intent / burst / snapshot / restore<br/>+ outbox reference row"| SQLITE
+        SQLITE -->|"pending rows"| SYNC
+        SYNC -->|"acks: accepted / duplicate / rejected"| SQLITE
+        RPCT --> TOKEN
+        SYNC --- TOKEN
+    end
+
+    subgraph host["server host"]
+        SERVER["engram-server (tokio + axum)<br/>127.0.0.1:8480 by default; TLS mode for a network address<br/>push ingest, device login, team UI, console,<br/>CSRF + session checks, rate limits, audit log"]
+        PG[("PostgreSQL 16<br/>localhost only, peer auth<br/>users, devices, events, audit_log")]
+        CFG["/etc/engram/server.toml<br/>0600 engram:engram<br/>provider client secrets"]
+        SERVER -->|"Unix socket"| PG
+        CFG --> SERVER
+    end
+
+    subgraph idps["identity providers"]
+        OIDC["company OIDC<br/>(Okta, Entra ID, Google, Keycloak)<br/>code flow + PKCE"]
+        GH["GitHub OAuth2<br/>user API for id, login, orgs"]
+    end
+
+    BROWSER["browser<br/>team UI and console<br/>session cookie, CSRF token"]
+
+    SYNC ==>|"HTTPS POST /api/v1/sync/push<br/>Bearer device token; metadata only:<br/>no file contents, no diffs, no snapshot objects"| SERVER
+    RPCT ==>|"POST /api/v1/device/authorize, /device/token"| SERVER
+    BROWSER ==>|"sign in, approve the device code at /device,<br/>timeline, risky files, console"| SERVER
+    SERVER -->|"redirect for sign-in"| OIDC
+    SERVER -->|"redirect for sign-in"| GH
+    SERVER -.->|"acks and retry hints only;<br/>no route can reach a worktree"| SYNC
+
+    classDef boundary stroke-dasharray: 5 5
+    class laptop,host,idps boundary
