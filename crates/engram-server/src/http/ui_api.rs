@@ -170,16 +170,26 @@ pub async fn intent(
         .ok_or(ApiError::NotFound)
 }
 
-/// `GET /api/v1/ui/risky-files`: per visible repository, its latest visible view summary.
+/// `GET /api/v1/ui/risky-files[?cursor=<repo id>]`: per visible repository, its latest
+/// visible view summary, one bounded page at a time (`next_cursor` when more remain).
 pub async fn risky_files(
     State(st): State<AppState>,
     Extension(v): Extension<Viewer>,
+    q: Pairs,
 ) -> Result<Json<Value>, ApiError> {
+    let mut after = None;
+    for (_, val) in pairs(&q, &["cursor"])? {
+        if !val.is_empty() {
+            after = Some(positive_id(val).ok_or(ApiError::Invalid("cursor"))?);
+        }
+    }
     let c = st.conn("risky files").await?;
-    let repos = read::risky_files(&c, &v)
+    let page = read::risky_files(&c, &v, after)
         .await
         .map_err(|e| st.db_fail("risky files", e.into()))?;
-    Ok(Json(json!({ "repos": repos })))
+    Ok(Json(
+        json!({ "repos": page.rows, "next_cursor": page.next_cursor }),
+    ))
 }
 
 /// `GET /api/v1/ui/filters`: the users and repositories the dropdowns may offer.
@@ -200,10 +210,10 @@ pub async fn my_devices(
     Extension(v): Extension<Viewer>,
 ) -> Result<Json<Value>, ApiError> {
     let c = st.conn("my devices").await?;
-    let devices = read::my_devices(&c, &v)
+    let (devices, truncated) = read::my_devices(&c, &v)
         .await
         .map_err(|e| st.db_fail("my devices", e.into()))?;
-    Ok(Json(json!({ "devices": devices })))
+    Ok(Json(json!({ "devices": devices, "truncated": truncated })))
 }
 
 /// `POST /api/v1/ui/my/devices/{id}/revoke`: revoke one of the caller's own devices.

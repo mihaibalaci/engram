@@ -88,10 +88,10 @@ pub async fn users(
 ) -> Result<Json<Value>, ApiError> {
     let a = admin_of(&v)?;
     let c = st.conn("users").await?;
-    let users = admin::users(&c, &a)
+    let (users, truncated) = admin::users(&c, &a)
         .await
         .map_err(|e| fail(&st, "users", e))?;
-    Ok(Json(json!({ "users": users })))
+    Ok(Json(json!({ "users": users, "truncated": truncated })))
 }
 
 pub async fn user(
@@ -114,10 +114,10 @@ pub async fn teams(
 ) -> Result<Json<Value>, ApiError> {
     let a = admin_of(&v)?;
     let c = st.conn("teams").await?;
-    let teams = admin::teams(&c, &a)
+    let (teams, truncated) = admin::teams(&c, &a)
         .await
         .map_err(|e| fail(&st, "teams", e))?;
-    Ok(Json(json!({ "teams": teams })))
+    Ok(Json(json!({ "teams": teams, "truncated": truncated })))
 }
 
 pub async fn repos(
@@ -126,10 +126,10 @@ pub async fn repos(
 ) -> Result<Json<Value>, ApiError> {
     let a = admin_of(&v)?;
     let c = st.conn("repos").await?;
-    let repos = admin::repos(&c, &a)
+    let (repos, truncated) = admin::repos(&c, &a)
         .await
         .map_err(|e| fail(&st, "repos", e))?;
-    Ok(Json(json!({ "repos": repos })))
+    Ok(Json(json!({ "repos": repos, "truncated": truncated })))
 }
 
 /// `GET /api/v1/console/audit?actor=&action=&from=&to=&cursor=&limit=`.

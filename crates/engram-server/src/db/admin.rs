@@ -15,7 +15,7 @@ use deadpool_postgres::Object;
 use serde_json::{Value, json};
 
 use super::audit::{self, Origin, action};
-use super::read::{Admin, DEVICE_COLUMNS, USER_LABEL_SQL, device_json};
+use super::read::{Admin, LIST_CAP, USER_LABEL_SQL, capped, devices_of};
 use crate::auth::Role;
 
 #[derive(Debug)]
@@ -97,15 +97,20 @@ fn user_json(r: &tokio_postgres::Row) -> Value {
     })
 }
 
-/// Every user, oldest first.
-pub async fn users(c: &Object, _: &Admin) -> Result<Vec<Value>> {
+/// Every user, oldest first, at most [`LIST_CAP`]; the bool says more exist.
+pub async fn users(c: &Object, _: &Admin) -> Result<(Vec<Value>, bool)> {
     let rows = c
-        .query(&format!("{} ORDER BY u.id", user_select()), &[])
+        .query(
+            &format!("{} ORDER BY u.id LIMIT $1", user_select()),
+            &[&(LIST_CAP + 1)],
+        )
         .await?;
-    Ok(rows.iter().map(user_json).collect())
+    let (rows, cut) = capped(rows, LIST_CAP);
+    Ok((rows.iter().map(user_json).collect(), cut))
 }
 
-/// One user, with every device (revoked ones too) and their teams.
+/// One user, with their devices (revoked ones too, at most [`LIST_CAP`];
+/// `devices_truncated` says more exist) and their teams.
 pub async fn user_detail(c: &Object, _: &Admin, id: i64) -> Result<Value> {
     let Some(row) = c
         .query_opt(&format!("{} WHERE u.id = $1", user_select()), &[&id])
@@ -113,22 +118,17 @@ pub async fn user_detail(c: &Object, _: &Admin, id: i64) -> Result<Value> {
     else {
         return Err(AdminError::NotFound);
     };
-    let devices = c
-        .query(
-            &format!(
-                "SELECT {DEVICE_COLUMNS} FROM devices d WHERE d.user_id = $1 ORDER BY d.created_at DESC, d.id DESC"
-            ),
-            &[&id],
-        )
-        .await?;
+    let (devices, devices_cut) = devices_of(c, id).await?;
     let teams = c
         .query(
-            "SELECT t.id, t.name FROM team_members m JOIN teams t ON t.id = m.team_id WHERE m.user_id = $1 ORDER BY t.name",
-            &[&id],
+            "SELECT t.id, t.name FROM team_members m JOIN teams t ON t.id = m.team_id WHERE m.user_id = $1
+              ORDER BY t.name LIMIT $2",
+            &[&id, &LIST_CAP],
         )
         .await?;
     let mut v = user_json(&row);
-    v["devices"] = devices.iter().map(device_json).collect();
+    v["devices"] = Value::Array(devices);
+    v["devices_truncated"] = Value::Bool(devices_cut);
     v["team_ids"] = teams
         .iter()
         .map(|t| json!({"id": t.get::<_, i64>(0), "name": t.get::<_, String>(1)}))
@@ -289,33 +289,43 @@ pub fn clean_team_name(raw: &str) -> Option<String> {
         .then(|| n.to_owned())
 }
 
-pub async fn teams(c: &Object, _: &Admin) -> Result<Vec<Value>> {
+/// Teams by name with their members, at most [`LIST_CAP`] of each; the bool says a team or
+/// a member list was cut (a cut team also has `members_truncated`).
+pub async fn teams(c: &Object, _: &Admin) -> Result<(Vec<Value>, bool)> {
     let rows = c
         .query(
             &format!(
                 "SELECT t.id, t.name, t.created_at,
-                        COALESCE(json_agg(json_build_object('id', u.id, 'label', {USER_LABEL_SQL})
-                                          ORDER BY {USER_LABEL_SQL}, u.id) FILTER (WHERE u.id IS NOT NULL), '[]'::json)
+                        COALESCE((SELECT json_agg(json_build_object('id', x.id, 'label', x.label) ORDER BY x.label, x.id)
+                                    FROM (SELECT u.id, {USER_LABEL_SQL} AS label
+                                            FROM team_members m JOIN users u ON u.id = m.user_id
+                                           WHERE m.team_id = t.id
+                                           ORDER BY 2, 1 LIMIT $2) x), '[]'::json),
+                        (SELECT count(*) FROM team_members m WHERE m.team_id = t.id) > $2
                    FROM teams t
-                   LEFT JOIN team_members m ON m.team_id = t.id
-                   LEFT JOIN users u ON u.id = m.user_id
-                  GROUP BY t.id
-                  ORDER BY t.name, t.id"
+                  ORDER BY t.name, t.id
+                  LIMIT $1"
             ),
-            &[],
+            &[&(LIST_CAP + 1), &LIST_CAP],
         )
         .await?;
-    Ok(rows
+    let (rows, cut) = capped(rows, LIST_CAP);
+    let mut any_members_cut = false;
+    let teams = rows
         .iter()
         .map(|r| {
+            let members_cut: bool = r.get(4);
+            any_members_cut |= members_cut;
             json!({
                 "id": r.get::<_, i64>(0),
                 "name": r.get::<_, String>(1),
                 "created_at": r.get::<_, i64>(2),
                 "members": r.get::<_, Value>(3),
+                "members_truncated": members_cut,
             })
         })
-        .collect())
+        .collect();
+    Ok((teams, cut || any_members_cut))
 }
 
 fn name_taken(e: &tokio_postgres::Error) -> bool {
@@ -490,17 +500,19 @@ pub async fn remove_member(c: &mut Object, act: &Act<'_>, id: i64, user: i64) ->
 /// Characters of `repo_key` the console shows.
 pub const SHORT_KEY: usize = 12;
 
-pub async fn repos(c: &Object, _: &Admin) -> Result<Vec<Value>> {
+/// Repositories by name, at most [`LIST_CAP`]; the bool says more exist.
+pub async fn repos(c: &Object, _: &Admin) -> Result<(Vec<Value>, bool)> {
     let rows = c
         .query(
             "SELECT r.id, r.display_name, r.repo_key, r.status, r.first_push_at, r.last_push_at,
                     (SELECT count(DISTINCT d.user_id) FROM repo_clones rc JOIN devices d ON d.id = rc.device_id
                       WHERE rc.repo_id = r.id)
-               FROM repos r ORDER BY r.display_name, r.id",
-            &[],
+               FROM repos r ORDER BY r.display_name, r.id LIMIT $1",
+            &[&(LIST_CAP + 1)],
         )
         .await?;
-    Ok(rows
+    let (rows, cut) = capped(rows, LIST_CAP);
+    let repos = rows
         .iter()
         .map(|r| {
             let key: String = r.get(2);
@@ -514,7 +526,8 @@ pub async fn repos(c: &Object, _: &Admin) -> Result<Vec<Value>> {
                 "pushers": r.get::<_, i64>(6),
             })
         })
-        .collect())
+        .collect();
+    Ok((repos, cut))
 }
 
 /// Enable or disable a repository. A disabled one's pushes are acked `repo_disabled`.

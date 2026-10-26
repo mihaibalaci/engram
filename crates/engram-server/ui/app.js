@@ -7,7 +7,7 @@
 // only for admins (its API answers 403 to everyone else anyway).
 "use strict";
 
-const state = { me: null, filters: null, consoleUsers: null };
+const state = { me: null, filters: null, consoleUsers: null, consoleUsersCut: false };
 
 const AUDIT_ACTIONS = [
   "server_start", "login_success", "login_failure", "logout", "bootstrap_admin",
@@ -56,6 +56,16 @@ function fmtTime(us) {
 function measured(v) {
   if (v === null || v === undefined) return el("span", { class: "nm" }, "not measured");
   return String(v);
+}
+
+// The note under a list the server cut (it caps every list; design R-SRV-7.4).
+function cutNote(cut, id, text) {
+  return cut ? el("p", { class: "muted truncated", id }, text) : null;
+}
+
+// "N more not shown" under one kind of an intent's related rows.
+function notShown(n, what, id) {
+  return cutNote(n > 0, id, n + " more " + what + " not shown: the page shows the oldest ones, up to the server's limit.");
 }
 
 function banner(text, kind) {
@@ -360,6 +370,7 @@ async function drawIntent(view, id) {
     ["Confidence", String(d.confidence)], ["Started", fmtTime(d.started_at)], ["Ended", fmtTime(d.ended_at)],
   ]));
 
+  const ns = r.body.not_shown || {};
   view.append(el("h2", null, "Bursts (" + r.body.bursts.length + ")"));
   if (r.body.bursts.length === 0) view.append(el("p", { class: "muted" }, "No bursts."));
   else view.append(el("table", { id: "intent-bursts" },
@@ -371,6 +382,7 @@ async function drawIntent(view, id) {
       el("td", { class: "num" }, String(b.data.file_change_count)),
       el("td", null, el("ul", { class: "paths" }, b.data.files.map((f) => el("li", null, f.change_kind + "  " + f.path))),
         b.data.files_truncated ? el("span", { class: "muted" }, "list truncated") : null))))));
+  append(view, [notShown(ns.bursts, "bursts", "bursts-not-shown")]);
 
   view.append(el("h2", null, "Snapshots (" + r.body.snapshots.length + ")"));
   if (r.body.snapshots.length === 0) view.append(el("p", { class: "muted" }, "No snapshots."));
@@ -381,10 +393,12 @@ async function drawIntent(view, id) {
       el("td", null, fmtTime(s.data.created_at)), el("td", null, s.data.snapshot_kind),
       el("td", null, s.data.fidelity), el("td", { class: "num" }, String(s.data.file_count)),
       el("td", null, s.data.label_withheld ? "label withheld" : (s.data.label || "")))))));
+  append(view, [notShown(ns.snapshots, "snapshots", "snapshots-not-shown")]);
 
   view.append(el("h2", null, "Restores (" + r.body.restores.length + ")"));
   if (r.body.restores.length === 0) view.append(el("p", { class: "muted" }, "No restore, undo or redo is linked to this intent."));
   for (const x of r.body.restores) view.append(restoreCard(x));
+  append(view, [notShown(ns.restores, "restores", "restores-not-shown")]);
 }
 
 function restoreCard(x) {
@@ -416,16 +430,27 @@ const FACTORS = [
 
 async function drawRisky(view) {
   view.append(el("h1", null, "Risky files across repositories"));
-  const r = await api("/api/v1/ui/risky-files");
-  if (!r.ok) {
-    banner(explain(r));
-    return;
+  const cards = el("div", { id: "risky-cards" });
+  const more = el("button", { type: "button", class: "more", id: "risky-more", hidden: true }, "Load more");
+  let cursor = null;
+  async function load() {
+    const r = await api("/api/v1/ui/risky-files" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""));
+    if (!r.ok) {
+      banner(explain(r));
+      return false;
+    }
+    for (const repo of r.body.repos) cards.append(riskyCard(repo));
+    cursor = r.body.next_cursor;
+    more.hidden = !cursor;
+    return true;
   }
-  if (r.body.repos.length === 0) {
+  if (!(await load())) return;
+  if (cards.children.length === 0) {
     view.append(el("p", { class: "muted" }, "No visible repository has pushed a view summary yet."));
     return;
   }
-  for (const repo of r.body.repos) view.append(riskyCard(repo));
+  more.addEventListener("click", () => load());
+  view.append(cards, more);
 }
 
 function riskyCard(repo) {
@@ -495,6 +520,7 @@ async function drawMyDevices(view) {
     await drawMyDevices(view);
   };
   view.append(devicesTable(r.body.devices, (id) => "/api/v1/ui/my/devices/" + id + "/revoke", redraw, "my-devices"));
+  append(view, [cutNote(r.body.truncated, "devices-truncated", "Only the newest " + r.body.devices.length + " devices are listed.")]);
 }
 
 // ---------------------------------------------------------------------------
@@ -509,6 +535,7 @@ async function consoleUsers(force) {
   if (!state.consoleUsers || force) {
     const r = await api("/api/v1/console/users");
     state.consoleUsers = r.ok ? r.body.users : [];
+    state.consoleUsersCut = Boolean(r.ok && r.body.truncated);
   }
   return state.consoleUsers;
 }
@@ -544,6 +571,7 @@ async function drawConsoleBody(body, sub, arg, redrawIn) {
 async function drawUsers(body, redraw) {
   const users = await consoleUsers(true);
   body.append(el("h2", null, "Users (" + users.length + ")"));
+  append(body, [cutNote(state.consoleUsersCut, "users-truncated", "Only the oldest " + users.length + " users are listed.")]);
   const after = async () => {
     state.filters = null;
     await redraw();
@@ -592,6 +620,7 @@ async function drawUser(body, id, redraw) {
     el("h3", null, "Devices"));
   if (u.devices.length === 0) body.append(el("p", { class: "muted" }, "No devices."));
   else body.append(devicesTable(u.devices, (d) => "/api/v1/console/devices/" + d + "/revoke", redraw, "user-devices"));
+  append(body, [cutNote(u.devices_truncated, "user-devices-truncated", "Only the newest " + u.devices.length + " devices are listed.")]);
   body.append(el("h3", null, "Activity"));
   await drawTimeline(body, "/api/v1/console/activity", { user: u.id });
 }
@@ -614,6 +643,7 @@ async function drawTeams(body, redraw) {
     act("Create the team \u201c" + name.value + "\u201d?", "/api/v1/console/teams", { name: name.value }, after);
   });
   body.append(el("h2", null, "Teams"), create);
+  append(body, [cutNote(teams.body.truncated, "teams-truncated", "Some teams or members are not listed: the list reached the server's limit.")]);
   for (const t of teams.body.teams) {
     const base = "/api/v1/console/teams/" + t.id;
     const rename = el("input", { value: t.name, maxlength: 64, data: { rename: t.id } });
@@ -646,8 +676,9 @@ async function drawRepos(body, redraw) {
     banner(explain(r));
     return;
   }
-  body.append(el("h2", null, "Repositories (" + r.body.repos.length + ")"),
+  append(body, [el("h2", null, "Repositories (" + r.body.repos.length + ")"),
     el("p", { class: "muted" }, "A repository is registered on its first push. A disabled repository's pushes are refused."),
+    cutNote(r.body.truncated, "repos-truncated", "Only the first " + r.body.repos.length + " repositories by name are listed."),
     el("table", { id: "repos" },
       el("thead", null, el("tr", null, el("th", null, "Name"), el("th", null, "Key"), el("th", null, "First push"),
         el("th", null, "Last push"), el("th", { class: "num" }, "Pushers"), el("th", null, "Status"), el("th", null, ""))),
@@ -662,7 +693,7 @@ async function drawRepos(body, redraw) {
               on: { click: () => act("Disable " + x.name + "? Pushes for it are refused until it is enabled.", base + "/disable", undefined, redraw) } }, "Disable")
             : el("button", { type: "button", data: { action: "enable" },
               on: { click: () => act("Enable " + x.name + "?", base + "/enable", undefined, redraw) } }, "Enable")));
-      }))));
+      })))]);
 }
 
 async function drawAudit(body) {

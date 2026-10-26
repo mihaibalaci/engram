@@ -297,8 +297,43 @@ pub async fn activity<C: GenericClient + Sync>(
 /// Related rows shown under one intent, at most this many per kind.
 pub const DETAIL_ROWS: i64 = 1_000;
 
+/// And at most about this many bytes of event bodies per kind (`octet_length(body::text)`).
+///
+/// One event may be 256 KiB (`MAX_EVENT_BYTES`), so 1 000 rows per kind alone would let
+/// one member's own intent grow a response to hundreds of MB and the server's memory with
+/// it (security review SEC-UI-1). A row is shown while the bytes *before* it are under the
+/// budget, so a kind costs at most the budget plus one event, and the first row of a kind
+/// is always shown. Real bursts are a few KB, so 1 000 of them fit; what is cut is counted
+/// in `not_shown` and the page says so.
+pub const DETAIL_BYTES_PER_KIND: i64 = 2 * 1024 * 1024;
+
+/// Hard cap on the rows of the lists that are not paged (users, teams, team members,
+/// repositories, devices, filter choices): R-SRV-7.4 wants a `LIMIT` on every list. The
+/// tier is sized for hundreds of users, so the cap is far above any real list; a list that
+/// reaches it says `truncated: true` and the UI shows that more exist.
+pub const LIST_CAP: i64 = 5_000;
+
+/// Repositories per risky-files page, and the body bytes one page may carry (the same
+/// "bytes before the row" rule as [`DETAIL_BYTES_PER_KIND`]). Real view summaries are a few
+/// KB, so a page is normally the full 200.
+pub const RISKY_PAGE: i64 = 200;
+pub const RISKY_PAGE_BYTES: i64 = 8 * 1024 * 1024;
+
+/// Keep the first `cap` rows of a `LIMIT cap + 1` query; the bool says a row was cut.
+pub fn capped<T>(mut rows: Vec<T>, cap: i64) -> (Vec<T>, bool) {
+    let n = usize::try_from(cap).unwrap_or(usize::MAX);
+    let cut = rows.len() > n;
+    rows.truncate(n);
+    (rows, cut)
+}
+
 /// One intent and its bursts, snapshots and restores, or `None` when it does not exist or
 /// `v` may not see it (the caller answers 404 for both).
+///
+/// Each kind is bounded by [`DETAIL_ROWS`] and [`DETAIL_BYTES_PER_KIND`], oldest first;
+/// `not_shown` counts the rows of each kind beyond the bound and `truncated` says whether
+/// any was cut. The sizes are measured in SQL over keys only, and only the bodies that are
+/// shown leave the database.
 pub async fn intent_detail<C: GenericClient + Sync>(
     c: &C,
     v: &Viewer,
@@ -331,21 +366,30 @@ pub async fn intent_detail<C: GenericClient + Sync>(
     // Related rows are the intent owner's only: a ULID reused by someone else is not theirs.
     let related = c
         .query(
-            "SELECT kind, id, occurred_at, body FROM (
-                SELECT kind, id, occurred_at, body,
-                       row_number() OVER (PARTITION BY kind ORDER BY occurred_at, id) AS n
+            "WITH rel AS (
+                SELECT kind, id, occurred_at, octet_length(body::text)::bigint AS bytes
                   FROM events
                  WHERE user_id = $1
                    AND ((intent_id = $2 AND kind IN ('burst','snapshot','restore'))
-                        OR (kind = 'snapshot' AND id = $3))) x
-              WHERE n <= $4
-              ORDER BY occurred_at, kind, id",
-            &[&owner, &id, &before, &DETAIL_ROWS],
+                        OR (kind = 'snapshot' AND id = $3))),
+             ranked AS (
+                SELECT kind, id, occurred_at,
+                       count(*) OVER (PARTITION BY kind) AS total,
+                       row_number() OVER w AS n,
+                       COALESCE(sum(bytes) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)::bigint AS before
+                  FROM rel
+                WINDOW w AS (PARTITION BY kind ORDER BY occurred_at, id))
+             SELECT k.kind, k.id, k.occurred_at, b.body, k.total
+               FROM ranked k JOIN events b ON b.kind = k.kind AND b.id = k.id
+              WHERE k.n <= $4 AND k.before < $5
+              ORDER BY k.occurred_at, k.kind, k.id",
+            &[&owner, &id, &before, &DETAIL_ROWS, &DETAIL_BYTES_PER_KIND],
         )
         .await?;
     let mut bursts = Vec::new();
     let mut snapshots = Vec::new();
     let mut restores = Vec::new();
+    let mut totals = [0_i64; 3];
     for r in &related {
         let kind: &str = r.get(0);
         let item = json!({
@@ -353,12 +397,28 @@ pub async fn intent_detail<C: GenericClient + Sync>(
             "occurred_at": r.get::<_, i64>(2),
             "data": r.get::<_, Value>(3),
         });
+        let total: i64 = r.get(4);
         match kind {
-            "burst" => bursts.push(item),
-            "snapshot" => snapshots.push(item),
-            _ => restores.push(item),
+            "burst" => {
+                totals[0] = total;
+                bursts.push(item);
+            }
+            "snapshot" => {
+                totals[1] = total;
+                snapshots.push(item);
+            }
+            _ => {
+                totals[2] = total;
+                restores.push(item);
+            }
         }
     }
+    let left = |total: i64, shown: usize| total - i64::try_from(shown).unwrap_or(i64::MAX);
+    let not_shown = [
+        left(totals[0], bursts.len()),
+        left(totals[1], snapshots.len()),
+        left(totals[2], restores.len()),
+    ];
     Ok(Some(json!({
         "intent": {
             "id": row.get::<_, String>(0),
@@ -371,72 +431,114 @@ pub async fn intent_detail<C: GenericClient + Sync>(
         "bursts": bursts,
         "snapshots": snapshots,
         "restores": restores,
+        "not_shown": {"bursts": not_shown[0], "snapshots": not_shown[1], "restores": not_shown[2]},
+        "truncated": not_shown.iter().any(|n| *n > 0),
     })))
 }
 
-/// Per visible repository, the latest view summary `v` may see (by its pusher).
+/// Per visible repository, the latest view summary `v` may see (by its pusher), by
+/// repository name, one page of at most [`RISKY_PAGE`] repositories and
+/// [`RISKY_PAGE_BYTES`] of bodies. `after` is the last repository id of the previous page;
+/// it is looked up among the repositories `v` sees, so naming one `v` does not see gives an
+/// empty page and never reveals where its name sorts.
 pub async fn risky_files<C: GenericClient + Sync>(
     c: &C,
     v: &Viewer,
-) -> Result<Vec<Value>, tokio_postgres::Error> {
+    after: Option<i64>,
+) -> Result<Page, tokio_postgres::Error> {
     let rows = c
         .query(
             &sql("WITH {VIS},
                  latest AS (
-                   SELECT DISTINCT ON (e.repo_id) e.repo_id, e.id, e.user_id, e.occurred_at, e.body
+                   SELECT DISTINCT ON (e.repo_id) e.repo_id, e.id, e.user_id, e.occurred_at
                      FROM events e
                     WHERE e.kind = 'view_summary'
                       AND ($2::bool OR e.user_id IN (SELECT user_id FROM vis))
-                    ORDER BY e.repo_id, e.occurred_at DESC, e.id DESC)
-                 SELECT l.repo_id, r.display_name, l.id, l.user_id, {LABEL}, l.occurred_at, l.body
-                   FROM latest l JOIN repos r ON r.id = l.repo_id JOIN users u ON u.id = l.user_id
-                  ORDER BY r.display_name, l.repo_id"),
-            &[&v.user_id, &v.is_admin()],
+                    ORDER BY e.repo_id, e.occurred_at DESC, e.id DESC),
+                 named AS (
+                   SELECT l.*, r.display_name FROM latest l JOIN repos r ON r.id = l.repo_id),
+                 ranked AS (
+                   SELECT nm.*, count(*) OVER () AS total, row_number() OVER w AS n,
+                          COALESCE(sum(octet_length(b.body::text)) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)::bigint AS before
+                     FROM named nm JOIN events b ON b.kind = 'view_summary' AND b.id = nm.id
+                    WHERE $3::bigint IS NULL
+                       OR (nm.display_name, nm.repo_id) > (SELECT display_name, repo_id FROM named WHERE repo_id = $3)
+                   WINDOW w AS (ORDER BY nm.display_name, nm.repo_id))
+                 SELECT k.repo_id, k.display_name, k.id, k.user_id, {LABEL}, k.occurred_at, b.body, k.total
+                   FROM ranked k JOIN users u ON u.id = k.user_id
+                   JOIN events b ON b.kind = 'view_summary' AND b.id = k.id
+                  WHERE k.n <= $4 AND k.before < $5
+                  ORDER BY k.display_name, k.repo_id"),
+            &[
+                &v.user_id,
+                &v.is_admin(),
+                &after,
+                &RISKY_PAGE,
+                &RISKY_PAGE_BYTES,
+            ],
         )
         .await?;
-    Ok(rows
-        .iter()
-        .map(|r| {
-            json!({
-                "repo": {"id": r.get::<_, i64>(0), "name": r.get::<_, String>(1)},
-                "id": r.get::<_, String>(2),
-                "user": {"id": r.get::<_, i64>(3), "label": r.get::<_, String>(4)},
-                "computed_at": r.get::<_, i64>(5),
-                "data": r.get::<_, Value>(6),
+    let total = rows.first().map_or(0, |r| r.get::<_, i64>(7));
+    let more = total > i64::try_from(rows.len()).unwrap_or(i64::MAX);
+    let next = rows.last().map(|r| r.get::<_, i64>(0).to_string());
+    Ok(Page {
+        rows: rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "repo": {"id": r.get::<_, i64>(0), "name": r.get::<_, String>(1)},
+                    "id": r.get::<_, String>(2),
+                    "user": {"id": r.get::<_, i64>(3), "label": r.get::<_, String>(4)},
+                    "computed_at": r.get::<_, i64>(5),
+                    "data": r.get::<_, Value>(6),
+                })
             })
-        })
-        .collect())
+            .collect(),
+        next_cursor: if more { next } else { None },
+    })
 }
 
 /// The users and repositories `v` can filter by: the visible users (all for an admin) and
-/// the repositories with at least one visible event.
+/// the repositories a visible user's device has pushed to (all for an admin), each at most
+/// [`LIST_CAP`] (`truncated` says one was cut).
+///
+/// Repositories come from `repo_clones` (one row per device and clone, written by every
+/// push) joined to the devices of visible users, not from `events`: no `events` index
+/// serves "any event of these users in this repository", and this list is drawn before
+/// every timeline (behavior review UI-1).
 pub async fn filters<C: GenericClient + Sync>(
     c: &C,
     v: &Viewer,
 ) -> Result<Value, tokio_postgres::Error> {
+    let take = LIST_CAP + 1;
     let users = c
         .query(
             &sql("WITH {VIS}
                  SELECT u.id, {LABEL} FROM users u
                   WHERE $2::bool OR u.id IN (SELECT user_id FROM vis)
-                  ORDER BY 2, 1"),
-            &[&v.user_id, &v.is_admin()],
+                  ORDER BY 2, 1
+                  LIMIT $3"),
+            &[&v.user_id, &v.is_admin(), &take],
         )
         .await?;
     let repos = c
         .query(
             &sql("WITH {VIS}
                  SELECT r.id, r.display_name FROM repos r
-                  WHERE $2::bool OR EXISTS (
-                        SELECT 1 FROM events e
-                         WHERE e.repo_id = r.id AND e.user_id IN (SELECT user_id FROM vis))
-                  ORDER BY 2, 1"),
-            &[&v.user_id, &v.is_admin()],
+                  WHERE $2::bool OR r.id IN (
+                        SELECT rc.repo_id FROM repo_clones rc JOIN devices d ON d.id = rc.device_id
+                         WHERE d.user_id IN (SELECT user_id FROM vis))
+                  ORDER BY 2, 1
+                  LIMIT $3"),
+            &[&v.user_id, &v.is_admin(), &take],
         )
         .await?;
+    let (users, users_cut) = capped(users, LIST_CAP);
+    let (repos, repos_cut) = capped(repos, LIST_CAP);
     Ok(json!({
         "users": users.iter().map(|r| json!({"id": r.get::<_, i64>(0), "label": r.get::<_, String>(1)})).collect::<Vec<_>>(),
         "repos": repos.iter().map(|r| json!({"id": r.get::<_, i64>(0), "name": r.get::<_, String>(1)})).collect::<Vec<_>>(),
+        "truncated": users_cut || repos_cut,
     }))
 }
 
@@ -457,20 +559,30 @@ pub fn device_json(r: &tokio_postgres::Row) -> Value {
     })
 }
 
+/// One user's devices, newest first, at most [`LIST_CAP`]; the bool says more exist.
+pub async fn devices_of<C: GenericClient + Sync>(
+    c: &C,
+    user_id: i64,
+) -> Result<(Vec<Value>, bool), tokio_postgres::Error> {
+    let rows = c
+        .query(
+            &format!(
+                "SELECT {DEVICE_COLUMNS} FROM devices d WHERE d.user_id = $1
+                  ORDER BY d.created_at DESC, d.id DESC LIMIT $2"
+            ),
+            &[&user_id, &(LIST_CAP + 1)],
+        )
+        .await?;
+    let (rows, cut) = capped(rows, LIST_CAP);
+    Ok((rows.iter().map(device_json).collect(), cut))
+}
+
 /// The viewer's own devices, newest first.
 pub async fn my_devices<C: GenericClient + Sync>(
     c: &C,
     v: &Viewer,
-) -> Result<Vec<Value>, tokio_postgres::Error> {
-    let rows = c
-        .query(
-            &format!(
-                "SELECT {DEVICE_COLUMNS} FROM devices d WHERE d.user_id = $1 ORDER BY d.created_at DESC, d.id DESC"
-            ),
-            &[&v.user_id],
-        )
-        .await?;
-    Ok(rows.iter().map(device_json).collect())
+) -> Result<(Vec<Value>, bool), tokio_postgres::Error> {
+    devices_of(c, v.user_id).await
 }
 
 #[cfg(test)]
@@ -500,6 +612,13 @@ mod tests {
         ] {
             assert_eq!(Cursor::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn capped_keeps_the_cap_and_says_when_it_cut() {
+        assert_eq!(capped(vec![1, 2, 3], 3), (vec![1, 2, 3], false));
+        assert_eq!(capped(vec![1, 2, 3, 4], 3), (vec![1, 2, 3], true));
+        assert_eq!(capped(Vec::<i32>::new(), 3), (vec![], false));
     }
 
     #[test]
