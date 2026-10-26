@@ -52,11 +52,12 @@ async fn connect(cfg: &tokio_postgres::Config) -> tokio_postgres::Client {
     client
 }
 
-/// A fresh database, dropped on drop.
+/// A fresh database, dropped on drop (unless it was given, see [`TestDb::existing`]).
 pub struct TestDb {
     pub name: String,
     admin: tokio_postgres::Config,
     pub cfg: tokio_postgres::Config,
+    owned: bool,
 }
 
 impl TestDb {
@@ -73,7 +74,26 @@ impl TestDb {
             .expect("CREATE DATABASE");
         let mut cfg = admin.clone();
         cfg.dbname(&name);
-        Self { name, admin, cfg }
+        Self {
+            name,
+            admin,
+            cfg,
+            owned: true,
+        }
+    }
+
+    /// The database `ENGRAM_TEST_DATABASE_URL` names, as given: not created, not dropped
+    /// (the load test; its caller creates and drops it).
+    #[must_use]
+    pub fn existing() -> Self {
+        let cfg = admin_config();
+        let name = cfg.get_dbname().unwrap_or("postgres").to_owned();
+        Self {
+            name,
+            admin: cfg.clone(),
+            cfg,
+            owned: false,
+        }
     }
 
     #[must_use]
@@ -117,6 +137,9 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         let admin = self.admin.clone();
         let name = self.name.clone();
         // Drop runs inside the test's runtime; use a separate thread with its own runtime.
@@ -163,6 +186,8 @@ pub struct Options {
     pub tls: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// A clock shared with a mock provider (else a fresh one).
     pub clock: Option<Arc<TestClock>>,
+    /// The database to serve (else a fresh `engram_test_<ulid>`).
+    pub db: Option<TestDb>,
 }
 
 /// A running server on a fresh database.
@@ -189,7 +214,10 @@ impl TestServer {
 
     pub async fn start_with(o: Options) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let db = TestDb::create().await;
+        let db = match o.db {
+            Some(d) => d,
+            None => TestDb::create().await,
+        };
         let port = free_port();
         let scheme = if o.https_public_url || o.tls.is_some() {
             "https"
@@ -304,6 +332,35 @@ impl TestServer {
             .unwrap()
             .get(0);
         (id, token)
+    }
+
+    /// A team with `members`, created directly in the database.
+    pub async fn team(&self, name: &str, members: &[i64]) -> i64 {
+        let c = self.sql().await;
+        let id: i64 = c
+            .query_one(
+                "INSERT INTO teams (name, created_at) VALUES ($1, $2) RETURNING id",
+                &[&name, &self.now()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        for m in members {
+            c.execute(
+                "INSERT INTO team_members (team_id, user_id) VALUES ($1, $2)",
+                &[&id, m],
+            )
+            .await
+            .unwrap();
+        }
+        id
+    }
+
+    /// A browser with a fresh session for `user_id`.
+    pub async fn signed_in(&self, user_id: i64) -> Browser {
+        let mut b = self.browser();
+        b.set_session(&self.session(user_id).await);
+        b
     }
 
     /// A browser that sends `Host: localhost:<port>` and `Origin` on POSTs.
@@ -665,6 +722,94 @@ pub fn burst(
                 tracked: true,
             }],
             files_truncated: false,
+        }),
+    }
+}
+
+/// A checkpoint snapshot (a timeline row), optionally linked to an intent.
+#[must_use]
+pub fn checkpoint(repo: &RepoDescriptor, id: &str, intent_id: Option<&str>, at: i64) -> Event {
+    Event {
+        id: id.to_owned(),
+        repo_id: repo.repo_id.clone(),
+        occurred_at: at,
+        data: EventData::Snapshot(engram_wire::SnapshotData {
+            snapshot_kind: engram_wire::SnapshotKind::Checkpoint,
+            fidelity: engram_wire::Fidelity::Full,
+            file_count: 12,
+            omission_count: 0,
+            capture_ms: Some(3),
+            created_at: at,
+            intent_id: intent_id.map(str::to_owned),
+            label: Some("before refactor".into()),
+            label_withheld: false,
+        }),
+    }
+}
+
+/// An applied restore with a blast radius, optionally linked to an intent.
+#[must_use]
+pub fn restore(
+    repo: &RepoDescriptor,
+    id: &str,
+    op: engram_wire::RestoreOp,
+    intent_id: Option<&str>,
+    at: i64,
+) -> Event {
+    Event {
+        id: id.to_owned(),
+        repo_id: repo.repo_id.clone(),
+        occurred_at: at,
+        data: EventData::Restore(engram_wire::RestoreData {
+            op,
+            scope: engram_wire::RestoreScope::Paths,
+            requested_by: engram_wire::RestoreRequester::Cli,
+            state: engram_wire::RestoreState::Applied,
+            target_snapshot_id: None,
+            pre_restore_snapshot_id: None,
+            undoes_restore_id: None,
+            intent_id: intent_id.map(str::to_owned),
+            ops_total: 2,
+            ops_applied: 2,
+            started_at: at,
+            finished_at: Some(at),
+            paths: vec!["src/lib.rs".into(), "src/main.rs".into()],
+            paths_truncated: false,
+            blast_radius: vec![engram_wire::BlastEntry {
+                path: "src/api.rs".into(),
+                basis: engram_wire::BlastBasis::Import,
+                risk: engram_wire::BlastRisk::High,
+            }],
+            blast_truncated: false,
+            blast_computed_at: Some(at),
+            blast_unavailable: false,
+        }),
+    }
+}
+
+/// A hotspots view summary whose first row has `churn_commits` set to `churn` and an
+/// unmeasured `fix_commits`.
+#[must_use]
+pub fn view_summary(repo: &RepoDescriptor, id: &str, at: i64, churn: u32) -> Event {
+    Event {
+        id: id.to_owned(),
+        repo_id: repo.repo_id.clone(),
+        occurred_at: at,
+        data: EventData::ViewSummary(engram_wire::ViewSummaryData {
+            computed_at: at,
+            window_days: 90,
+            history_measured: true,
+            rows: vec![engram_wire::HotspotRow {
+                path: "src/hot.rs".into(),
+                churn_commits: Some(churn),
+                dependents: Some(4),
+                cochange_fanout: Some(2),
+                engram_bursts: Some(1),
+                fix_commits: None,
+                rank: Some(f64::from(churn) * 8.0),
+                score: Some(70),
+            }],
+            rows_truncated: false,
         }),
     }
 }
