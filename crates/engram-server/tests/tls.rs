@@ -286,7 +286,12 @@ fn the_binary_refuses_a_non_loopback_listen_without_tls_and_a_group_readable_con
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    let out = bin().arg("install").output().unwrap();
+    // `install` is the server installer now (design §10.3, it replaced the placeholder that
+    // exited 2); its argv is as strict as the rest: an unknown flag exits 2 before any check.
+    let out = bin()
+        .args(["install", "--listen-addr", "0.0.0.0:1"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
 
