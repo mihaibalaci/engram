@@ -117,36 +117,55 @@ pub fn set_local(conn: &Connection, now: Micros) -> Result<()> {
     Ok(())
 }
 
+/// Whether the machine is in client mode, read inside the caller's transaction.
+pub fn is_client(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sync_config WHERE id = 1 AND mode = 'client'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+// The four writers below record what the sync thread learned from a push. Each applies only
+// in client mode: a push or probe that was in flight when `engram logout` committed must not
+// leave a token state, a push time or an error on the local-mode row (review SYNC-4).
+
+/// The token state, in client mode only.
 pub fn set_token_state(conn: &Connection, state: TokenState, now: Micros) -> Result<()> {
     conn.execute(
-        "UPDATE sync_config SET token_state = ?1, updated_at = ?2 WHERE id = 1",
+        "UPDATE sync_config SET token_state = ?1, updated_at = ?2 WHERE id = 1 AND mode = 'client'",
         params![state, now],
     )?;
     Ok(())
 }
 
-/// A push (or probe) succeeded: clear the error and stamp `last_push_at`.
+/// A push (or probe) succeeded: clear the error and stamp `last_push_at`. Client mode only.
 pub fn record_push_ok(conn: &Connection, now: Micros) -> Result<()> {
     conn.execute(
         "UPDATE sync_config SET last_push_at = ?1, last_error = NULL, last_error_class = NULL,
-                last_error_at = NULL, updated_at = ?1 WHERE id = 1",
+                last_error_at = NULL, updated_at = ?1 WHERE id = 1 AND mode = 'client'",
         [now],
     )?;
     Ok(())
 }
 
-/// Clear the error without claiming a push happened (a 200 from the status probe).
+/// Clear the error without claiming a push happened (a 200 from the status probe). Client
+/// mode only.
 pub fn clear_error(conn: &Connection, now: Micros) -> Result<()> {
     conn.execute(
         "UPDATE sync_config SET last_error = NULL, last_error_class = NULL, last_error_at = NULL,
-                updated_at = ?1 WHERE id = 1",
+                updated_at = ?1 WHERE id = 1 AND mode = 'client'",
         [now],
     )?;
     Ok(())
 }
 
 /// Record a failed push. `message` must already be sanitised; it is shown by
-/// `sync status` and `doctor` and must never hold a token or a response body.
+/// `sync status` and `doctor` and must never hold a token or a response body. Client mode
+/// only.
 pub fn record_error(
     conn: &Connection,
     class: SyncErrorClass,
@@ -155,7 +174,7 @@ pub fn record_error(
 ) -> Result<()> {
     conn.execute(
         "UPDATE sync_config SET last_error = ?1, last_error_class = ?2, last_error_at = ?3,
-                updated_at = ?3 WHERE id = 1",
+                updated_at = ?3 WHERE id = 1 AND mode = 'client'",
         params![message, class, now],
     )?;
     Ok(())
@@ -363,12 +382,20 @@ mod tests {
         record_push_ok(c, Micros(7)).unwrap();
         let cfg = read(c).unwrap();
         assert_eq!((cfg.last_push_at, cfg.last_error), (Some(Micros(7)), None));
+        assert!(is_client(c).unwrap());
         set_local(c, Micros(8)).unwrap();
         let cfg = read(c).unwrap();
         assert_eq!(
             (cfg.mode, cfg.token_state),
             (SyncMode::Local, TokenState::None)
         );
+        assert!(!is_client(c).unwrap());
+        // A push answered after the logout leaves nothing on the local-mode row.
+        set_token_state(c, TokenState::Rejected, Micros(9)).unwrap();
+        record_error(c, SyncErrorClass::DeviceRejected, "401", Micros(9)).unwrap();
+        record_push_ok(c, Micros(9)).unwrap();
+        clear_error(c, Micros(9)).unwrap();
+        assert_eq!(read(c).unwrap(), cfg);
     }
 
     #[test]

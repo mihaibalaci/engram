@@ -147,10 +147,20 @@ pub(super) enum Status {
     NextViewAt(RepoId, Micros),
 }
 
+/// Record a status change, in one transaction that first checks the machine is still a
+/// client: a push or probe answered after `engram logout` committed changes nothing
+/// (review SYNC-4). A repository's in-memory gate follows its row as it is after the write,
+/// so a probe that finds a repository enabled on the server cannot turn on one the user
+/// opted out of meanwhile.
 pub(super) fn write_status(engine: &Arc<Engine>, status: &Status) -> RpcResult<()> {
     let now = Micros::now();
-    engine.with_store(|s| {
-        let c = s.conn();
+    let gate = engine.with_store(|s| {
+        let tx = s.conn().unchecked_transaction().map_err(internal)?;
+        let c: &rusqlite::Connection = &tx;
+        if !sync_config::is_client(c).map_err(internal)? {
+            return Ok(None);
+        }
+        let mut gate = None;
         match status {
             Status::Error(class, msg) => sync_config::record_error(c, *class, msg, now),
             Status::ClearError => sync_config::clear_error(c, now),
@@ -159,32 +169,46 @@ pub(super) fn write_status(engine: &Arc<Engine>, status: &Status) -> RpcResult<(
                     sync_config::record_error(c, SyncErrorClass::DeviceRejected, msg, now)
                 })
             }
-            Status::ServerState(repo, state) => {
-                sync_config::set_server_state(c, *repo, *state, now)
-            }
+            Status::ServerState(repo, state) => sync_config::set_server_state(c, *repo, *state, now)
+                .and_then(|()| {
+                    gate = Some((*repo, sync_config::is_enabled(c, *repo)?));
+                    Ok(())
+                }),
             Status::NextViewAt(repo, at) => sync_config::set_next_view_at(c, *repo, *at),
         }
-        .map_err(internal)
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        Ok(gate)
     })?;
-    if let Status::ServerState(repo, state) = status {
-        engine.set_repo_sync_enabled(*repo, *state == ServerRepoState::Ok);
+    if let Some((repo, enabled)) = gate {
+        engine.set_repo_sync_enabled(repo, enabled);
     }
     Ok(())
 }
 
 /// Store a new hotspots summary with its outbox row, replacing any older unsent one for the
 /// same repository (only the newest matters), and schedule the next.
+///
+/// The summary is computed outside the writer lock and can take a while, so the transaction
+/// checks again that the machine is a client and the repository is opted in and not refused
+/// by the server. A summary computed across a logout or `sync disable` is dropped, and
+/// `None` is returned (review SYNC-4).
 pub(super) fn insert_view_summary(
     engine: &Arc<Engine>,
     repo: RepoId,
     data: &ViewSummaryData,
     next_at: Micros,
-) -> RpcResult<String> {
+) -> RpcResult<Option<String>> {
     let id = engram_core::IntentId::new().to_string();
     let payload = serde_json::to_string(data).map_err(internal)?;
     let now = Micros::now();
-    let (removed, inserted) = engine.with_store(|s| {
+    let written = engine.with_store(|s| {
         let tx = s.conn().unchecked_transaction().map_err(internal)?;
+        if !(sync_config::is_client(&tx).map_err(internal)?
+            && sync_config::is_enabled(&tx, repo).map_err(internal)?)
+        {
+            return Ok(None);
+        }
         let removed = tx
             .execute(
                 "DELETE FROM sync_outbox
@@ -217,20 +241,33 @@ pub(super) fn insert_view_summary(
         .map_err(internal)?;
         sync_config::set_next_view_at(&tx, repo, next_at).map_err(internal)?;
         tx.commit().map_err(internal)?;
-        Ok((removed as u64, u64::from(inserted)))
+        Ok(Some((removed as u64, u64::from(inserted))))
     })?;
+    let Some((removed, inserted)) = written else {
+        return Ok(None);
+    };
     engine.sync_gate.note_acked(removed);
     engine.sync_gate.note_enqueued(inserted);
-    Ok(id)
+    Ok(Some(id))
 }
 
-/// The committed `engram.toml` forbids sync for this repository: delete its pending rows, mark
-/// it `forbidden` and turn its gate off, in one transaction.
+/// The committed `engram.toml` forbids sync for this repository: delete its pending rows and
+/// the summaries only they referenced, mark it `forbidden` and turn its gate off, in one
+/// transaction.
 pub(super) fn opt_out(engine: &Arc<Engine>, repo: RepoId) -> RpcResult<u64> {
     let now = Micros::now();
     let removed = engine.with_store(|s| {
         let tx = s.conn().unchecked_transaction().map_err(internal)?;
         let n = outbox::delete_pending_for_repo(&tx, repo).map_err(internal)?;
+        // A summary is kept while a dead letter still names it, as `clear_dead` expects
+        // (review SYNC-6, LOW-4).
+        tx.execute(
+            "DELETE FROM sync_view_summary
+              WHERE repo_id = ?1
+                AND id NOT IN (SELECT subject_id FROM sync_outbox WHERE kind = 'view_summary')",
+            [repo],
+        )
+        .map_err(internal)?;
         sync_config::set_server_state(&tx, repo, ServerRepoState::Forbidden, now)
             .map_err(internal)?;
         tx.commit().map_err(internal)?;

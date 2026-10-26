@@ -283,8 +283,12 @@ fn a_delivered_view_summary_is_deleted_and_a_new_one_replaces_an_unsent_one() {
         rows: Vec::new(),
         rows_truncated: false,
     };
-    let first = insert_view_summary(&f.engine, f.repo, &data, Micros(100)).unwrap();
-    let second = insert_view_summary(&f.engine, f.repo, &data, Micros(200)).unwrap();
+    let first = insert_view_summary(&f.engine, f.repo, &data, Micros(100))
+        .unwrap()
+        .unwrap();
+    let second = insert_view_summary(&f.engine, f.repo, &data, Micros(200))
+        .unwrap()
+        .unwrap();
     assert_ne!(first, second);
     assert_eq!(f.sql::<i64>("SELECT COUNT(*) FROM sync_view_summary"), 1);
     assert_eq!(f.pending(), 1);
@@ -329,13 +333,83 @@ fn opt_out_deletes_pending_rows_and_keeps_the_counter_true() {
         f.enqueue(OutboxKind::Intent, &IntentId::new().to_string());
     }
     assert_eq!(f.engine.sync_gate.outbox_len(), 4);
-    assert_eq!(opt_out(&f.engine, f.repo).unwrap(), 4);
+    insert_view_summary(&f.engine, f.repo, &summary(), Micros(100))
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.engine.sync_gate.outbox_len(), 5);
+    assert_eq!(opt_out(&f.engine, f.repo).unwrap(), 5);
     assert_eq!(f.engine.sync_gate.outbox_len(), f.pending());
     assert_eq!(
         f.sql::<String>("SELECT server_state FROM sync_repo"),
         "forbidden"
     );
+    assert_eq!(
+        f.sql::<i64>("SELECT COUNT(*) FROM sync_view_summary"),
+        0,
+        "review SYNC-6: the unsent summary goes with its reference"
+    );
 }
+
+fn summary() -> ViewSummaryData {
+    ViewSummaryData {
+        computed_at: 10,
+        window_days: 90,
+        history_measured: true,
+        rows: Vec::new(),
+        rows_truncated: false,
+    }
+}
+
+#[test]
+fn a_summary_computed_across_a_logout_or_an_opt_out_is_dropped() {
+    // Review SYNC-4: the summary is computed outside the writer lock; the insert checks the
+    // mode and the opt-in again inside its transaction.
+    let f = fx();
+    f.engine
+        .with_store(|s| sync_config::disable_repo(s.conn(), f.repo, Micros(2)).map_err(internal))
+        .unwrap();
+    assert_eq!(
+        insert_view_summary(&f.engine, f.repo, &summary(), Micros(100)).unwrap(),
+        None
+    );
+    f.engine
+        .with_store(|s| {
+            sync_config::enable_repo(s.conn(), f.repo, None, "w", Micros(3)).unwrap();
+            sync_config::set_local(s.conn(), Micros(4)).map_err(internal)
+        })
+        .unwrap();
+    assert_eq!(
+        insert_view_summary(&f.engine, f.repo, &summary(), Micros(100)).unwrap(),
+        None
+    );
+    assert_eq!(f.sql::<i64>("SELECT COUNT(*) FROM sync_view_summary"), 0);
+    assert_eq!(f.sql::<i64>("SELECT COUNT(*) FROM sync_outbox"), 0);
+    assert_eq!(f.engine.sync_gate.outbox_len(), 0);
+}
+
+#[test]
+fn status_answered_after_a_logout_changes_nothing() {
+    // Review SYNC-4: a push in flight at logout must not leave a rejected token state or an
+    // error on the local-mode row.
+    let f = fx();
+    f.engine
+        .with_store(|s| sync_config::set_local(s.conn(), Micros(4)).map_err(internal))
+        .unwrap();
+    write_status(&f.engine, &Status::TokenRejected("rejected".into())).unwrap();
+    write_status(
+        &f.engine,
+        &Status::Error(SyncErrorClass::Transient, "timed out".into()),
+    )
+    .unwrap();
+    write_status(&f.engine, &Status::NextViewAt(f.repo, Micros(77))).unwrap();
+    assert_eq!(f.sql::<String>("SELECT token_state FROM sync_config"), "none");
+    assert!(
+        f.sql::<Option<String>>("SELECT last_error FROM sync_config")
+            .is_none()
+    );
+    assert_ne!(f.sql::<i64>("SELECT next_view_at FROM sync_repo"), 77);
+}
+
 
 #[test]
 fn status_writes_land_where_status_and_doctor_read_them() {

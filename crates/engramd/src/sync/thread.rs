@@ -206,12 +206,19 @@ impl Run {
         }
 
         // Repositories the server disabled: one event, now and then.
-        if let Some(sleep) = self.probe_disabled() {
+        if let Some(sleep) = self.probe_disabled(signal) {
             return sleep;
         }
 
         // 3–7.
-        self.push_cycle()
+        self.push_cycle(signal)
+    }
+
+    /// Checked before every push: a stop signal, or a logout that has turned the gate off
+    /// but not yet signalled the thread, ends the cycle before anything more is sent
+    /// (design §5.6, review SYNC-4). Rows not pushed stay pending.
+    fn must_stop(&self, signal: &Signal) -> bool {
+        signal.stopped() || !self.engine.sync_gate.is_client()
     }
 
     fn parts(&self) -> (&Client, &Token) {
@@ -267,9 +274,14 @@ impl Run {
             match crate::views::health::hotspots_summary(reader, &w) {
                 Ok(result) => {
                     let data = summary_data(&result, now);
-                    if let Err(e) = acks::insert_view_summary(&self.engine, w.repo_id, &data, next)
-                    {
-                        tracing::warn!(error = %e.message, "sync: could not store a view summary");
+                    match acks::insert_view_summary(&self.engine, w.repo_id, &data, next) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            tracing::debug!("sync: the repository was opted out meanwhile; summary dropped");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e.message, "sync: could not store a view summary");
+                        }
                     }
                 }
                 Err(e) => {
@@ -282,7 +294,7 @@ impl Run {
 
     /// Repositories with `server_state = 'disabled'`: every `disabled_probe`, send the oldest
     /// pending event alone. An accepted or duplicate ack turns the repository back on.
-    fn probe_disabled(&mut self) -> Option<Duration> {
+    fn probe_disabled(&mut self, signal: &Signal) -> Option<Duration> {
         let reader = self.reader()?;
         let repos = sync_config::repos(reader).ok()?;
         let now = Instant::now();
@@ -321,6 +333,9 @@ impl Run {
                 continue;
             };
             let batch = built.batch(std::slice::from_ref(sent), false, &new_batch_id());
+            if self.must_stop(signal) {
+                return Some(self.timing.idle_poll);
+            }
             let (client, token) = self.parts();
             if let Outcome::Acked(resp) = engram_sync::push::push(client, token, &batch) {
                 let back = resp.acks.iter().any(|a| {
@@ -398,7 +413,7 @@ impl Run {
         Some(out)
     }
 
-    fn push_cycle(&mut self) -> Duration {
+    fn push_cycle(&mut self, signal: &Signal) -> Duration {
         let idle = self.timing.idle_poll;
         let Some(reader) = self.reader() else {
             return idle;
@@ -434,7 +449,7 @@ impl Run {
                 self.timing.catch_up
             };
         }
-        match self.deliver(&built) {
+        match self.deliver(&built, signal) {
             Delivered::All => {
                 self.attempt = 0;
                 if full { self.timing.catch_up } else { idle }
@@ -474,13 +489,16 @@ impl Run {
     }
 
     /// Push `built`, splitting on a size or unnamed-event refusal, and apply every answer.
-    fn deliver(&mut self, built: &Built) -> Delivered {
+    fn deliver(&mut self, built: &Built, signal: &Signal) -> Delivered {
         let mut queue: Vec<Vec<Sent>> = vec![built.sent.clone()];
         let mut settled_pending: &[Settled] = &built.settled;
         let mut gaps_pending = !built.gaps.is_empty();
         while let Some(mut part) = queue.pop() {
             if part.is_empty() {
                 continue;
+            }
+            if self.must_stop(signal) {
+                return Delivered::Stop(self.timing.idle_poll);
             }
             let batch = built.batch(&part, gaps_pending, &new_batch_id());
             let outcome = {
