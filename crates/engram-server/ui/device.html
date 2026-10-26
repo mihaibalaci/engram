@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approve a device · Engram</title>
+<script src="/ui/device.js" defer></script>
+</head>
+<body>
+<main>
+<h1>Approve a device</h1>
+<p>A laptop is asking to sync its Engram metadata to your account. Approve it only if you just
+ran <code>engram login</code> and the code below matches the one in your terminal.</p>
+<form id="lookup">
+  <label for="code">Code</label>
+  <input id="code" name="code" autocomplete="off" spellcheck="false" maxlength="9" placeholder="XXXX-XXXX">
+  <button type="submit">Look up</button>
+</form>
+<section id="request" hidden>
+  <h2>Request</h2>
+  <dl>
+    <dt>Code</dt><dd id="r-code"></dd>
+    <dt>Device name</dt><dd id="r-name"></dd>
+    <dt>Client version</dt><dd id="r-version"></dd>
+    <dt>Requested at</dt><dd id="r-time"></dd>
+    <dt>Requested from</dt><dd id="r-ip"></dd>
+  </dl>
+  <p>
+    <button type="button" id="approve">Approve</button>
+    <button type="button" id="deny">Deny</button>
+  </p>
+</section>
+<p id="status" role="status"></p>
+</main>
+</body>
+</html>
