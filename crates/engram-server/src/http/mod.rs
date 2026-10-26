@@ -6,6 +6,8 @@
 //! route the guard built from its `RouteSpec` (Host check on browser routes, then
 //! authentication, role and CSRF), then the handler.
 
+pub mod assets;
+pub mod console_api;
 pub mod device_api;
 pub mod guard;
 pub mod middleware;
@@ -13,6 +15,7 @@ pub mod pages;
 pub mod routes;
 pub mod sync_api;
 pub mod tls;
+pub mod ui_api;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -139,8 +142,9 @@ pub enum ApiError {
     Invalid(&'static str),
     /// 429 + `Retry-After`.
     TooMany(u64),
-    /// 501: a route of a later phase; its guard already runs.
-    NotImplemented,
+    /// 409 `{"error": <word>}`: the change conflicts with the current state
+    /// (`last_admin`, `name_taken`, …).
+    Conflict(&'static str),
 }
 
 impl IntoResponse for ApiError {
@@ -169,11 +173,9 @@ impl IntoResponse for ApiError {
             )
                 .into_response(),
             Self::TooMany(secs) => too_many(secs),
-            Self::NotImplemented => (
-                StatusCode::NOT_IMPLEMENTED,
-                Json(json!({"error": "not_implemented"})),
-            )
-                .into_response(),
+            Self::Conflict(word) => {
+                (StatusCode::CONFLICT, Json(json!({ "error": word }))).into_response()
+            }
         }
     }
 }

@@ -4,13 +4,11 @@
 //! is the only place routes are registered: it iterates the table and wraps each handler
 //! in the guard built from that spec's `auth`, `min_role` and `csrf`. The guard therefore
 //! comes from the table, not from the handler, and a handler cannot be reached without it.
-//! The team-UI and console routes of the next phase are already in the table and already
-//! guarded; their handlers answer 501 until they are implemented.
+//! Every route has its own [`RouteId`] and handler; none answers 501.
 //!
 //! The authorization-matrix rows ([`MATRIX`]) list, for each route, the status every kind
-//! of principal must get. The inventory test fails when a route has no row. Rows marked
-//! `pending` belong to routes whose handlers come in the next phase (FEAT-004 removes the
-//! marker when it adds `tests/authz_matrix.rs`, which runs every row against a server).
+//! of principal must get. The inventory test fails when a route has no row, and
+//! `tests/authz_matrix.rs` runs every row against a real server.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +17,9 @@ use axum::http::Method;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{MethodFilter, MethodRouter, on};
 
-use super::{ApiError, AppState, device_api, guard, middleware, pages, sync_api};
+use super::{
+    ApiError, AppState, assets, console_api, device_api, guard, middleware, pages, sync_api, ui_api,
+};
 use crate::auth::Role;
 
 /// How a route authenticates its caller.
@@ -74,8 +74,24 @@ pub enum RouteId {
     UiMyDeviceRevoke,
     UiDeviceDescribe,
     UiDeviceDecision,
-    /// A console route of the next phase.
-    Console,
+    ConsoleActivity,
+    ConsoleUsers,
+    ConsoleUser,
+    ConsoleUserApprove,
+    ConsoleUserRole,
+    ConsoleUserDisable,
+    ConsoleUserEnable,
+    ConsoleDeviceRevoke,
+    ConsoleTeams,
+    ConsoleTeamCreate,
+    ConsoleTeamRename,
+    ConsoleTeamDelete,
+    ConsoleTeamMemberAdd,
+    ConsoleTeamMemberRemove,
+    ConsoleRepos,
+    ConsoleRepoDisable,
+    ConsoleRepoEnable,
+    ConsoleAudit,
 }
 
 #[derive(Debug, Clone)]
@@ -344,7 +360,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         false,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleActivity,
     ),
     r(
         GET,
@@ -353,7 +369,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         false,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleUsers,
     ),
     r(
         GET,
@@ -362,7 +378,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         false,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleUser,
     ),
     r(
         POST,
@@ -371,7 +387,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleUserApprove,
     ),
     r(
         POST,
@@ -380,7 +396,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleUserRole,
     ),
     r(
         POST,
@@ -389,7 +405,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleUserDisable,
     ),
     r(
         POST,
@@ -398,7 +414,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleUserEnable,
     ),
     r(
         POST,
@@ -407,7 +423,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleDeviceRevoke,
     ),
     r(
         GET,
@@ -416,7 +432,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         false,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleTeams,
     ),
     r(
         POST,
@@ -425,7 +441,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleTeamCreate,
     ),
     r(
         POST,
@@ -434,7 +450,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleTeamRename,
     ),
     r(
         POST,
@@ -443,7 +459,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleTeamDelete,
     ),
     r(
         POST,
@@ -452,7 +468,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleTeamMemberAdd,
     ),
     r(
         POST,
@@ -461,7 +477,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleTeamMemberRemove,
     ),
     r(
         GET,
@@ -470,7 +486,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         false,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleRepos,
     ),
     r(
         POST,
@@ -479,7 +495,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleRepoDisable,
     ),
     r(
         POST,
@@ -488,7 +504,7 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         true,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleRepoEnable,
     ),
     r(
         GET,
@@ -497,42 +513,56 @@ pub static ROUTES: &[RouteSpec] = &[
         ADMIN,
         false,
         Browser,
-        RouteId::Console,
+        RouteId::ConsoleAudit,
     ),
 ];
 
-async fn not_implemented() -> ApiError {
-    ApiError::NotImplemented
-}
-
 fn endpoint(filter: MethodFilter, id: RouteId) -> MethodRouter<AppState> {
+    use RouteId as R;
     match id {
-        RouteId::Healthz => on(filter, pages::healthz),
-        RouteId::LoginPage => on(filter, pages::login_page),
-        RouteId::PendingPage => on(filter, pages::pending_page),
-        RouteId::Asset => on(filter, pages::asset),
-        RouteId::GithubStart => on(filter, pages::github_start),
-        RouteId::GithubCallback => on(filter, pages::github_callback),
-        RouteId::OidcStart => on(filter, pages::oidc_start),
-        RouteId::OidcCallback => on(filter, pages::oidc_callback),
-        RouteId::Logout => on(filter, pages::logout),
-        RouteId::DeviceAuthorize => on(filter, device_api::authorize),
-        RouteId::DeviceToken => on(filter, device_api::token),
-        RouteId::SyncPush => on(filter, sync_api::push),
-        RouteId::SyncStatus => on(filter, device_api::sync_status),
-        RouteId::DeviceRevokeSelf => on(filter, device_api::revoke_self),
-        RouteId::DevicePage => on(filter, pages::device_page),
-        RouteId::UiMe => on(filter, pages::me),
-        RouteId::UiDeviceDescribe => on(filter, device_api::describe),
-        RouteId::UiDeviceDecision => on(filter, device_api::decision),
-        RouteId::SpaShell
-        | RouteId::UiTimeline
-        | RouteId::UiIntent
-        | RouteId::UiRiskyFiles
-        | RouteId::UiFilters
-        | RouteId::UiMyDevices
-        | RouteId::UiMyDeviceRevoke
-        | RouteId::Console => on(filter, not_implemented),
+        R::Healthz => on(filter, pages::healthz),
+        R::LoginPage => on(filter, pages::login_page),
+        R::PendingPage => on(filter, pages::pending_page),
+        R::Asset => on(filter, assets::asset),
+        R::GithubStart => on(filter, pages::github_start),
+        R::GithubCallback => on(filter, pages::github_callback),
+        R::OidcStart => on(filter, pages::oidc_start),
+        R::OidcCallback => on(filter, pages::oidc_callback),
+        R::Logout => on(filter, pages::logout),
+        R::DeviceAuthorize => on(filter, device_api::authorize),
+        R::DeviceToken => on(filter, device_api::token),
+        R::SyncPush => on(filter, sync_api::push),
+        R::SyncStatus => on(filter, device_api::sync_status),
+        R::DeviceRevokeSelf => on(filter, device_api::revoke_self),
+        R::SpaShell => on(filter, assets::spa_shell),
+        R::DevicePage => on(filter, assets::device_page),
+        R::UiMe => on(filter, ui_api::me),
+        R::UiTimeline => on(filter, ui_api::timeline),
+        R::UiIntent => on(filter, ui_api::intent),
+        R::UiRiskyFiles => on(filter, ui_api::risky_files),
+        R::UiFilters => on(filter, ui_api::filters),
+        R::UiMyDevices => on(filter, ui_api::my_devices),
+        R::UiMyDeviceRevoke => on(filter, ui_api::revoke_my_device),
+        R::UiDeviceDescribe => on(filter, device_api::describe),
+        R::UiDeviceDecision => on(filter, device_api::decision),
+        R::ConsoleActivity => on(filter, console_api::activity),
+        R::ConsoleUsers => on(filter, console_api::users),
+        R::ConsoleUser => on(filter, console_api::user),
+        R::ConsoleUserApprove => on(filter, console_api::approve),
+        R::ConsoleUserRole => on(filter, console_api::role),
+        R::ConsoleUserDisable => on(filter, console_api::disable),
+        R::ConsoleUserEnable => on(filter, console_api::enable),
+        R::ConsoleDeviceRevoke => on(filter, console_api::revoke_device),
+        R::ConsoleTeams => on(filter, console_api::teams),
+        R::ConsoleTeamCreate => on(filter, console_api::create_team),
+        R::ConsoleTeamRename => on(filter, console_api::rename_team),
+        R::ConsoleTeamDelete => on(filter, console_api::delete_team),
+        R::ConsoleTeamMemberAdd => on(filter, console_api::add_member),
+        R::ConsoleTeamMemberRemove => on(filter, console_api::remove_member),
+        R::ConsoleRepos => on(filter, console_api::repos),
+        R::ConsoleRepoDisable => on(filter, console_api::disable_repo),
+        R::ConsoleRepoEnable => on(filter, console_api::enable_repo),
+        R::ConsoleAudit => on(filter, console_api::audit),
     }
 }
 
@@ -609,15 +639,12 @@ pub enum Expect {
     Handler,
 }
 
-/// One route's row: the status each principal must get, in [`PRINCIPALS`] order, and whether
-/// its handler is still to come.
+/// One route's row: the status each principal must get, in [`PRINCIPALS`] order.
 #[derive(Debug, Clone)]
 pub struct MatrixRow {
     pub method: Method,
     pub path: &'static str,
     pub expect: [Expect; 11],
-    /// The handler is a later phase's; the row's statuses are the guard's.
-    pub pending: bool,
 }
 
 const H: Expect = Expect::Handler;
@@ -735,24 +762,23 @@ const PAGE_VIEWER: [Expect; 11] = [
     H,
 ];
 
-const fn row(method: Method, path: &'static str, expect: [Expect; 11], pending: bool) -> MatrixRow {
+const fn row(method: Method, path: &'static str, expect: [Expect; 11]) -> MatrixRow {
     MatrixRow {
         method,
         path,
         expect,
-        pending,
     }
 }
 
 pub static MATRIX: &[MatrixRow] = &[
-    row(GET, "/healthz", PUBLIC, false),
-    row(GET, "/login", PUBLIC, false),
-    row(GET, "/pending", PUBLIC, false),
-    row(GET, "/ui/{file}", PUBLIC, false),
-    row(GET, "/auth/github/start", PUBLIC, false),
-    row(GET, "/auth/oidc/{id}/start", PUBLIC, false),
-    row(GET, "/auth/github/callback", PUBLIC, false),
-    row(GET, "/auth/oidc/{id}/callback", PUBLIC, false),
+    row(GET, "/healthz", PUBLIC),
+    row(GET, "/login", PUBLIC),
+    row(GET, "/pending", PUBLIC),
+    row(GET, "/ui/{file}", PUBLIC),
+    row(GET, "/auth/github/start", PUBLIC),
+    row(GET, "/auth/oidc/{id}/start", PUBLIC),
+    row(GET, "/auth/github/callback", PUBLIC),
+    row(GET, "/auth/oidc/{id}/callback", PUBLIC),
     // Logout allows pending users and answers 401 to a disabled one (the session is deleted).
     row(
         POST,
@@ -770,117 +796,89 @@ pub static MATRIX: &[MatrixRow] = &[
             s(403),
             s(403),
         ],
-        false,
     ),
-    row(POST, "/api/v1/device/authorize", PUBLIC, false),
-    row(POST, "/api/v1/device/token", PUBLIC, false),
-    row(POST, "/api/v1/sync/push", DEVICE_MEMBER, false),
-    row(GET, "/api/v1/sync/status", DEVICE_MEMBER, false),
-    row(POST, "/api/v1/device/revoke-self", DEVICE_MEMBER, false),
-    row(GET, "/", PAGE_VIEWER, true),
-    row(GET, "/device", PAGE_VIEWER, false),
+    row(POST, "/api/v1/device/authorize", PUBLIC),
+    row(POST, "/api/v1/device/token", PUBLIC),
+    row(POST, "/api/v1/sync/push", DEVICE_MEMBER),
+    row(GET, "/api/v1/sync/status", DEVICE_MEMBER),
+    row(POST, "/api/v1/device/revoke-self", DEVICE_MEMBER),
+    row(GET, "/", PAGE_VIEWER),
+    row(GET, "/device", PAGE_VIEWER),
     row(
         GET,
         "/api/v1/ui/me",
         [H, H, H, H, s(401), s(401), s(401), s(401), s(401), H, H],
-        false,
     ),
-    row(GET, "/api/v1/ui/timeline", SESSION_GET_VIEWER, true),
-    row(GET, "/api/v1/ui/intents/{id}", SESSION_GET_VIEWER, true),
-    row(GET, "/api/v1/ui/risky-files", SESSION_GET_VIEWER, true),
-    row(GET, "/api/v1/ui/filters", SESSION_GET_VIEWER, true),
-    row(GET, "/api/v1/ui/my/devices", SESSION_GET_VIEWER, true),
+    row(GET, "/api/v1/ui/timeline", SESSION_GET_VIEWER),
+    row(GET, "/api/v1/ui/intents/{id}", SESSION_GET_VIEWER),
+    row(GET, "/api/v1/ui/risky-files", SESSION_GET_VIEWER),
+    row(GET, "/api/v1/ui/filters", SESSION_GET_VIEWER),
+    row(GET, "/api/v1/ui/my/devices", SESSION_GET_VIEWER),
     row(
         POST,
         "/api/v1/ui/my/devices/{id}/revoke",
         SESSION_POST_VIEWER,
-        true,
     ),
-    row(
-        GET,
-        "/api/v1/ui/device/{user_code}",
-        SESSION_GET_MEMBER,
-        false,
-    ),
-    row(
-        POST,
-        "/api/v1/ui/device/decision",
-        SESSION_POST_MEMBER,
-        false,
-    ),
-    row(GET, "/api/v1/console/activity", SESSION_GET_ADMIN, true),
-    row(GET, "/api/v1/console/users", SESSION_GET_ADMIN, true),
-    row(GET, "/api/v1/console/users/{id}", SESSION_GET_ADMIN, true),
+    row(GET, "/api/v1/ui/device/{user_code}", SESSION_GET_MEMBER),
+    row(POST, "/api/v1/ui/device/decision", SESSION_POST_MEMBER),
+    row(GET, "/api/v1/console/activity", SESSION_GET_ADMIN),
+    row(GET, "/api/v1/console/users", SESSION_GET_ADMIN),
+    row(GET, "/api/v1/console/users/{id}", SESSION_GET_ADMIN),
     row(
         POST,
         "/api/v1/console/users/{id}/approve",
         SESSION_POST_ADMIN,
-        true,
     ),
-    row(
-        POST,
-        "/api/v1/console/users/{id}/role",
-        SESSION_POST_ADMIN,
-        true,
-    ),
+    row(POST, "/api/v1/console/users/{id}/role", SESSION_POST_ADMIN),
     row(
         POST,
         "/api/v1/console/users/{id}/disable",
         SESSION_POST_ADMIN,
-        true,
     ),
     row(
         POST,
         "/api/v1/console/users/{id}/enable",
         SESSION_POST_ADMIN,
-        true,
     ),
     row(
         POST,
         "/api/v1/console/devices/{id}/revoke",
         SESSION_POST_ADMIN,
-        true,
     ),
-    row(GET, "/api/v1/console/teams", SESSION_GET_ADMIN, true),
-    row(POST, "/api/v1/console/teams", SESSION_POST_ADMIN, true),
+    row(GET, "/api/v1/console/teams", SESSION_GET_ADMIN),
+    row(POST, "/api/v1/console/teams", SESSION_POST_ADMIN),
     row(
         POST,
         "/api/v1/console/teams/{id}/rename",
         SESSION_POST_ADMIN,
-        true,
     ),
     row(
         POST,
         "/api/v1/console/teams/{id}/delete",
         SESSION_POST_ADMIN,
-        true,
     ),
     row(
         POST,
         "/api/v1/console/teams/{id}/members",
         SESSION_POST_ADMIN,
-        true,
     ),
     row(
         POST,
         "/api/v1/console/teams/{id}/members/{uid}/remove",
         SESSION_POST_ADMIN,
-        true,
     ),
-    row(GET, "/api/v1/console/repos", SESSION_GET_ADMIN, true),
+    row(GET, "/api/v1/console/repos", SESSION_GET_ADMIN),
     row(
         POST,
         "/api/v1/console/repos/{id}/disable",
         SESSION_POST_ADMIN,
-        true,
     ),
     row(
         POST,
         "/api/v1/console/repos/{id}/enable",
         SESSION_POST_ADMIN,
-        true,
     ),
-    row(GET, "/api/v1/console/audit", SESSION_GET_ADMIN, true),
+    row(GET, "/api/v1/console/audit", SESSION_GET_ADMIN),
 ];
 
 /// The matrix row of a route.
@@ -991,22 +989,18 @@ mod tests {
         }
     }
 
+    /// Each route has its own handler (no shared placeholder such as a 501 stub).
     #[test]
-    fn this_phase_marks_exactly_the_next_phases_routes_pending() {
+    fn every_route_has_its_own_handler_id() {
+        let mut seen = HashSet::new();
         for spec in ROUTES {
-            let row = matrix_row(&spec.method, spec.path).unwrap();
-            let later = matches!(
+            assert!(
+                seen.insert(format!("{:?}", spec.id)),
+                "{:?} is used by more than one route ({} {})",
                 spec.id,
-                RouteId::SpaShell
-                    | RouteId::UiTimeline
-                    | RouteId::UiIntent
-                    | RouteId::UiRiskyFiles
-                    | RouteId::UiFilters
-                    | RouteId::UiMyDevices
-                    | RouteId::UiMyDeviceRevoke
-                    | RouteId::Console
+                spec.method,
+                spec.path
             );
-            assert_eq!(row.pending, later, "{} {}", spec.method, spec.path);
         }
     }
 

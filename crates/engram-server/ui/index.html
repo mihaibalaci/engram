@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engram · team</title>
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <span class="brand">Engram</span>
+  <nav id="tabs" aria-label="Sections"></nav>
+  <span class="spacer"></span>
+  <span id="whoami" class="muted"></span>
+  <button type="button" id="signout">Sign out</button>
+</header>
+<main>
+  <p id="banner" role="alert" hidden></p>
+  <section id="view" aria-live="polite"></section>
+</main>
+<dialog id="confirm">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <p class="actions">
+      <button type="submit" value="cancel" id="confirm-cancel">Cancel</button>
+      <button type="submit" value="ok" id="confirm-ok" class="danger">Confirm</button>
+    </p>
+  </form>
+</dialog>
+</body>
+</html>

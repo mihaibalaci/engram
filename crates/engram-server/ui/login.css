@@ -1,0 +1,33 @@
+/* Sign-in, pending and device-approval pages. Hand-written; no external fonts. */
+:root {
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 15px;
+  color: #1d2330;
+  background: #f6f7f9;
+}
+body { margin: 0; }
+main {
+  max-width: 480px;
+  margin: 64px auto;
+  padding: 24px 28px;
+  background: #fff;
+  border: 1px solid #d9dde4;
+  border-radius: 8px;
+}
+h1 { font-size: 20px; margin-top: 0; }
+h2 { font-size: 16px; }
+ul { list-style: none; padding: 0; }
+li { margin: 8px 0; }
+li a {
+  display: block;
+  padding: 8px 12px;
+  border: 1px solid #2459c4;
+  border-radius: 6px;
+  color: #2459c4;
+  text-decoration: none;
+}
+li a:hover { background: #eef3fc; }
+p[role="alert"] { padding: 8px 12px; background: #fde7e5; border-radius: 6px; }
+button, input { font: inherit; padding: 4px 10px; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; }
+dd { margin: 0; }

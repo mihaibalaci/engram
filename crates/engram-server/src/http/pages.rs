@@ -126,7 +126,7 @@ fn page(title: &str, body: &str, script: Option<&str>) -> Html<String> {
     Html(format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{} · Engram</title>{script}</head><body><main>{body}</main></body></html>\n",
+         <title>{} · Engram</title><link rel=\"stylesheet\" href=\"/ui/login.css\">{script}</head><body><main>{body}</main></body></html>\n",
         html_escape(title)
     ))
 }
@@ -176,70 +176,6 @@ pub async fn pending_page() -> Html<String> {
          <p><button type=\"button\" id=\"signout\">Sign out</button></p>",
         Some("pending.js"),
     )
-}
-
-/// Assets, from a compile-time allow-list; anything else is 404.
-pub const ASSETS: &[(&str, &str, &str)] = &[
-    (
-        "pending.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../ui/pending.js"),
-    ),
-    (
-        "device.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../ui/device.js"),
-    ),
-];
-
-pub const DEVICE_HTML: &str = include_str!("../../ui/device.html");
-
-pub async fn asset(Path(file): Path<String>) -> Response {
-    match ASSETS.iter().find(|(name, _, _)| *name == file) {
-        Some((_, ct, body)) => ([(header::CONTENT_TYPE, *ct)], *body).into_response(),
-        None => ApiError::NotFound.into_response(),
-    }
-}
-
-pub async fn device_page() -> Html<&'static str> {
-    Html(DEVICE_HTML)
-}
-
-pub async fn me(
-    State(st): State<AppState>,
-    Extension(s): Extension<SessionCtx>,
-) -> Result<Json<Value>, ApiError> {
-    let c = st.conn("me").await?;
-    let row = c
-        .query_one(
-            "SELECT provider, login, display_name, email FROM users WHERE id = $1",
-            &[&s.user_id],
-        )
-        .await
-        .map_err(|e| st.db_fail("me", e.into()))?;
-    let teams: Vec<String> = c
-        .query(
-            "SELECT t.name FROM teams t JOIN team_members m ON m.team_id = t.id WHERE m.user_id = $1 ORDER BY t.name",
-            &[&s.user_id],
-        )
-        .await
-        .map_err(|e| st.db_fail("me", e.into()))?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    Ok(Json(json!({
-        "user": {
-            "id": s.user_id,
-            "provider": row.get::<_, String>(0),
-            "login": row.get::<_, Option<String>>(1),
-            "display_name": row.get::<_, Option<String>>(2),
-            "email": row.get::<_, Option<String>>(3),
-        },
-        "role": s.role.as_str(),
-        "status": s.status.as_str(),
-        "teams": teams,
-        "csrf": s.csrf,
-    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -690,26 +626,5 @@ mod tests {
             error_text("<script>alert(1)</script>"),
             "Sign-in failed. Please try again."
         );
-    }
-
-    /// No HTML sink in any served script (same rule as the local UI, design §9.2).
-    #[test]
-    fn assets_use_no_html_sinks() {
-        let mut sources: Vec<(&str, &str)> = ASSETS.iter().map(|(n, _, b)| (*n, *b)).collect();
-        sources.push(("device.html", DEVICE_HTML));
-        for (name, src) in sources {
-            for sink in [
-                "innerHTML",
-                "outerHTML",
-                "insertAdjacentHTML",
-                "document.write",
-                "eval(",
-                "new Function",
-            ] {
-                assert!(!src.contains(sink), "{name} uses {sink}");
-            }
-        }
-        assert!(!DEVICE_HTML.contains("<script>"), "no inline script");
-        assert!(!DEVICE_HTML.contains("style="), "no inline style");
     }
 }

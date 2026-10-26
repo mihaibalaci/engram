@@ -318,7 +318,7 @@ async fn status_decides_what_a_session_reaches() {
 
 #[tokio::test]
 #[ignore = "needs ENGRAM_TEST_DATABASE_URL (a real Postgres)"]
-async fn next_phase_routes_are_guarded_already() {
+async fn console_and_team_ui_routes_are_guarded() {
     let s = TestServer::start("").await;
     let member = s.user("m", Role::Member, UserStatus::Active).await;
     let admin = s.user("a", Role::Admin, UserStatus::Active).await;
@@ -327,18 +327,19 @@ async fn next_phase_routes_are_guarded_already() {
     let mut a = s.browser();
     a.set_session(&s.session(admin).await);
     assert_eq!(m.get("/api/v1/console/users").await.status, 403);
-    assert_eq!(a.get("/api/v1/console/users").await.status, 501);
+    assert_eq!(a.get("/api/v1/console/users").await.status, 200);
     let csrf = a.csrf().await;
     assert_eq!(
         a.post("/api/v1/console/teams", None, None).await.status,
         403,
         "CSRF first"
     );
+    // Past the guard: the handler refuses the missing body.
     assert_eq!(
         a.post("/api/v1/console/teams", Some(&csrf), None)
             .await
             .status,
-        501
+        400
     );
     assert_eq!(s.browser().get("/api/v1/ui/timeline").await.status, 401);
     assert_eq!(
