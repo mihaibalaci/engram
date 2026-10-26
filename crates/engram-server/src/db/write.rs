@@ -11,7 +11,7 @@
 //! of row may change after insert, both only for their own user:
 //!
 //! - an intent, when the incoming `updated_at` (its `version`) is greater: older never
-//!   overwrites newer;
+//!   overwrites newer, also between concurrent pushes (the comparison is in the `UPDATE`);
 //! - a burst stored with attribution `none` that arrives again attributed (adoption): it
 //!   leaves the timeline and appears under its intent.
 //!
@@ -241,10 +241,13 @@ async fn store_event(
     match &e.data {
         EventData::Intent(_) => {
             let stored: i64 = existing.get(1);
+            // The version precondition is inside the UPDATE as well: a concurrent push of a
+            // newer version may commit between the SELECT and here, and the row lock makes
+            // this statement re-check its WHERE against that newer row.
             if version > stored {
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE events SET body = $3, version = $4, occurred_at = $5, repo_display = $6
-                      WHERE kind = 'intent' AND id = $1 AND user_id = $2",
+                      WHERE kind = 'intent' AND id = $1 AND user_id = $2 AND version < $4",
                     &[
                         &e.id,
                         &who.user_id,
@@ -255,7 +258,9 @@ async fn store_event(
                     ],
                 )
                 .await?;
-                return Ok(ack(e, AckStatus::Accepted, None));
+                if changed == 1 {
+                    return Ok(ack(e, AckStatus::Accepted, None));
+                }
             }
         }
         EventData::Burst(b) => {
