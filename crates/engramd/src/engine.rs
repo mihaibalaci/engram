@@ -2403,9 +2403,15 @@ impl Engine {
                 // A failed restore is finished (and enqueued) too, so the count is read
                 // whatever the outcome.
                 let enqueued = journal.enqueued();
-                if sync == Decision::Gap {
-                    engram_store::outbox::record_gap(s.conn(), w.repo_id, Micros::now())
-                        .map_err(internal)?;
+                // Over the cap, the restore's gap. Counted only for an applied restore, so
+                // the count stays a lower bound ("at least N"), and never allowed to turn
+                // that applied restore into an error: it is logged instead (review SYNC-5).
+                if sync == Decision::Gap
+                    && applied.is_ok()
+                    && let Err(e) =
+                        engram_store::outbox::record_gap(s.conn(), w.repo_id, Micros::now())
+                {
+                    tracing::warn!(error = %e, "could not count a restore the full sync outbox left out");
                 }
                 Ok((applied, enqueued))
             })?;
