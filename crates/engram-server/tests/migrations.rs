@@ -124,7 +124,10 @@ async fn a_failing_migration_rolls_back_and_leaves_the_previous_version() {
     assert_eq!(migrate::run(&mut c, 6).await.unwrap(), 1);
     let locks: i64 = sql
         .query_one(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'",
+            // This database only: the other tests of this file migrate their own databases
+            // concurrently, and pg_locks is cluster-wide.
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
             &[],
         )
         .await
