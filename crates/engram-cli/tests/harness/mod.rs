@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+pub mod stub_server;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

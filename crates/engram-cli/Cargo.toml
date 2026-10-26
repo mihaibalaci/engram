@@ -25,4 +25,8 @@ thiserror = "2.0.17"
 
 [dev-dependencies]
 engram-git.workspace = true
+# The sync tests' stub server checks every pushed body with the server's own validator.
+engram-wire.workspace = true
+# The sync tests read the daemon's index directly (read-only) to count outbox rows.
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 tempfile = "3.27.0"
