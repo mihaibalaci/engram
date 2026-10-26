@@ -632,7 +632,7 @@ pub const PRINCIPALS: &[Principal] = &[
 ];
 
 /// What a principal must get from a route. `Handler` means "past the guard": the status is
-/// the handler's own (for example 400 on an empty body), never 401/403.
+/// the handler's own (for example 400 on an empty body), never 401/403 and never 5xx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expect {
     Status(u16),

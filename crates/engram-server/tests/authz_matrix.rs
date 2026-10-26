@@ -6,7 +6,8 @@
 //! foreign Origin.
 //!
 //! `Expect::Status(n)` must be exactly `n`. `Expect::Handler` means the request got past the
-//! guard: the handler's own answer (200, 204, 302, 400, 404, 409, 429 …), never 401 or 403.
+//! guard and the handler answered on its own terms (200, 204, 302, 400, 404, 409, 429 …):
+//! never 401 or 403, and never a 5xx, so a handler that fails or panics fails its cell.
 //! No route answers 501. Every session and every working device token is fresh per request,
 //! so one row's logout, revoke or lockout never changes the principal of the next.
 
@@ -198,7 +199,7 @@ async fn ac28_every_route_for_every_principal() {
             assert_ne!(got, 501, "{method} {} answered 501", row.path);
             let ok = match row.expect[i] {
                 Expect::Status(want) => got == want,
-                Expect::Handler => got != 401 && got != 403,
+                Expect::Handler => got != 401 && got != 403 && got < 500,
             };
             if !ok {
                 failures.push(format!(
