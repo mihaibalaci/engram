@@ -812,6 +812,10 @@ fn logout_deletes_the_outbox_and_the_token() {
     stub.set_push(Push::AckAll);
     let out = h.ok(&["logout"]);
     assert!(out.contains("local mode"), "{out}");
+    assert!(
+        dropped_by_logout(&out) > 0,
+        "logout says how many queued events it dropped: {out}"
+    );
     assert_eq!(outbox(&h), 0);
     assert!(!h.state().join("device.token").exists());
     assert_eq!(stub.with(|s| s.revoked), 1, "the server was told");
@@ -829,6 +833,139 @@ fn logout_deletes_the_outbox_and_the_token() {
         !h.ok(&["doctor"]).contains("sync"),
         "local doctor has no sync checks"
     );
+}
+
+/// The N of logout's "Deleted N queued event(s) that had not reached the server." line.
+fn dropped_by_logout(out: &str) -> u64 {
+    out.lines()
+        .find_map(|l| {
+            l.strip_prefix("Deleted ")?
+                .strip_suffix(" queued event(s) that had not reached the server.")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no dropped-events line in: {out}"))
+}
+
+/// What a login must leave alone: the sign-in, the opt-ins, and the outbox rows other than
+/// the hotspots summary, which the sync thread may add at any moment.
+fn sign_in_and_queue(h: &Harness) -> (Vec<Option<String>>, i64, Vec<(i64, String, String, i64)>) {
+    let c = db(h);
+    let cfg = c
+        .query_row(
+            "SELECT server_url, device_id, identity FROM sync_config",
+            [],
+            |r| Ok(vec![r.get(0)?, r.get(1)?, r.get(2)?]),
+        )
+        .unwrap();
+    let enabled = c
+        .query_row("SELECT COUNT(*) FROM sync_repo WHERE enabled = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut stmt = c
+        .prepare(
+            "SELECT seq, kind, subject_id, touch FROM sync_outbox
+              WHERE kind != 'view_summary' ORDER BY seq",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    (cfg, enabled, rows)
+}
+
+/// Review SYNC-3: signed in to A, a login to B is refused before B is contacted, and nothing
+/// about the sign-in, the opt-ins or the queue changes.
+#[test]
+fn a_login_to_another_server_is_refused_and_changes_nothing() {
+    let a = Stub::start();
+    let b = Stub::start();
+    let h = enabled(&a);
+    a.set_push(Push::Down);
+    burst(&h, "a.txt", "1\n");
+    let before = sign_in_and_queue(&h);
+    assert!(!before.2.is_empty() && before.1 == 1, "{before:?}");
+
+    let (stdout, stderr, ok) = h.engram(&["login", &b.url(), "--no-browser"]);
+    assert!(!ok, "{stdout}");
+    assert!(
+        stderr.contains(&format!(
+            "already signed in to {} as {IDENTITY}; run `engram logout` first",
+            a.url()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(sign_in_and_queue(&h), before);
+    assert_eq!(b.with(|s| s.requests), 0, "server B was never contacted");
+    assert!(h.state().join("device.token").exists());
+    assert_eq!(status(&h)["mode"], "client");
+}
+
+/// The recovery path stays open: signing in again to the same server, spelled with an
+/// upper-case scheme and a trailing slash, keeps the queue and the opt-ins, and the queue is
+/// then delivered.
+#[test]
+fn a_re_login_to_the_same_server_keeps_the_outbox_and_the_opt_ins() {
+    let a = Stub::start();
+    let h = enabled(&a);
+    a.set_push(Push::Down);
+    burst(&h, "a.txt", "1\n");
+    let before = sign_in_and_queue(&h);
+    assert!(!before.2.is_empty());
+
+    let out = h.ok(&[
+        "login",
+        &format!("HTTP://127.0.0.1:{}/", a.port),
+        "--no-browser",
+    ]);
+    assert!(
+        out.contains(&format!("Signed in as {IDENTITY} on {}.", a.url())),
+        "{out}"
+    );
+    assert_eq!(sign_in_and_queue(&h), before);
+    a.set_push(Push::AckAll);
+    assert!(
+        wait_until(30, || pending(&h) == 0),
+        "the kept queue is delivered"
+    );
+}
+
+/// Switching servers the supported way: logout says what it drops, and the login to B starts
+/// clean, with nothing carried over and nothing more sent to A.
+#[test]
+fn logout_then_a_login_to_another_server_works() {
+    let a = Stub::start();
+    let b = Stub::start();
+    let h = enabled(&a);
+    a.set_push(Push::Down);
+    burst(&h, "a.txt", "1\n");
+    let queued = pending(&h) as u64;
+    assert!(queued > 0);
+
+    let out = h.ok(&["logout"]);
+    assert!(dropped_by_logout(&out) >= queued, "{out}");
+    let out = h.ok(&["login", &b.url(), "--no-browser"]);
+    assert!(
+        out.contains(&format!("Signed in as {IDENTITY} on {}.", b.url())),
+        "{out}"
+    );
+    assert_eq!(status(&h)["server_url"], b.url());
+    assert_eq!(outbox(&h), 0, "nothing queued for A carries over");
+    assert_eq!(
+        count(&h, "SELECT COUNT(*) FROM sync_repo WHERE enabled = 1"),
+        0,
+        "no opt-in carries over"
+    );
+
+    let to_a = a.push_count();
+    h.ok(&["sync", "enable"]);
+    burst(&h, "b.txt", "2\n");
+    assert!(b.wait(30, |s| !s.pushes.is_empty()), "B receives the new events");
+    assert!(wait_until(30, || pending(&h) == 0));
+    assert_eq!(a.push_count(), to_a, "nothing more goes to A");
 }
 
 /// A server that hands back a `file://` verification URL gets nothing opened or stored.

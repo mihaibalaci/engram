@@ -565,7 +565,7 @@ impl Engine {
             )
             .map(Response::SyncLogin),
             Call::SyncLoginPoll => crate::sync::rpc::login_poll(self).map(Response::SyncPoll),
-            Call::SyncLogout => crate::sync::rpc::logout(self).map(|()| Response::Done),
+            Call::SyncLogout => crate::sync::rpc::logout(self).map(Response::SyncCleared),
             Call::SyncEnable {
                 path,
                 prompts,

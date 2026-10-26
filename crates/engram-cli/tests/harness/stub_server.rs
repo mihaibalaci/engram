@@ -55,6 +55,8 @@ pub struct State {
     pub duplicates: Vec<(String, String)>,
     pub probes: u32,
     pub revoked: u32,
+    /// Every request received, on any route.
+    pub requests: u32,
     /// Drop the connection, after recording the batch as accepted, on the next N pushes.
     pub drop_after_accept: u32,
     /// Hold the answer to the next push that carries an event of this kind, until `release`.
@@ -87,6 +89,7 @@ impl Stub {
                 duplicates: Vec::new(),
                 probes: 0,
                 revoked: 0,
+                requests: 0,
                 drop_after_accept: 0,
                 hold_kind: None,
                 held: 0,
@@ -199,6 +202,7 @@ fn serve(shared: &Arc<(Mutex<State>, Condvar)>, mut s: TcpStream, port: u16) {
     if reader.read_line(&mut line).unwrap_or(0) == 0 {
         return;
     }
+    shared.0.lock().unwrap().requests += 1;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let path = parts.next().unwrap_or("").to_owned();

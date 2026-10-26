@@ -527,6 +527,8 @@ pub struct DeadLetterInfo {
     pub dead_at: Option<i64>,
 }
 
+/// How many outbox rows a call deleted: the dead letters for `SyncClearDead`, the queued
+/// (pending) events that never reached the server for `SyncLogout`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncCleared {
     pub removed: u64,

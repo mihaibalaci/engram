@@ -1048,9 +1048,14 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
         )?,
         Command::Logout => {
             let r = c.call(Call::SyncLogout)?;
-            emit(cli, &r, |_| {
+            emit(cli, &r, |r| {
                 println!("Signed out. This machine is in local mode; nothing further leaves it.");
-                println!("Everything that was queued for the server was deleted.");
+                if let Response::SyncCleared(c) = r {
+                    println!(
+                        "Deleted {} queued event(s) that had not reached the server.",
+                        c.removed
+                    );
+                }
             });
         }
         Command::Sync { command } => {

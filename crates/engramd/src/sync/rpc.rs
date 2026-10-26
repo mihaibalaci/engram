@@ -97,6 +97,8 @@ pub fn login_start(
         return Err(invalid("--ca-bundle must be an absolute path"));
     }
     let name = device_name(given_name)?;
+    // Before anything is sent to the new server.
+    refuse_other_server(engine, &server)?;
     let c = client(&server, ca_bundle)?;
     let auth = device::authorize(&c, &name, super::build::CLIENT_VERSION).map_err(refused)?;
     let info = SyncLoginInfo {
@@ -119,6 +121,35 @@ pub fn login_start(
         expires_at: Instant::now() + auth.expires_in,
     });
     Ok(info)
+}
+
+/// While signed in, a login is accepted only to the same server (design §3, review SYNC-3).
+///
+/// Signing in again to the same server, for example after a 401, keeps the outbox and the
+/// opt-ins: that is the recovery path. A different server would otherwise inherit both, so
+/// events queued for one server, prompt text included, would be sent to another, and the old
+/// device would stay registered. Switching servers therefore goes through `engram logout`,
+/// which revokes the old device, says how many queued events it drops, and disables every
+/// opt-in. URLs are compared in their normalised form, so case and a trailing slash do not
+/// make a different server.
+fn refuse_other_server(engine: &Arc<Engine>, server: &ServerUrl) -> RpcResult<()> {
+    let cfg = engine.with_store(|s| sync_config::read(s.conn()).map_err(internal))?;
+    if cfg.mode != SyncMode::Client {
+        return Ok(());
+    }
+    let same = cfg
+        .server_url
+        .as_deref()
+        .and_then(|u| engram_sync::parse_server_url(u).ok())
+        .is_some_and(|current| current.same_server(server));
+    if same {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "already signed in to {} as {}; run `engram logout` first",
+        cfg.server_url.as_deref().unwrap_or("another server"),
+        cfg.identity.as_deref().unwrap_or("an unknown identity")
+    )))
 }
 
 fn poll_state(state: &str) -> SyncPollInfo {
@@ -222,6 +253,8 @@ fn login_complete(
     identity: &str,
 ) -> RpcResult<()> {
     assert_off_watch_thread()?;
+    // Checked again: another login may have completed while this one waited for approval.
+    refuse_other_server(engine, &p.server)?;
     let (state_dir, _) = engine
         .sync
         .paths()
@@ -255,8 +288,9 @@ fn login_complete(
     Ok(())
 }
 
-/// `SyncLogout`: back to local mode.
-pub fn logout(engine: &Arc<Engine>) -> RpcResult<()> {
+/// `SyncLogout`: back to local mode. Returns how many queued events were dropped, so a user
+/// switching servers knows what never reached the old one.
+pub fn logout(engine: &Arc<Engine>) -> RpcResult<SyncCleared> {
     assert_off_watch_thread()?;
     let cfg = engine.with_store(|s| sync_config::read(s.conn()).map_err(internal))?;
     let token_path = engine.sync.paths().map(|(dir, _)| dir.join(TOKEN_FILE));
@@ -279,15 +313,17 @@ pub fn logout(engine: &Arc<Engine>) -> RpcResult<()> {
         w.set_sync_enabled(false);
     }
     let now = Micros::now();
-    engine.with_store(|s| {
+    let dropped = engine.with_store(|s| {
         let tx = s.conn().unchecked_transaction().map_err(internal)?;
+        let dropped = outbox::pending_count(&tx).map_err(internal)?;
         outbox::delete_all(&tx).map_err(internal)?;
         tx.execute("DELETE FROM sync_view_summary", [])
             .map_err(internal)?;
         sync_config::set_local(&tx, now).map_err(internal)?;
         // Opt-in rows are kept, all disabled, so a later login re-enables nothing silently.
         sync_config::disable_all(&tx, now).map_err(internal)?;
-        tx.commit().map_err(internal)
+        tx.commit().map_err(internal)?;
+        Ok(dropped)
     })?;
     if let Some(path) = token_path {
         match std::fs::remove_file(&path) {
@@ -306,7 +342,7 @@ pub fn logout(engine: &Arc<Engine>) -> RpcResult<()> {
         *g = None;
     }
     super::stop(engine, Duration::from_secs(3))?;
-    Ok(())
+    Ok(SyncCleared { removed: dropped })
 }
 
 /// The repository a sync command names: attached (resolved like every other command), or
@@ -751,7 +787,7 @@ mod tests {
     fn logout_goes_local_and_empties_the_outbox() {
         let (engine, repo) = engine_with_repo();
         enqueue(&engine, repo, 3);
-        logout(&engine).unwrap();
+        assert_eq!(logout(&engine).unwrap().removed, 3, "logout reports what it drops");
         assert_eq!(pending(&engine), 0);
         assert_eq!(engine.sync_gate.outbox_len(), 0);
         assert!(!engine.sync_gate.is_client());
@@ -917,6 +953,30 @@ mod tests {
         *engine.sync.login.lock().unwrap() = Some(pending_login(a, "code-a"));
         let err = login_poll(&engine).unwrap_err();
         assert!(err.message.contains("no state directory"), "{}", err.message);
+    }
+
+    #[test]
+    fn while_signed_in_only_the_same_server_is_accepted() {
+        // Review SYNC-3. Signed in to http://127.0.0.1:9 as github:octocat.
+        let (engine, repo) = engine_with_repo();
+        enqueue(&engine, repo, 2);
+        let e = login_start(&engine, "http://127.0.0.1:10", None, None).unwrap_err();
+        assert_eq!(
+            e.message,
+            "already signed in to http://127.0.0.1:9 as github:octocat; run `engram logout` first"
+        );
+        assert!(
+            refuse_other_server(
+                &engine,
+                &engram_sync::parse_server_url("HTTP://127.0.0.1:9/").unwrap()
+            )
+            .is_ok(),
+            "the same server, spelled differently"
+        );
+        assert_eq!(pending(&engine), 2);
+        let s = status(&engine).unwrap();
+        assert_eq!(s.server_url.as_deref(), Some("http://127.0.0.1:9"));
+        assert!(s.repos[0].enabled);
     }
 
     #[test]

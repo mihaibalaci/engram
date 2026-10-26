@@ -224,6 +224,19 @@ impl ServerUrl {
         &self.parsed
     }
 
+    /// Whether two server URLs name the same server: scheme, host (already lower-cased),
+    /// port (an explicit default port counts as none) and base path (already without a
+    /// trailing slash). The loopback names are not merged here: a device is signed in to the
+    /// URL it was given.
+    #[must_use]
+    pub fn same_server(&self, other: &Self) -> bool {
+        let (a, b) = (&self.parsed, &other.parsed);
+        a.scheme == b.scheme
+            && a.host == b.host
+            && a.effective_port() == b.effective_port()
+            && a.path == b.path
+    }
+
     /// `{server}{path}` for an API path that starts with `/`.
     #[must_use]
     pub fn join(&self, path: &str) -> String {
@@ -303,6 +316,26 @@ mod tests {
                 .join("/api/v1/sync/push"),
             "https://e.example/x/api/v1/sync/push"
         );
+    }
+
+    #[test]
+    fn the_same_server_ignores_case_a_trailing_slash_and_a_default_port() {
+        let a = parse_server_url("https://engram.example/base").unwrap();
+        for same in [
+            "HTTPS://Engram.Example/base/",
+            "https://engram.example:443/base",
+        ] {
+            assert!(a.same_server(&parse_server_url(same).unwrap()), "{same}");
+        }
+        for other in [
+            "https://engram.example",
+            "https://engram.example/other",
+            "https://engram.example:8443/base",
+            "https://other.example/base",
+            "http://127.0.0.1/base",
+        ] {
+            assert!(!a.same_server(&parse_server_url(other).unwrap()), "{other}");
+        }
     }
 
     #[test]
