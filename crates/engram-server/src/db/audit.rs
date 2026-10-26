@@ -21,6 +21,42 @@ pub mod action {
     pub const DEVICE_REVOKED: &str = "device_revoked";
     pub const DEVICE_CODE_LOCKOUT: &str = "device_code_lockout";
     pub const DEVICE_TOKEN_REJECTED: &str = "device_token_rejected";
+    pub const USER_APPROVED: &str = "user_approved";
+    pub const USER_ROLE_CHANGED: &str = "user_role_changed";
+    pub const USER_DISABLED: &str = "user_disabled";
+    pub const USER_ENABLED: &str = "user_enabled";
+    pub const TEAM_CREATED: &str = "team_created";
+    pub const TEAM_RENAMED: &str = "team_renamed";
+    pub const TEAM_DELETED: &str = "team_deleted";
+    pub const TEAM_MEMBER_ADDED: &str = "team_member_added";
+    pub const TEAM_MEMBER_REMOVED: &str = "team_member_removed";
+    pub const REPO_DISABLED: &str = "repo_disabled";
+    pub const REPO_ENABLED: &str = "repo_enabled";
+
+    /// Every action, for the console's action filter (design §9.4).
+    pub const ALL: &[&str] = &[
+        SERVER_START,
+        LOGIN_SUCCESS,
+        LOGIN_FAILURE,
+        LOGOUT,
+        BOOTSTRAP_ADMIN,
+        DEVICE_APPROVED,
+        DEVICE_DENIED,
+        DEVICE_REVOKED,
+        DEVICE_CODE_LOCKOUT,
+        DEVICE_TOKEN_REJECTED,
+        USER_APPROVED,
+        USER_ROLE_CHANGED,
+        USER_DISABLED,
+        USER_ENABLED,
+        TEAM_CREATED,
+        TEAM_RENAMED,
+        TEAM_DELETED,
+        TEAM_MEMBER_ADDED,
+        TEAM_MEMBER_REMOVED,
+        REPO_DISABLED,
+        REPO_ENABLED,
+    ];
 }
 
 /// `user_agent` is cut to this many characters.

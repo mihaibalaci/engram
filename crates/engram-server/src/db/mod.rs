@@ -6,9 +6,11 @@
 //! into a log flood. Every statement is parameterized (threat model T38); no SQL text is
 //! ever built from input.
 
+pub mod admin;
 pub mod audit;
 pub mod migrate;
 pub mod provision;
+pub mod read;
 pub mod write;
 
 use std::fmt;

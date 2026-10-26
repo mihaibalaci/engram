@@ -35,6 +35,7 @@ use crate::auth::{Role, UserStatus, csrf};
 use crate::clock::secs;
 use crate::db::audit::{self, Origin, action};
 use crate::db::provision::{parse_role, parse_status};
+use crate::db::read::Viewer;
 
 /// The signed-in browser user, for handlers behind a session guard.
 #[derive(Debug, Clone)]
@@ -110,6 +111,10 @@ pub async fn guard(
         },
         _ => match session(&st, spec, &parts).await {
             Ok(ctx) => {
+                // The only place a `Viewer` is made: from the session just checked.
+                parts
+                    .extensions
+                    .insert(Viewer::from_checked_session(ctx.user_id, ctx.role));
                 parts.extensions.insert(ctx);
             }
             Err(r) => return r,
