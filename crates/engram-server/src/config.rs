@@ -12,7 +12,9 @@
 //! 3. Values: `public_url` is http(s) with a host and no path, query or credentials;
 //!    discovery and GitHub base URLs are `https`, or `http` only on a loopback host (tests);
 //!    OIDC ids are `[a-z0-9-]{1,32}` and unique; bootstrap specs are in a known form; a
-//!    non-loopback `listen` needs `[tls]`.
+//!    non-loopback `listen` needs `[tls]`; `database.host` is a Unix socket directory or a
+//!    loopback address (the pool does not encrypt). A parse error shows its line and column,
+//!    never the source line, which could hold a secret.
 //! 4. Secrets come inline or from an environment variable (inline wins when both are set)
 //!    and are wrapped in [`Secret`], so `{:?}` of a `Config` prints `(redacted)` for each.
 //!
@@ -401,8 +403,7 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 
 /// Parse and validate `text`. `env` supplies secrets not written inline. No file checks.
 pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
-    let raw: RawConfig =
-        toml::from_str(text).map_err(|e| ConfigError(format!("server.toml: {e}")))?;
+    let raw: RawConfig = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
     let public_url = PublicUrl::parse(&raw.public_url)?;
     let listen_text = raw.listen.as_deref().unwrap_or(DEFAULT_LISTEN);
     let listen: SocketAddr = listen_text.parse().map_err(|_| {
@@ -446,6 +447,14 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config,
     };
     if database.pool_size == 0 || database.pool_size > 256 {
         return err("database.pool_size must be 1..=256");
+    }
+    // The pool speaks to Postgres without TLS, so only a local server is accepted: a Unix
+    // socket directory or a loopback address (R-SEC-2: Postgres bound to localhost).
+    if !database.host.starts_with('/') && !is_loopback_host(&database.host) {
+        return err(format!(
+            "database.host {:?}: must be a Unix socket directory or a loopback address (the connection is not encrypted)",
+            database.host
+        ));
     }
 
     let github = match raw.github {
@@ -646,6 +655,29 @@ fn outbound_url(raw: &str, key: &str) -> Result<Url, ConfigError> {
 
 fn is_loopback_host(h: &str) -> bool {
     matches!(h, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+/// A `toml` error without the source excerpt it normally quotes: the offending line may
+/// hold a secret (an unquoted `client_secret`, say). Only the position is shown, plus the
+/// message when it names keys only (unknown, missing or duplicate key); a type or syntax
+/// message can quote the value, so it is replaced by a generic hint.
+fn toml_error(text: &str, e: &toml::de::Error) -> ConfigError {
+    let at = e.span().map_or_else(String::new, |span| {
+        let before = &text.as_bytes()[..span.start.min(text.len())];
+        let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+        let column = before.iter().rev().take_while(|&&b| b != b'\n').count() + 1;
+        format!(" at line {line}, column {column}")
+    });
+    let msg = e.message();
+    let names_keys_only = ["unknown field", "missing field", "duplicate key"]
+        .iter()
+        .any(|p| msg.starts_with(p));
+    let what = if names_keys_only {
+        msg.lines().next().unwrap_or(msg)
+    } else {
+        "invalid value or syntax (the text is not shown; check quoting and types)"
+    };
+    ConfigError(format!("server.toml{at}: {what}"))
 }
 
 fn valid_oidc_id(id: &str) -> bool {
@@ -913,6 +945,37 @@ mod tests {
         let ok =
             format!("listen = \"0.0.0.0:8480\"\n{MIN}\n[tls]\ncert = \"/c.pem\"\nkey = \"/k.pem\"");
         assert!(parse(&ok, &no_env).is_ok());
+    }
+
+    #[test]
+    fn the_database_must_be_local() {
+        for ok in ["/var/run/postgresql", "localhost", "127.0.0.1", "::1"] {
+            let text = format!("{MIN}\n[database]\nhost = \"{ok}\"");
+            assert!(parse(&text, &no_env).is_ok(), "{ok}");
+        }
+        let e = parse_err(&format!("{MIN}\n[database]\nhost = \"db.example\""));
+        assert_eq!(
+            e,
+            "database.host \"db.example\": must be a Unix socket directory or a loopback address (the connection is not encrypted)"
+        );
+        assert!(
+            parse_err(&format!("{MIN}\n[database]\nhost = \"10.0.0.5\"")).contains("database.host")
+        );
+    }
+
+    #[test]
+    fn a_parse_error_names_the_position_but_never_quotes_the_line() {
+        let text = format!("{MIN}\n[github]\nclient_id = \"a\"\nclient_secret = gh-secret-9f1x\n");
+        let e = parse_err(&text);
+        assert!(!e.contains("gh-secret-9f1x"), "{e}");
+        assert!(e.starts_with("server.toml at line 4, column "), "{e}");
+        let text = format!("{MIN}\n[database]\nport = \"db-pass-77\"\n");
+        let e = parse_err(&text);
+        assert!(!e.contains("db-pass-77"), "{e}");
+        assert!(e.contains("line 3"), "{e}");
+        // Messages that name keys only are kept.
+        let e = parse_err(&format!("{MIN}\nlisten_addr = \"x\""));
+        assert!(e.contains("unknown field `listen_addr`"), "{e}");
     }
 
     #[test]
