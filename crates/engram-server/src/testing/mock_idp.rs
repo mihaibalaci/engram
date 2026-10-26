@@ -73,6 +73,8 @@ pub enum TokenMode {
     UnpublishedKey,
     /// Two audiences and no `azp`.
     ExtraAudience,
+    /// `aud` is this client alone, but `azp` names another client.
+    ForeignAzp,
 }
 
 struct Key {
@@ -387,6 +389,7 @@ fn make_id_token(g: &mut IdpState, grant: &Grant) -> String {
         }
         TokenMode::WrongNonce => claims["nonce"] = json!("not-the-nonce"),
         TokenMode::ExtraAudience => claims["aud"] = json!([g.client_id, "another-client"]),
+        TokenMode::ForeignAzp => claims["azp"] = json!("another-client"),
         _ => {}
     }
     let payload = b64url(claims.to_string().as_bytes());

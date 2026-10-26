@@ -173,13 +173,14 @@ async fn each_bad_id_token_is_refused_with_no_session() {
         (TokenMode::AlgNone, "unsigned"),
         (TokenMode::Hs256, "algorithm"),
         (TokenMode::ExtraAudience, "audience"),
+        (TokenMode::ForeignAzp, "azp"),
     ] {
         idp.set_mode(mode);
         let mut b = s.browser();
         let r = login(&mut b).await;
         assert_refused(&s, &r, "token_invalid", Some(check)).await;
     }
-    assert_eq!(failures(&s).await.len(), 7);
+    assert_eq!(failures(&s).await.len(), 8);
     assert_eq!(
         s.count("SELECT count(*) FROM users").await,
         0,
@@ -369,4 +370,40 @@ async fn the_login_page_lists_providers_and_maps_errors_to_fixed_text() {
     // An unknown provider is 404, and an unconfigured GitHub too.
     assert_eq!(b.get("/auth/oidc/nope/start").await.status, 404);
     assert_eq!(b.get("/auth/github/start").await.status, 404);
+}
+
+/// Review SEC-1: the provider id in a callback path is request text. An unconfigured one is
+/// 404 before the limiter, the state check and any log or audit write, even with a cookie
+/// that matches `state`; so is the GitHub callback when `[github]` is not configured.
+#[tokio::test]
+#[ignore = "needs ENGRAM_TEST_DATABASE_URL (a real Postgres)"]
+async fn a_callback_for_an_unconfigured_provider_is_404_and_writes_nothing() {
+    let (s, _idp) = setup().await;
+    let id = format!(
+        "{}%0Aforged%20log%20line%0A{}",
+        "x".repeat(150),
+        "y".repeat(150)
+    );
+    let mut b = s.browser();
+    b.cookies.insert("engram_login".to_owned(), "x".to_owned());
+    for path in [
+        format!("/auth/oidc/{id}/callback?state=x"),
+        "/auth/oidc/nope/callback?state=x&code=c".to_owned(),
+        "/auth/github/callback?state=x&code=c".to_owned(),
+    ] {
+        let r = b.get(&path).await;
+        assert_eq!(r.status, 404, "{path}: {}", r.body);
+    }
+    assert_eq!(s.audit_count("login_failure").await, 0);
+    // Far more than the 20/min login limit: none of them was counted.
+    for _ in 0..25 {
+        assert_eq!(b.get("/auth/oidc/nope/callback?state=x").await.status, 404);
+    }
+    let r = b.get("/auth/oidc/mock/callback?state=x").await;
+    assert_eq!(
+        r.status, 302,
+        "a configured provider still answers: {}",
+        r.body
+    );
+    assert_eq!(s.audit_count("login_failure").await, 1);
 }

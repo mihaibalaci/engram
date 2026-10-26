@@ -498,6 +498,16 @@ async fn complete(
     provider: Provider<'_>,
     q: &HashMap<String, String>,
 ) -> Response {
+    // An unconfigured provider is 404 before anything is counted, logged or audited, so
+    // every provider key that reaches a log line or an audit row is a configured id and
+    // never text from the request path.
+    let configured = match provider {
+        Provider::Github => st.github.is_some(),
+        Provider::Oidc(id) => st.oidc_provider(id).is_some(),
+    };
+    if !configured {
+        return ApiError::NotFound.into_response();
+    }
     let now = st.now();
     if let Err(retry) = st.limits.login.check(meta.ip(), now) {
         return too_many(retry);
