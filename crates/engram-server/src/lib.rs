@@ -20,6 +20,7 @@ pub mod clock;
 pub mod config;
 pub mod db;
 pub mod http;
+pub mod install;
 pub mod maintenance;
 pub mod ratelimit;
 pub mod secret;

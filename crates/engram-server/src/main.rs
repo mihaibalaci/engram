@@ -3,8 +3,8 @@
 //! Parsed strictly, like `engramd`: `serve`, `migrate` and `check-config` each take an
 //! optional `--config PATH` (default `/etc/engram/server.toml`) and nothing else;
 //! `--version` and `--help` stand alone; anything else exits 2 without reading a file or
-//! touching the database. `install` is reserved for the server installer (a later phase)
-//! and exits 2 until it exists.
+//! touching the database. `install` takes the server installer's own flags
+//! (`engram-server install --help`, design §10.3).
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +19,7 @@ commands:
   serve        [--config PATH]   run the server (default config /etc/engram/server.toml)
   migrate      [--config PATH]   apply database migrations and exit
   check-config [--config PATH]   validate the configuration and exit
-  install      ...               set up a server install (not available in this build yet)
+  install      [flags]           set up the server on this Linux host, as root (install --help)
   --version                      print the version and the build features
   --help                         print this help";
 
@@ -28,7 +28,7 @@ enum Cmd {
     Serve(PathBuf),
     Migrate(PathBuf),
     CheckConfig(PathBuf),
-    Install,
+    Install(Vec<String>),
     Version,
     Help,
 }
@@ -47,7 +47,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
         [c, rest @ ..] if c == "serve" => config_arg(rest).map(Cmd::Serve),
         [c, rest @ ..] if c == "migrate" => config_arg(rest).map(Cmd::Migrate),
         [c, rest @ ..] if c == "check-config" => config_arg(rest).map(Cmd::CheckConfig),
-        [c, ..] if c == "install" => Ok(Cmd::Install),
+        [c, rest @ ..] if c == "install" => Ok(Cmd::Install(rest.to_vec())),
         [] => Err("no command given".to_owned()),
         [c, ..] => Err(format!("unknown command {c:?}")),
     }
@@ -78,10 +78,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Cmd::Install => {
-            eprintln!("engram-server: install is not available in this build yet");
-            ExitCode::from(2)
-        }
+        Cmd::Install(rest) => engram_server::install::main(&rest),
         Cmd::CheckConfig(path) => match load(&path) {
             Ok(cfg) => {
                 println!(
@@ -151,7 +148,10 @@ mod tests {
             p(&["check-config"]),
             Ok(Cmd::CheckConfig(PathBuf::from(DEFAULT_PATH)))
         );
-        assert_eq!(p(&["install", "--mode", "server"]), Ok(Cmd::Install));
+        assert_eq!(
+            p(&["install", "--dry-run"]),
+            Ok(Cmd::Install(vec!["--dry-run".to_owned()]))
+        );
         for bad in [
             &[][..],
             &["--version", "x"],
