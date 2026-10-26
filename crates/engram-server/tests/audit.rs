@@ -1,6 +1,8 @@
-//! Audit log (design §9.4, AC-34 for the actions this phase implements): `UPDATE`, `DELETE`
-//! and `TRUNCATE` on `audit_log` fail; each action writes exactly one row with its fields; a
-//! mutation and its row commit together (an audit write that fails rolls the change back).
+//! Audit log (design §9.4, AC-34): `UPDATE`, `DELETE` and `TRUNCATE` on `audit_log` fail;
+//! every R-AUD-1 action (logins, logout, bootstrap, device approval/denial/revocation, the
+//! lockout and token rejections, server start, and every console action) writes exactly one
+//! row with its fields; a mutation and its row commit together (an audit write that fails
+//! rolls the change back). The owner's own-device revoke is in `tests/visibility.rs`.
 
 mod common;
 
@@ -220,6 +222,227 @@ async fn each_action_so_far_writes_one_row() {
     ] {
         assert!(!dump.contains(secret), "audit holds {secret}");
     }
+}
+
+/// AC-34 for the console: every R-AUD-1 console action writes exactly one row, with the
+/// admin as actor, its target, the caller's IP and user agent, and no secret.
+#[tokio::test]
+#[ignore = "needs ENGRAM_TEST_DATABASE_URL (a real Postgres)"]
+async fn each_console_action_writes_one_row() {
+    let s = TestServer::start("").await;
+    let root = s.user("root", Role::Admin, UserStatus::Active).await;
+    let pending = s.user("p", Role::Member, UserStatus::Pending).await;
+    let member = s.user("m", Role::Member, UserStatus::Active).await;
+    let (dev, token) = s.device(member, "m-laptop").await;
+    let r = common::repo("root-audit", "audited");
+    let b = common::batch(
+        vec![r.clone()],
+        vec![common::intent(
+            &r,
+            &common::ulid(),
+            "t",
+            s.now() - 5,
+            s.now() - 5,
+        )],
+    );
+    assert_eq!(common::push(&s, &token, &b).await.status, 200);
+    let repo_id: i64 = s.count("SELECT id FROM repos").await;
+    let raw = s.session(root).await;
+    let mut a = s.browser();
+    a.set_session(&raw);
+    let csrf = a.csrf().await;
+    let before: i64 = s.count("SELECT max(id) FROM audit_log").await;
+
+    let mut call = async |path: String, body: Option<serde_json::Value>| {
+        let r = a.post(&path, Some(&csrf), body).await;
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+        r.json()
+    };
+    call(format!("/api/v1/console/users/{pending}/approve"), None).await;
+    call(
+        format!("/api/v1/console/users/{member}/role"),
+        Some(json!({"role": "viewer"})),
+    )
+    .await;
+    call(format!("/api/v1/console/users/{member}/disable"), None).await;
+    call(format!("/api/v1/console/users/{member}/enable"), None).await;
+    call(format!("/api/v1/console/devices/{dev}/revoke"), None).await;
+    let team = call(
+        "/api/v1/console/teams".into(),
+        Some(json!({"name": "core"})),
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    call(
+        format!("/api/v1/console/teams/{team}/rename"),
+        Some(json!({"name": "platform"})),
+    )
+    .await;
+    call(
+        format!("/api/v1/console/teams/{team}/members"),
+        Some(json!({"user_id": member})),
+    )
+    .await;
+    call(
+        format!("/api/v1/console/teams/{team}/members/{member}/remove"),
+        None,
+    )
+    .await;
+    call(format!("/api/v1/console/teams/{team}/delete"), None).await;
+    call(format!("/api/v1/console/repos/{repo_id}/disable"), None).await;
+    call(format!("/api/v1/console/repos/{repo_id}/enable"), None).await;
+    // No-ops write nothing.
+    call(format!("/api/v1/console/repos/{repo_id}/enable"), None).await;
+    call(format!("/api/v1/console/devices/{dev}/revoke"), None).await;
+
+    let c = s.sql().await;
+    let rows = c
+        .query(
+            "SELECT action, actor_user_id, target_type, target_id, ip, user_agent, detail
+               FROM audit_log WHERE id > $1 ORDER BY id",
+            &[&before],
+        )
+        .await
+        .unwrap();
+    let got: Vec<(String, String, String, serde_json::Value)> = rows
+        .iter()
+        .map(|r| {
+            assert_eq!(r.get::<_, Option<i64>>(1), Some(root));
+            assert_eq!(r.get::<_, Option<String>>(4).as_deref(), Some("127.0.0.1"));
+            (
+                r.get(0),
+                r.get::<_, Option<String>>(2).unwrap(),
+                r.get::<_, Option<String>>(3).unwrap(),
+                r.get(6),
+            )
+        })
+        .collect();
+    let want = [
+        (
+            "user_approved",
+            "user",
+            pending.to_string(),
+            json!({"role": "member"}),
+        ),
+        (
+            "user_role_changed",
+            "user",
+            member.to_string(),
+            json!({"from": "member", "to": "viewer"}),
+        ),
+        (
+            "user_disabled",
+            "user",
+            member.to_string(),
+            json!({"from": "active"}),
+        ),
+        ("user_enabled", "user", member.to_string(), json!({})),
+        (
+            "device_revoked",
+            "device",
+            dev.to_string(),
+            json!({"by": "admin", "user_id": member}),
+        ),
+        (
+            "team_created",
+            "team",
+            team.to_string(),
+            json!({"name": "core"}),
+        ),
+        (
+            "team_renamed",
+            "team",
+            team.to_string(),
+            json!({"from": "core", "to": "platform"}),
+        ),
+        (
+            "team_member_added",
+            "team",
+            team.to_string(),
+            json!({"team": "platform", "user_id": member}),
+        ),
+        (
+            "team_member_removed",
+            "team",
+            team.to_string(),
+            json!({"team": "platform", "user_id": member}),
+        ),
+        (
+            "team_deleted",
+            "team",
+            team.to_string(),
+            json!({"name": "platform", "members": 0}),
+        ),
+        (
+            "repo_disabled",
+            "repo",
+            repo_id.to_string(),
+            json!({"name": "audited"}),
+        ),
+        (
+            "repo_enabled",
+            "repo",
+            repo_id.to_string(),
+            json!({"name": "audited"}),
+        ),
+    ];
+    let want: Vec<(String, String, String, serde_json::Value)> = want
+        .into_iter()
+        .map(|(a, t, i, d)| (a.to_owned(), t.to_owned(), i, d))
+        .collect();
+    assert_eq!(got, want);
+    let dump: String = c
+        .query_one(
+            "SELECT string_agg(row_to_json(a)::text, '\n') FROM audit_log a",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for secret in [raw.as_str(), csrf.as_str(), token.as_str()] {
+        assert!(!dump.contains(secret), "audit holds a secret");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs ENGRAM_TEST_DATABASE_URL (a real Postgres)"]
+async fn a_failed_audit_write_rolls_a_console_change_back() {
+    let s = TestServer::start("").await;
+    let root = s.user("root", Role::Admin, UserStatus::Active).await;
+    let member = s.user("m", Role::Member, UserStatus::Active).await;
+    let mut a = s.signed_in(root).await;
+    let csrf = a.csrf().await;
+    let c = s.sql().await;
+    c.batch_execute("ALTER TABLE audit_log RENAME TO audit_log_moved")
+        .await
+        .unwrap();
+    let r = a
+        .post(
+            "/api/v1/console/teams",
+            Some(&csrf),
+            Some(json!({"name": "core"})),
+        )
+        .await;
+    assert_eq!(r.status, 503);
+    let r = a
+        .post(
+            &format!("/api/v1/console/users/{member}/disable"),
+            Some(&csrf),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 503);
+    c.batch_execute("ALTER TABLE audit_log_moved RENAME TO audit_log")
+        .await
+        .unwrap();
+    assert_eq!(s.count("SELECT count(*) FROM teams").await, 0);
+    let status: String = c
+        .query_one("SELECT status FROM users WHERE id = $1", &[&member])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(status, "active");
 }
 
 #[tokio::test]
