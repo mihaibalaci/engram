@@ -2281,6 +2281,160 @@ the JSON (`edges_at_level` 40 020, `edges_truncated` true); the CLI line is cove
 unit test. The dead-code "at least" line has not been seen on a real budget-stopped page either,
 because the dead-code file budget equals the page size, so only the 1 200 ms clock can stop it.
 
+## 13c. Centralized tier
+
+An optional tier for teams of up to a few hundred developers, chosen at install time:
+`local` (everything above, unchanged), `client` (local plus a background push of metadata to a
+central server) and `server` (the new `engram-server` binary with PostgreSQL 16, SSO login, a team
+web UI and a management console). Restore never depends on the network, and the server has no
+route that could cause a worktree change. Decisions #28 to #42 in §14 record the choices.
+
+Source: [`diagrams/central-tier.mmd`](diagrams/central-tier.mmd), drawn from
+`crates/engramd/src/sync/`, `crates/engramd/src/sync_gate.rs`, `crates/engram-sync/src/`,
+`crates/engram-wire/src/` and `crates/engram-server/src/`.
+
+```mermaid
+graph LR
+    subgraph laptop["laptop in client mode (one per developer)"]
+        WATCH["watch thread per repository<br/>bursts, snapshots, restores<br/>(no network code; one gate check)"]
+        RPCT["RPC threads<br/>engram login / logout / sync …<br/>SyncLoginStart, SyncLoginPoll"]
+        SQLITE[("SQLite index, schema v6<br/>sync_outbox row written in the<br/>same transaction as its event")]
+        SYNC["engram-sync thread<br/>read-only connection; builds the<br/>engram-wire payload at push time,<br/>redacts secrets; backoff, offline catch-up"]
+        TOKEN["device.token<br/>0600, state dir 0700"]
+        WATCH -->|"insert intent / burst / snapshot / restore<br/>+ outbox reference row"| SQLITE
+        SQLITE -->|"pending rows"| SYNC
+        SYNC -->|"acks: accepted / duplicate / rejected"| SQLITE
+        RPCT --> TOKEN
+        SYNC --- TOKEN
+    end
+
+    subgraph host["server host"]
+        SERVER["engram-server (tokio + axum)<br/>127.0.0.1:8480 by default; TLS mode for a network address<br/>push ingest, device login, team UI, console,<br/>CSRF + session checks, rate limits, audit log"]
+        PG[("PostgreSQL 16<br/>localhost only, peer auth<br/>users, devices, events, audit_log")]
+        CFG["/etc/engram/server.toml<br/>0600 engram:engram<br/>provider client secrets"]
+        SERVER -->|"Unix socket"| PG
+        CFG --> SERVER
+    end
+
+    subgraph idps["identity providers"]
+        OIDC["company OIDC<br/>(Okta, Entra ID, Google, Keycloak)<br/>code flow + PKCE"]
+        GH["GitHub OAuth2<br/>user API for id, login, orgs"]
+    end
+
+    BROWSER["browser<br/>team UI and console<br/>session cookie, CSRF token"]
+
+    SYNC ==>|"HTTPS POST /api/v1/sync/push<br/>Bearer device token; metadata only:<br/>no file contents, no diffs, no snapshot objects"| SERVER
+    RPCT ==>|"POST /api/v1/device/authorize, /device/token"| SERVER
+    BROWSER ==>|"sign in, approve the device code at /device,<br/>timeline, risky files, console"| SERVER
+    SERVER -->|"redirect for sign-in"| OIDC
+    SERVER -->|"redirect for sign-in"| GH
+    SERVER -.->|"acks and retry hints only;<br/>no route can reach a worktree"| SYNC
+
+    classDef boundary stroke-dasharray: 5 5
+    class laptop,host,idps boundary
+```
+
+### Architecture
+
+Three crates were added. `engram-wire` is the contract: metadata-only request and response types
+(`deny_unknown_fields` at every level), the size limits and the one validator both ends run.
+`engram-sync` is the laptop's HTTPS transport (`ureq` 3 with rustls on ring, no redirects, no
+proxy, an optional CA bundle as the only trusted roots), the device-login calls and the backoff
+arithmetic. Only `engramd` links it, so the HTTPS stack is in one laptop binary and the CLI
+reaches it over the existing socket. `engram-server` is the server binary and its library, linked
+against `engram-core` (default features, so no SQLite) and `engram-wire` only. It is built in its
+own cargo invocation so `engram-core`'s `sql` feature cannot be unified into it.
+
+### Outbox (migration 0006)
+
+`schema/0006_sync.sql` brings the local schema to version 6. `sync_config` is a singleton row with
+the mode (no row, or `local`, means local, so every existing install is local after the upgrade),
+the server URL, the identity, the token state and the last error. `sync_repo` holds the per-repo
+opt-in, prompt setting, server state and gap count. `sync_outbox` holds one constant-size
+reference row per event to push: kind, subject id, repository, state (`pending` or `dead`), and a
+`touch` counter. The row is written inside the same transaction as the event it records, by every
+writer of a syncable row (intent begin and end, burst, snapshot, finished restore, adapter
+ingest), and only when `sync_gate` says the machine is a client and the repository is opted in.
+That check is two atomic loads, the only sync code on the watch thread. At most one pending row
+exists per subject: a later change bumps `touch` instead of adding a row, and the ack-side delete
+is conditional on `touch`, so a version written while a push was in flight is never lost (#38).
+Over `OUTBOX_CAP` pending rows, new events are counted as a gap instead, and the server shows a
+gap marker.
+
+### Sync thread and wire
+
+One thread per daemon, started only in client mode, reads pending rows through its own read-only
+connection, builds each payload from the source rows at push time (#29), redacts every text field
+with `engram_core::secrets::redact` (#30), and posts batches of up to 200 events to
+`POST /api/v1/sync/push` with exponential backoff and jitter. Acks are `accepted`, `duplicate`
+(idempotent on the ULIDs) or `rejected`. The response classification decides what the laptop
+does, and nothing else in a response is obeyed. A 400 says whether one event or the whole batch is
+at fault (#39). A 401 marks the token rejected until `engram login`. A 403 keeps the token, pauses
+pushing and probes `GET /api/v1/sync/status` hourly (#41). Every event is kept under 256 KiB and
+every batch under 960 KiB by truncating list fields and marking them (#42). Hotspot summaries (up
+to 50 rows of numbers) are computed on the sync thread every 6 hours.
+
+### Server
+
+tokio and axum 0.8, bound to `127.0.0.1:8480` by default. A non-loopback `listen` is refused
+without `[tls]` (rustls 0.23 with ring through hyper-util, HTTP/1.1 and HTTP/2). PostgreSQL 16 is
+reached through tokio-postgres with deadpool, over the Unix socket with peer authentication; a
+`database.host` that is not local is refused, because the pool does not encrypt. Postgres
+migrations each run in a transaction under an advisory lock, like the local ones. Every route has
+its guard (public, session, CSRF-checked session, admin, device token) declared in one table that
+a test enumerates, and the authorization matrix test runs every route against every principal.
+Push ingest validates the whole batch, then upserts each event. The user and the device come from
+the bearer token, never from the body, so nothing can be pushed as another user. Rate limits cover
+login, device authorization, device-code lookups and push.
+
+### Authentication
+
+Generic OIDC (discovery, authorization code with PKCE, nonce, ID-token validation by
+`openidconnect`) and GitHub OAuth2 with its user API. A new identity is `pending` until an admin
+approves it, unless an auto-approve rule matches (an email domain or a GitHub organization). The
+first admin comes from `bootstrap_admins` in the config only while no admin exists, and a used
+spec is never matched again (#40). Sessions are server-side, idle 2 h and absolute 12 h, with a
+CSRF token derived from the session. Laptops sign in with a device login modelled on RFC 8628:
+`engram login URL` prints a code, the user approves it at `/device` while signed in, and the
+daemon stores a per-device token (`engd_` and 64 hex characters, file mode 0600) that the server
+keeps only as a hash and an admin can revoke.
+
+### Visibility and audit
+
+Roles are admin, member and viewer. A member or viewer sees their own events and the events of
+users who share a team with them; a user in no team sees only their own; admins see everything
+(#34). The rule is in SQL in every read query, reached only through types the session guard
+constructs (#33). Console mutations write their audit row in the same transaction as the change;
+`UPDATE`, `DELETE` and `TRUNCATE` on `audit_log` fail through triggers (#35).
+
+### Installer
+
+`engram install --mode local|client` plans a list of actions, prints it with `--dry-run`, and
+skips what is already done, so a second run has nothing to do. It stops a running daemon with
+`engram stop` only when a binary or a unit it runs from changes, and aborts, before anything is
+replaced, if the daemon does not stop within 30 s. With `--service` it writes the launchd agent or
+the systemd unit (idle timeout off, `SendSIGKILL=no`, #37) and `service.json`. Client mode runs
+the device login and enrolls each `--enroll` repository. `engram install --mode server` hands its
+flags to `engram-server install`, which checks that Postgres listens on localhost only, creates
+the system user, the role and the database, writes `/etc/engram/server.toml` atomically as 0600
+owned by the service user, migrates, and installs the hardened `engram-server.service` (#36).
+
+### Measured
+
+On macOS at the end of the work: `cargo test --workspace` 1 137 passed, 0 failed, 80 ignored (the
+6 ignored before, 73 Postgres tests and the load test); the Postgres tests 73 of 73 against
+PostgreSQL 16.15; 129 browser assertions in headless Chrome, including a mock-provider login and
+the installer in client mode. The server load test over 1 000 000 events (database reached
+through an SSH tunnel) answered the timeline at p95 42 ms, and a 200-event push at p95 4.8 s,
+which misses its 500 ms target there and is still to be measured with a local database. Release
+capture timing before and after is in README, "The centralized tier".
+
+### What was not verified
+
+The Linux-only tests (other-uid socket rejection, the installer's root config rewrite), the
+systemd units on a real host, the real GitHub login, TLS mode on a network address, and push
+latency with a local database. README lists the open gaps of the tier.
+
 ## 14. Recorded decisions
 
 | # | Decision | Rationale |
@@ -2317,6 +2471,31 @@ Added after the original twelve, in the order they were taken:
 | 25 | Scan memo keyed on blob and `SCANNER_VERSION`; full pass fenced on a sequence, not a clock | An upgrade must re-derive edges for unchanged files, and two concurrent writers need an order a wall clock cannot promise (§3, §13b) |
 | 26 | `engramd` parses argv strictly, before any path is resolved | An ignored argument once made `engramd --version` migrate a live index. An argument the daemon does not understand means the caller wanted something it is not doing (§13b) |
 | 27 | Not-covered health dimensions are a constant, not stubs | `NOT_COVERED` lists test coverage, security findings, performance, documentation drift and complexity with reasons, and no code path can emit a number for them (§13b) |
+| 28 | The outbox row is written in the same transaction as its event | A crash between the two would either push an event that was rolled back or never push one that committed. In one transaction it is both or neither; the burst path pays one small insert, and only when the repository is opted in (§13c) |
+| 29 | The payload is built at push time, not at enqueue time | The outbox holds a reference, so capture does no serialization or redaction, the payload carries the latest version of a mutable intent, and a row can be rebuilt after a client upgrade (§13c) |
+| 30 | The secret patterns moved to `engram-core` | Redaction runs on both ends, and `engram-core` is the one crate every binary already links. `engram-watch` re-exports it, so capture's scanner is unchanged. The two redact-only patterns (`engd_`, `postgresql://`) are not added to capture's refusals, which would change local mode |
+| 31 | Blocking `ureq` with rustls in the daemon | The daemon is synchronous threads. A blocking client on the sync thread adds no runtime; `reqwest::blocking` would start tokio inside `engramd` |
+| 32 | tokio and axum only in the server | A multi-user, network-facing service needs a maintained HTTP stack. The loopback UI of §13a stays hand-written, and `engramd` links no async runtime (checked with `cargo tree`) |
+| 33 | Visibility is enforced in the query layer | Every read takes a `Viewer` or an `Admin` that only the session guard can construct, and the SQL carries the rule, so a new route cannot forget it. Route guards check the role first, as a second line |
+| 34 | Same team sees same team; admins see all | The default the task asked for. A member or viewer sees their own events and those of users sharing a team; no team means only their own; repositories are not a boundary |
+| 35 | The audit log is append-only by trigger | `UPDATE`, `DELETE` and `TRUNCATE` fail in the database, not only in code. The table owner can drop the trigger, which is the accepted residual risk of a compromised server host |
+| 36 | The installer is two subcommands, not a shell script | Units and config are rendered from checked-in templates and unit-tested in Rust; secrets are never interpolated into a shell; client mode needs the daemon's login RPC, which only the CLI speaks; one binary per tier means the installer always matches the build it installs |
+| 37 | `SendSIGKILL=no` in the systemd units, and the installer stops the daemon with `engram stop` | A stop that times out must not kill a daemon mid-restore. launchd escalates to SIGKILL after `ExitTimeOut` and that cannot be turned off, so the installer and the docs stop the daemon first |
+| 38 | An outbox `touch` counter | At most one pending row per subject. A change during a push bumps `touch`, and the ack deletes only the version it sent, so the newer version goes out next instead of being lost |
+| 39 | Batch-scope versus event-scope rejections | Only a value fault inside one event dead-letters that event. A version skew, or a rule tightened for every event, is batch-scope: the outbox is kept and `doctor` is degraded, instead of every event being bisected into a dead letter |
+| 40 | `bootstrap_admins` makes the first admin only | It applies only while no admin exists, under an advisory lock, and a used spec is recorded and never matched again, so a reused GitHub login or email cannot become admin later. Deployments use `github-id:<n>`, which GitHub does not reassign |
+| 41 | 401 for the token's state, 403 for the user's state, with an hourly probe | A deviation from R-SYNC-7.3, which had one rule for both (design review LOW-9). A 401 (token revoked or expired) stops pushing until `engram login`. A 403 (user disabled, pending or made a viewer) is something an admin can undo, so the token is kept, pushing pauses, and `GET /api/v1/sync/status` is probed hourly; pushing resumes within an hour of a re-enable, with no new login and no second device |
+| 42 | 256 KiB per event and 960 KiB per batch, with list truncation | The server's body cap is 1 MiB, and one valid event with 1 000 long paths could otherwise exceed it and block the outbox. File lists, paths and blast-radius rows are cut and the event says so (`files_truncated` and the like): detail is lost, never the event |
+
+**Note on #2 (`MetadataSink`), added with the centralized tier.** The seam is built, without a
+trait, in three parts: `sync_outbox`, the durable buffer written in the event's transaction (#28);
+`engram-wire`, the typed metadata-only contract with the validator both ends share; and
+`engram-sync::push`, the transport. Capture code writes a reference row and never calls into a
+sink, so the table is the seam. The server is PostgreSQL, as the rationale of #2 allowed. Prompt
+bodies are not "redacted by default" in the sense #2 wrote: they are synced with secret-shaped
+tokens redacted, and a repository can exclude prompt text entirely (`engram sync prompts exclude`,
+or `[sync] prompts = "exclude"` in a committed `engram.toml`). That was decided with the user for
+this work (OQ-2).
 
 ---
 

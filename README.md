@@ -51,7 +51,9 @@ so they are a convenience, not the reason to use Engram.
 **Where it adds little:**
 
 - You use one agent with good built-in checkpoints and commit often.
-- You need history shared across a team. Engram is local-only today.
+- You need the code itself shared across a team. Engram is local first; the optional
+  [centralized tier](#the-centralized-tier) shares metadata (intents, prompt text, paths,
+  timings, restore events), never file contents or diffs.
 - You need a call graph or test-impact analysis. Use Repowise.
 
 **The value is still a hypothesis.** Engram has not been used for real work yet; that is step 7
@@ -72,9 +74,13 @@ A week of real use would settle it. What to count:
 
 **Working, unpolished.** Implementation steps 1 through 6 of the
 [build order](docs/DESIGN-PHASE1.md#17-build-order) are done, plus the gap-closure, blast-radius
-and codemap-views work that followed them, and the fixes for the review of those views. 844 tests
-pass and 6 are ignored, including acceptance tests that drive the real binaries against real git
-repositories; clippy clean at `-D warnings`. Step 7 — *use it for
+and codemap-views work that followed them, the fixes for the review of those views, and the
+optional [centralized tier](#the-centralized-tier) with its installer. On macOS 1 137 tests pass
+and 80 are ignored: the 6 long-running or helper tests ignored before, 73 server tests that need
+a real Postgres, and the server load test, which is run by name against a scratch database. The
+Postgres tests pass against PostgreSQL 16 (73 of 73). The suite includes acceptance tests that
+drive the real binaries against real git repositories; clippy is clean at `-D warnings` on macOS
+and for the Linux target. Step 7 — *use it for
 a week before building any UI* — is **not** done, and it is the step the whole phase exists to
 reach.
 
@@ -181,6 +187,159 @@ C4 views and no test impact ([DESIGN.md §4.3](DESIGN.md#43-structural-blast-rad
 Blast radius is still one question — what a path-scoped restore strands — answered in three
 tiers: burst co-change, resolved import edges and symbol-level narrowing.
 
+## Install modes
+
+`engram install` is the installer. The mode is chosen when you install:
+
+| Mode | What you get | Command |
+|---|---|---|
+| `local` | Today's Engram, unchanged: the daemon, the CLI, the loopback web UI. Nothing leaves the machine | `engram install --mode local` |
+| `client` | `local`, plus a background sync of metadata for the repositories you opt in, to a central server you sign in to with company SSO or GitHub | `engram install --mode client --server-url URL [--enroll PATH]...` |
+| `server` | The central service: `engram-server` with Postgres, SSO login, a team web UI and a management console, as a systemd service on Linux | `engram install --mode server ...` (runs `engram-server install`) |
+
+Unpack the release binaries into one directory and run the installer from there. It plans first
+and prints the plan with `--dry-run`; a run with the same flags a second time has nothing to do.
+`--service` (the default when systemd or launchd is present) installs `engramd` as a service with
+the idle timeout off; `--no-service` keeps the model where `engram` starts `engramd` when it is
+needed. The installer never touches the index, `refs/engram/*`, backups or `daemon.lock`, and
+stops a running daemon with `engram stop` only when a binary or unit it runs from changes.
+
+Local mode on a Mac, with a scratch prefix and state directory (from the run recorded for this
+release):
+
+```text
+$ engram install --mode local --prefix $S/bin --state-dir $S/state --no-service --yes
+[1/3] stop engramd if running (because /tmp/engram-inst-CmpM/bin/engram, /tmp/engram-inst-CmpM/bin/engramd change)
+      skipped: engramd is not running
+[2/3] copy /Users/mbalaci/AI_projects/engram/.worktrees/central-server/target/debug/engram -> /tmp/engram-inst-CmpM/bin/engram (0755)
+[3/3] copy /Users/mbalaci/AI_projects/engram/.worktrees/central-server/target/debug/engramd -> /tmp/engram-inst-CmpM/bin/engramd (0755)
+Installed: engram and engramd in /tmp/engram-inst-CmpM/bin, state in /tmp/engram-inst-CmpM/state.
+/tmp/engram-inst-CmpM/bin is not on PATH; add it, or run /tmp/engram-inst-CmpM/bin/engram.
+$ engram install --mode local --prefix $S/bin --state-dir $S/state --no-service --yes
+Nothing to do: engram is already installed as asked (binaries in /tmp/engram-inst-CmpM/bin, state in /tmp/engram-inst-CmpM/state).
+```
+
+Client and server installs, the device login and the console are in
+[USER-GUIDE §19](docs/USER-GUIDE.md#19-the-centralized-tier).
+
+## The centralized tier
+
+An optional server for teams of up to a few hundred developers. Laptops in `client` mode push
+metadata about what agents did; the server stores it in Postgres and shows it to the people
+allowed to see it. Capture, restore and undo stay fully local: a restore never needs the network,
+the server never writes to a laptop, and no server route can cause a worktree change. The laptop
+acts only on per-event acknowledgements and retry hints.
+
+Source: [`docs/diagrams/central-tier.mmd`](docs/diagrams/central-tier.mmd), drawn from
+`crates/engramd/src/sync/`, `crates/engram-sync/src/`, `crates/engram-wire/src/` and
+`crates/engram-server/src/`.
+
+```mermaid
+graph LR
+    subgraph laptop["laptop in client mode (one per developer)"]
+        WATCH["watch thread per repository<br/>bursts, snapshots, restores<br/>(no network code; one gate check)"]
+        RPCT["RPC threads<br/>engram login / logout / sync …<br/>SyncLoginStart, SyncLoginPoll"]
+        SQLITE[("SQLite index, schema v6<br/>sync_outbox row written in the<br/>same transaction as its event")]
+        SYNC["engram-sync thread<br/>read-only connection; builds the<br/>engram-wire payload at push time,<br/>redacts secrets; backoff, offline catch-up"]
+        TOKEN["device.token<br/>0600, state dir 0700"]
+        WATCH -->|"insert intent / burst / snapshot / restore<br/>+ outbox reference row"| SQLITE
+        SQLITE -->|"pending rows"| SYNC
+        SYNC -->|"acks: accepted / duplicate / rejected"| SQLITE
+        RPCT --> TOKEN
+        SYNC --- TOKEN
+    end
+
+    subgraph host["server host"]
+        SERVER["engram-server (tokio + axum)<br/>127.0.0.1:8480 by default; TLS mode for a network address<br/>push ingest, device login, team UI, console,<br/>CSRF + session checks, rate limits, audit log"]
+        PG[("PostgreSQL 16<br/>localhost only, peer auth<br/>users, devices, events, audit_log")]
+        CFG["/etc/engram/server.toml<br/>0600 engram:engram<br/>provider client secrets"]
+        SERVER -->|"Unix socket"| PG
+        CFG --> SERVER
+    end
+
+    subgraph idps["identity providers"]
+        OIDC["company OIDC<br/>(Okta, Entra ID, Google, Keycloak)<br/>code flow + PKCE"]
+        GH["GitHub OAuth2<br/>user API for id, login, orgs"]
+    end
+
+    BROWSER["browser<br/>team UI and console<br/>session cookie, CSRF token"]
+
+    SYNC ==>|"HTTPS POST /api/v1/sync/push<br/>Bearer device token; metadata only:<br/>no file contents, no diffs, no snapshot objects"| SERVER
+    RPCT ==>|"POST /api/v1/device/authorize, /device/token"| SERVER
+    BROWSER ==>|"sign in, approve the device code at /device,<br/>timeline, risky files, console"| SERVER
+    SERVER -->|"redirect for sign-in"| OIDC
+    SERVER -->|"redirect for sign-in"| GH
+    SERVER -.->|"acks and retry hints only;<br/>no route can reach a worktree"| SYNC
+
+    classDef boundary stroke-dasharray: 5 5
+    class laptop,host,idps boundary
+```
+
+- **On the laptop.** Migration `0006_sync.sql` adds a `sync_outbox` table. When the machine is a
+  client and the repository is opted in, every intent, burst, snapshot and finished restore
+  writes a small reference row into the outbox in the same SQLite transaction as the event. One
+  sync thread per daemon reads the outbox, builds the payload at push time, redacts secret-shaped
+  tokens and pushes batches over HTTPS with backoff. Offline, the outbox fills (up to its cap) and
+  drains when the server is back; a duplicate push is acknowledged as `duplicate`. In `local`
+  mode no outbox row is written and no sync thread runs. Nothing sync-related runs on the burst
+  thread beyond two atomic loads.
+- **Sign-in.** Company SSO through generic OIDC (authorization code with PKCE and discovery, so
+  Okta, Entra ID, Google Workspace or Keycloak work by configuration), or GitHub OAuth2. Laptops
+  get a per-device token through a device login (`engram login URL`, approve a code in the
+  browser), revocable from the console.
+- **Who sees what.** Roles are admin, member and viewer. A member or viewer sees their own events
+  and the events of users who share a team with them; a user in no team sees only their own;
+  admins see everything. Viewers cannot push. The rule is applied in every query, not in the UI.
+- **Team UI and console.** A timeline of intents and events across the team, filterable by user,
+  repository and time; intent detail; risky files from the pushed hotspot summaries. The console
+  adds all activity, per-user activity, user management (approve, roles, disable and enable,
+  revoke devices), teams, repository enable and disable, and an append-only audit log of logins
+  and admin actions.
+- **Security.** TLS for any non-loopback address (the server refuses to listen off loopback
+  without it); Postgres bound to localhost, reached over the Unix socket with peer
+  authentication; session cookies with CSRF tokens and Origin and Host checks; authorization on
+  every route, tested as a matrix over every route and principal; rate limits on login, device
+  login and push; strict input validation of every pushed batch; secrets only in a 0600 config
+  file or environment variables, never in logs; the audit log cannot be updated or deleted
+  through SQL (triggers).
+
+**Capture timing, before and after.** Release builds, `crates/engram-cli/tests/perf.rs` on a
+20 000-file repository, three runs per configuration, medians against the same command at
+`3a3ca44` before this work (budget +5 %):
+
+| Metric | Before | Local mode | Client, server reachable | Client, server unreachable |
+|---|---|---|---|---|
+| edit burst (30 files) to snapshot, including the 1.2 s debounce | 1 377.3 ms | 1 373.8 ms | 1 435.4 ms (+4.2 %) | 1 365.1 ms |
+| checkpoint | 58.5 ms | 58.1 ms | 60.5 ms (+3.5 %) | 59.3 ms |
+| restore of 30 files | 304.5 ms | 314.1 ms (+3.1 %) | 312.3 ms (+2.6 %) | 290.7 ms |
+| attach, cold full scan | 9 164.8 ms | 8 672.8 ms | 7 162.0 ms | 7 642.5 ms |
+
+All twelve medians are inside the budget. The client-mode burst is the closest, at +4.2 %; its
+three runs were 1 449.3, 1 401.7 and 1 435.4 ms.
+
+## What is synced and what never is
+
+Engram never sends file contents, diffs or snapshot objects. Prompt text, intent titles and
+checkpoint labels are sent as written, with secret-shaped tokens redacted, so code that you or an
+agent pasted into a prompt is included unless the repository excludes prompts
+(`engram sync prompts exclude`, or `[sync] prompts = "exclude"` in a committed `engram.toml`).
+
+Sync is opt-in per repository (`engram sync enable`), and only events after the opt-in are sent.
+
+| Sent, for opted-in repositories | Never sent |
+|---|---|
+| Intents: title and prompt body (redacted, or withheld when prompts are excluded), source, status, outcome, agent and model names, start and end times | File contents, diffs, git objects or object ids |
+| Bursts: repository-relative paths with change kind and origin, counts, times | Local absolute paths, remotes, HEAD and branch names |
+| Snapshots: kind, file and omission counts, capture time, checkpoint label (redacted or withheld) | Snapshot commits and trees, omitted paths |
+| Restores, undos and redos: scope, state, counts, paths, and a file-level blast-radius summary | The restore's error text, blob ids, modes, symbol names |
+| Hotspot summaries (up to 50 rows of numbers per repository, every 6 hours) | Author names and emails, ownership rows |
+| A repository key (a hash of the root commit) and a display name | The device token in a body, `ui.token`, MCP approvals, notices, adapter transcripts, environment variables, log lines |
+
+Redaction runs on the laptop before the push and again on the server before storage. It
+recognises the token shapes the capture scanner already refuses (PEM private keys, AWS, GitHub,
+Slack, OpenAI, Anthropic, Google, Stripe and npm tokens, Postgres URLs with a password) plus
+Engram device tokens and `postgresql://` URLs with a password. It does not detect source code.
+
 ## Using it
 
 | Document | Contents |
@@ -201,9 +360,11 @@ tiers: burst co-change, resolved import edges and symbol-level narrowing.
 | [`schema/0003_imports.sql`](schema/0003_imports.sql) | `file_import`, `file_import_scan` — import edges |
 | [`schema/0004_import_symbols.sql`](schema/0004_import_symbols.sql) | `file_import.symbols` — what an import brings in |
 | [`schema/0005_scan_version.sql`](schema/0005_scan_version.sql) | `file_import_scan.scanner`, `file_import_scan.derived_seq` — the memo knows which scanner derived it, and which pass |
+| [`schema/0006_sync.sql`](schema/0006_sync.sql) | `sync_outbox`, `sync_config`, `sync_repo`, `sync_view_summary`; `repo.watch_error`; restore `op`/`scope`/`intent_id` — the client side of the centralized tier |
 | [`schema/smoke_0001.sql`](schema/smoke_0001.sql) | Executable documentation of the write order |
+| [`crates/engram-server/migrations/0001_init.sql`](crates/engram-server/migrations/0001_init.sql) | The server's Postgres schema: users, teams, sessions, devices, repositories, events, gaps, the append-only audit log |
 
-Schema version 5, five migrations.
+Local schema version 6, six migrations. The server's Postgres schema is at version 1.
 
 The strategic bet, stated plainly because it drives every other decision: **the painkiller
 is restore, not visualisation.** CodeSee built the beautiful map, raised ~$10M, and shut
@@ -314,6 +475,26 @@ distrust the rest:
 - **Snapshot commits are parented on HEAD**, so commits you dropped stay reachable through
   `refs/engram/*` until `engram forget --purge` exists. Rewriting history to remove a secret is
   not complete without it.
+
+In the centralized tier:
+
+- **TLS mode is implemented and tested, not deployed.** The test install binds `127.0.0.1` and
+  is reached over an SSH tunnel; enabling a network address needs a certificate, a firewall
+  decision and a host name.
+- **No proxy support.** The laptop connects to the server directly; `HTTPS_PROXY` is not read.
+- **No server-side deletion.** Nothing synced is ever deleted on the server: no retention, no
+  per-user or per-repository purge. Disabling a repository stops new events only.
+- **Prompt text can contain code.** Redaction removes secret-shaped tokens; it does not detect
+  source code pasted into a prompt. Exclude prompts per repository if that matters.
+- **Linux-only tests run only on a Linux host.** The other-uid socket rejection
+  (`peer::tests::linux_other_uid_is_rejected`) and the installer's root config rewrite
+  (`install::tests::config_rewrite_keeps_service_owner`) are compiled and linted for Linux on the
+  Mac but run only during a deployment.
+- **Push latency at 500 developers is not yet measured on a server with a local database.**
+  Through an SSH-tunnelled database a 200-event push took 4.8 s at p95 (target 500 ms); ingest
+  makes about three database round trips per event.
+- **The real GitHub login and the systemd units have not been exercised yet**; the mock OIDC
+  provider covers sign-in in the automated and browser tests.
 
 Found while writing the [user guide](docs/USER-GUIDE.md), each reproduced there with its output:
 
@@ -428,10 +609,26 @@ partial-page fallback has never been browser-tested. No screen reader has been u
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 844 passed, 6 ignored
+cargo test --workspace        # 1137 passed, 80 ignored (macOS)
 cargo clippy --workspace --all-targets -- -D warnings
 target/release/engramd --version   # prints the version, opens nothing
 ```
+
+The server's integration tests need a real PostgreSQL 16 and a role with `CREATEDB`; each test
+creates and drops its own `engram_test_<ulid>` database. Without the variable they fail rather
+than pass silently. The load test is run separately, by name, against a database named
+`engram_load_<ts>`:
+
+```sh
+ENGRAM_TEST_DATABASE_URL=postgres://<role>:<password>@127.0.0.1:5432/postgres \
+  cargo test -p engram-server -- --ignored --skip r_srv_7_5_load      # 73 passed
+```
+
+Build `engram-server` in its own cargo invocation (`cargo build --release -p engram-server`):
+building it together with `engramd` unifies `engram-core`'s `sql` feature and links SQLite into
+the server. A release build prints `features: none` on the second line of
+`engram-server --version`; a build with the `testing` feature (the mock identity providers and
+the injected clock) says `features: testing` and must never be deployed.
 
 `engramd` is normally spawned by `engram` and serves until stopped or, with no repository
 attached, idle for 30 minutes (`ENGRAM_IDLE_TIMEOUT_SECS`; `0` turns the timeout off); run with
@@ -445,7 +642,7 @@ semantics, and path-casing work; it buys no phase 1 learning.
 
 ## Layout
 
-Nine crates, three process roles.
+Twelve crates, four process roles (the fourth is the optional `engram-server`).
 
 ```
 crates/engram-core     domain types; enums mirroring the SQL CHECK constraints
@@ -461,7 +658,13 @@ crates/engram-rpc      wire types and transport shared by daemon, CLI and MCP
 crates/engramd         the daemon: socket server, watch threads, single writer, web UI
                        (index.html plus five checked-in assets under ui/), the views
                        composition layer, session adapters for Claude Code and Cursor
-crates/engram-cli      the `engram` binary, and the MCP server entry point
+crates/engram-cli      the `engram` binary, the MCP server entry point, and `engram install`
+crates/engram-wire     the sync wire protocol v1: metadata-only types, limits, the validator
+                       shared by laptop and server
+crates/engram-sync     the laptop's HTTPS transport (ureq + rustls), device login, backoff;
+                       linked only by engramd
+crates/engram-server   the central server: axum, Postgres, OIDC and GitHub sign-in, device
+                       login, team UI, console, audit log, `engram-server install`
 ```
 
 Source: [`docs/diagrams/architecture.mmd`](docs/diagrams/architecture.mmd).

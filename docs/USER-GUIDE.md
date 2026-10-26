@@ -57,6 +57,7 @@ commands for one scenario at a time are in [`USE-CASES.md`](USE-CASES.md).
 16. [Stopping and cleaning up](#16-stopping-and-cleaning-up)
 17. [Command reference](#17-command-reference)
 18. [The scratch repository script](#18-the-scratch-repository-script)
+19. [The centralized tier](#19-the-centralized-tier): install modes, `engram login`, `engram sync`, the team UI and the console
 
 ## 0. Before you start
 
@@ -2556,6 +2557,13 @@ Checked against `crates/engram-cli/src/main.rs` at `801bc5f`. Global: `--json`, 
 | `policy explain` | `<path>` | §15 |
 | `adapters` | — | §15 |
 | `engramd` | `--version`/`-V`, `--help`/`-h`, or nothing | §0 |
+| `install` | `--mode local\|client\|server`, `--prefix DIR`, `--state-dir DIR`, `--service`/`--no-service`, `--server-url URL`, `--device-name N`, `--ca-bundle PEM`, `--enroll PATH` (repeat), `--no-prompts`, `--no-browser`, `--yes`, `--dry-run` (added with the centralized tier) | §19 |
+| `login` | `<url>`, `--device-name N`, `--ca-bundle PEM`, `--no-browser` | §19 |
+| `logout` | — | §19 |
+| `sync enable` | `--no-prompts`, `--display-name N` | §19 |
+| `sync disable`, `sync status` | — (`status` also `--json`) | §19 |
+| `sync prompts` | `include\|exclude` | §19 |
+| `sync dead-letters` | `--clear`, `--yes` | §19 |
 
 Not built: `extract`, `forget --purge`, `search`, `policy show`, `watch`, `gc --repack`.
 
@@ -2621,3 +2629,380 @@ repository below with its own `ENGRAM_STATE_DIR`, and `engram init` in each:
   plus `tool.js` and `lib.js`, one line each.
 - **1 100 files (§8, §10):** `for i in $(seq -w 0 1099); do echo "pub fn f$i() {}" > "src/m$i.rs"; done`,
   committed.
+
+## 19. The centralized tier
+
+An optional central server shares metadata about what agents did across a team: a team timeline,
+risky files across repositories, and a management console. It is chosen at install time.
+Capture, restore and undo stay local and never need the network.
+[README, The centralized tier](../README.md#the-centralized-tier) has the architecture diagram.
+
+**Where the outputs come from.** This section was written with the debug binaries built from the
+centralized-tier branch (`feature/central-server` at `4c78fb2`), not with the release binaries
+of the sections above. Each run used a scratch prefix and state
+directory under `/tmp`, and client mode ran against a scratch `engram-server` on
+`127.0.0.1:18480`, with a mock OIDC provider standing in for company SSO and
+`ENGRAM_SYNC_FAST_TIMERS=1` so that pushes and probes happen within seconds. The identity
+`oidc:mock:carol` is that mock provider's.
+
+### Install modes
+
+| Mode | Command | What it sets up |
+|---|---|---|
+| `local` | `engram install --mode local` | `engram` and `engramd`, nothing synced |
+| `client` | `engram install --mode client --server-url URL [--enroll PATH]...` | `local`, then a device login to the server, then each `--enroll` repository opted in |
+| `server` | `engram install --mode server [flags]` | hands the flags to `engram-server install` (Linux, as root) |
+
+Flags of `engram install`: `--prefix DIR` (default `/usr/local/bin` as root, else
+`~/.local/bin`), `--state-dir DIR` (default `ENGRAM_STATE_DIR`, else the platform default),
+`--service` or `--no-service` (default: a service when systemd or launchd is present),
+`--server-url URL`, `--device-name NAME`, `--ca-bundle PATH`, `--enroll PATH` (repeat),
+`--no-prompts` (enrolled repositories send no prompt text), `--no-browser`, `--yes` (do not ask
+before applying), `--dry-run` (print the plan, change nothing). Unpack the binaries into one
+directory and run the installer from there: it copies `engram` and `engramd` from beside itself.
+
+**Local.** A first run, then the same command again, on a Mac:
+
+```text
+$ engram install --mode local --prefix $S/bin --state-dir $S/state --no-service --yes
+[1/3] stop engramd if running (because /tmp/engram-inst-CmpM/bin/engram, /tmp/engram-inst-CmpM/bin/engramd change)
+      skipped: engramd is not running
+[2/3] copy /Users/mbalaci/AI_projects/engram/.worktrees/central-server/target/debug/engram -> /tmp/engram-inst-CmpM/bin/engram (0755)
+[3/3] copy /Users/mbalaci/AI_projects/engram/.worktrees/central-server/target/debug/engramd -> /tmp/engram-inst-CmpM/bin/engramd (0755)
+Installed: engram and engramd in /tmp/engram-inst-CmpM/bin, state in /tmp/engram-inst-CmpM/state.
+/tmp/engram-inst-CmpM/bin is not on PATH; add it, or run /tmp/engram-inst-CmpM/bin/engram.
+exit=0
+$ engram install --mode local --prefix $S/bin --state-dir $S/state --no-service --yes
+Nothing to do: engram is already installed as asked (binaries in /tmp/engram-inst-CmpM/bin, state in /tmp/engram-inst-CmpM/state).
+exit=0
+```
+
+The stop is planned because the binaries change, and decided when it runs: no daemon was
+listening, so nothing was stopped. When one is, the installer asks it to shut down (what
+`engram stop` does) and waits up to 30 s; if it is still answering, the run stops with "engramd
+did not stop; nothing was replaced". It never sends a signal.
+
+**As a service.** `--service --dry-run` prints the launch agent it would write on macOS, and
+changes nothing (the plist is cut here; it passes `plutil -lint`):
+
+```text
+$ engram install --mode local --prefix $S/bin --state-dir $S/state --service --dry-run
+engram install --mode local (dry run: nothing is changed)
+  binaries:  /tmp/engram-inst-CmpM/bin
+  state:     /tmp/engram-inst-CmpM/state
+  service:   launchd
+
+ 1. stop engramd if running (because /Users/mbalaci/Library/LaunchAgents/dev.engram.engramd.plist changes)
+ 2. write /Users/mbalaci/Library/LaunchAgents/dev.engram.engramd.plist (0644)
+      | <?xml version="1.0" encoding="UTF-8"?>
+[… 31 lines cut]
+ 3. write /tmp/engram-inst-CmpM/state/service.json (0600)
+      | {"manager":"launchd","unit":"dev.engram.engramd"}
+ 4. run: launchctl enable gui/504/dev.engram.engramd
+ 5. run: launchctl bootstrap gui/504 /Users/mbalaci/Library/LaunchAgents/dev.engram.engramd.plist
+ 6. run: launchctl kickstart gui/504/dev.engram.engramd (unless engramd is already answering)
+ 7. check that engramd answers on /tmp/engram-inst-CmpM/state/daemon.sock
+```
+
+On Linux the same flag writes `engramd@<user>.service` with a drop-in naming the state directory
+(as root), or `~/.config/systemd/user/engramd.service` (as a user). Every unit sets
+`ENGRAM_IDLE_TIMEOUT_SECS=0` and stops the daemon with `engram stop`. `service.json` tells `engram`
+to start the daemon through the service manager rather than forking one. Under systemd the
+daemon's log is in the journal (`journalctl -u engramd@<user>`), not in `engramd.log`.
+
+**Client.** The dry run first, then the install. The installer prints the device-login code and
+waits; carol approved it in her browser at `/device`, signed in through the mock provider:
+
+```text
+$ engram install --mode client --server-url http://127.0.0.1:18480 --enroll $REPO --device-name carol-laptop --prefix $BIN --state-dir $STATE --no-service --no-browser --yes --dry-run
+engram install --mode client (dry run: nothing is changed)
+  binaries:  /tmp/engram-carol-bin-tzFXt5/bin
+  state:     /tmp/engram-carol-state-Jrs4Vm
+  service:   none (engram starts engramd when needed)
+
+ 1. stop engramd if running (because /tmp/engram-carol-bin-tzFXt5/bin/engram, /tmp/engram-carol-bin-tzFXt5/bin/engramd change)
+ 2. copy /Users/mbalaci/AI_projects/engram/.worktrees/central-server/target/debug/engram -> /tmp/engram-carol-bin-tzFXt5/bin/engram (0755)
+ 3. copy /Users/mbalaci/AI_projects/engram/.worktrees/central-server/target/debug/engramd -> /tmp/engram-carol-bin-tzFXt5/bin/engramd (0755)
+ 4. device login to http://127.0.0.1:18480 (the URL is validated by the daemon at login)
+ 5. enroll /private/tmp/engram-carol-repo-lGEENu: attach it and enable sync (prompt text included, redacted)
+$ engram install --mode client --server-url http://127.0.0.1:18480 --enroll $REPO --device-name carol-laptop --prefix $BIN --state-dir $STATE --no-service --no-browser --yes
+[1/5] stop engramd if running (because /tmp/engram-carol-bin-tzFXt5/bin/engram, /tmp/engram-carol-bin-tzFXt5/bin/engramd change)
+      skipped: engramd is not running
+[2/5] copy /Users/mbalaci/AI_projects/engram/.worktrees/central-server/target/debug/engram -> /tmp/engram-carol-bin-tzFXt5/bin/engram (0755)
+[3/5] copy /Users/mbalaci/AI_projects/engram/.worktrees/central-server/target/debug/engramd -> /tmp/engram-carol-bin-tzFXt5/bin/engramd (0755)
+[4/5] device login to http://127.0.0.1:18480 (the URL is validated by the daemon at login)
+To sign this device in to http://127.0.0.1:18480, open
+
+  http://localhost:18480/device
+
+and enter the code   HPZW-WMGX
+
+Waiting for approval…
+
+Signed in as oidc:mock:carol on http://127.0.0.1:18480. If that is not you, run 'engram logout' now.
+
+Nothing is sent until you opt a repository in: `engram sync enable`.
+[5/5] enroll /private/tmp/engram-carol-repo-lGEENu: attach it and enable sync (prompt text included, redacted)
+      Sync enabled for engram-carol-repo-lGEENu (prompts include). Only events from now on are sent.
+
+Installed: engram and engramd in /tmp/engram-carol-bin-tzFXt5/bin, state in /tmp/engram-carol-state-Jrs4Vm.
+/tmp/engram-carol-bin-tzFXt5/bin is not on PATH; add it, or run /tmp/engram-carol-bin-tzFXt5/bin/engram.
+```
+
+The same command again, once signed in and enrolled:
+
+```text
+$ engram install --mode client --server-url http://127.0.0.1:18480 --enroll $REPO --device-name carol-laptop --prefix $BIN --state-dir $STATE --no-service --no-browser --yes
+Nothing to do: engram is already installed as asked (binaries in /tmp/engram-carol-bin-tzFXt5/bin, state in /tmp/engram-carol-state-Jrs4Vm).
+```
+
+Without `--server-url`, `--mode client` asks for it on a terminal; with `--yes` it refuses:
+
+```text
+$ engram install --mode client --prefix $S/bin --state-dir $S/state --no-service --yes   # no --server-url
+engram: --mode client needs --server-url URL
+exit=1
+```
+
+**Back to local.** `--mode local` on a client machine signs it out: the queued events and the
+device token are deleted, and the opt-ins are kept switched off:
+
+```text
+$ engram install --mode local --prefix $BIN --state-dir $STATE --no-service --yes
+[1/1] switch the daemon to local mode if it is a client (engram logout: deletes queued events and the device token)
+      Signed out. This machine is in local mode; nothing further leaves it. Deleted 1 queued event(s) that had not reached the server.
+
+Installed: engram and engramd in /tmp/engram-carol-bin-tzFXt5/bin, state in /tmp/engram-carol-state-Jrs4Vm.
+/tmp/engram-carol-bin-tzFXt5/bin is not on PATH; add it, or run /tmp/engram-carol-bin-tzFXt5/bin/engram.
+$ engram sync status
+mode         local (nothing leaves this machine)
+last server  http://127.0.0.1:18480 (signed out)
+
+Run `engram login <server-url>` to sync metadata of opted-in repositories.
+```
+
+**Server.** `engram install --mode server` runs `engram-server install` from the same directory
+with the remaining flags. It needs Linux and root, so on a Mac it stops before doing anything,
+and it never takes the GitHub client secret from the command line:
+
+```text
+$ engram install --mode server --dry-run --github-client-id Iv1.example
+engram-server install: the server installer runs on Linux only
+exit=1
+$ engram-server install --github-client-secret s3cret
+engram-server install: the GitHub client secret is never taken from argv: use --github-client-secret-stdin or ENGRAM_SERVER_GITHUB_CLIENT_SECRET
+usage: engram-server install [--config PATH] [--prefix DIR]
+    [--service-user NAME] [--db-name NAME] [--db-user NAME] [--install-postgres]
+    [--listen ADDR] [--public-url URL]
+    [--github-client-id ID] [--github-client-secret-stdin] [--github-allowed-org ORG]...
+    [--bootstrap-admin SPEC]... [--yes] [--dry-run]
+
+Linux only, as root. The GitHub client secret is read from stdin with
+--github-client-secret-stdin, or from ENGRAM_SERVER_GITHUB_CLIENT_SECRET; never from argv.
+exit=2
+```
+
+On a Linux host it checks for `systemctl`, installs Postgres with `--install-postgres`
+(`apt-get install -y postgresql`), refuses a Postgres whose `listen_addresses` is anything but
+`localhost`, `127.0.0.1` or `::1`, creates the system user `engram`, the role and the database,
+copies `engram-server`, writes `/etc/engram/server.toml` (0600, owned by `engram`; a re-run
+changes only the keys its flags name, and `--dry-run` lists them as `key: old → new` with secrets
+shown as `(redacted)`), runs the migrations as `engram`, installs `engram-server.service`, starts
+it, and waits up to 20 s for `/healthz`. It ends by printing the UI URL and the callback URLs to
+register with the identity providers (`<public_url>/auth/github/callback` and
+`<public_url>/auth/oidc/<id>/callback`). The first run on a real host is part of the deployment
+record, not of this guide.
+
+### `engram login` and `engram logout`
+
+`engram login URL [--device-name NAME] [--ca-bundle PEM] [--no-browser]` is the device login the
+client installer runs. The server URL must be `https://`, or `http://` to this machine only. The
+code is approved at `/device` on the server by someone signed in there; the printed identity is
+the account that approved it:
+
+```text
+To sign this device in to http://127.0.0.1:18480, open
+
+  http://localhost:18480/device
+
+and enter the code   HPZW-WMGX
+
+Waiting for approval…
+
+Signed in as oidc:mock:carol on http://127.0.0.1:18480. If that is not you, run 'engram logout' now.
+
+Nothing is sent until you opt a repository in: `engram sync enable`.
+```
+
+While signed in to one server, a login to a different one is refused before it is contacted:
+"already signed in to <A> as <identity>; run `engram logout` first". Switching servers is
+`engram logout`, then `engram login`. A login to the same server again (after a rejected token,
+say) keeps the queue and the opt-ins. `engram logout` deletes every queued event and the device
+token, revokes the device on the server when it can reach it, and prints how many queued events
+were dropped: "Deleted N queued event(s) that had not reached the server."
+
+### `engram sync`
+
+Sync is opt-in per repository, and only events after the opt-in are sent.
+
+Engram never sends file contents, diffs or snapshot objects. Prompt text, intent titles and
+checkpoint labels are sent as written, with secret-shaped tokens redacted, so code that you or an
+agent pasted into a prompt is included unless the repository excludes prompts
+(`engram sync prompts exclude`, or `[sync] prompts = "exclude"` in a committed `engram.toml`).
+
+| Command | Effect |
+|---|---|
+| `engram sync enable [--no-prompts] [--display-name N]` | Opt this repository in. The name defaults to the directory name; `--no-prompts` withholds titles, prompt bodies and checkpoint labels |
+| `engram sync disable` | Opt out and delete what is queued for this repository |
+| `engram sync prompts include\|exclude` | Change whether prompt text is sent; exclusion also applies to what is already queued |
+| `engram sync status [--json]` | Mode, server, identity, device state, queue, last push, last error, and each repository |
+| `engram sync dead-letters [--clear] [--yes]` | Events the server refused for good, newest first; `--clear` removes them from the outbox |
+
+From the scratch server, after an opt-in:
+
+```text
+$ engram sync enable --display-name alice-service
+Sync enabled for alice-service.
+```
+
+and after a checkpoint was pushed:
+
+```text
+$ engram sync status
+mode         client
+server       http://127.0.0.1:18480
+signed in as oidc:mock:carol (device carol-laptop)
+device       ok
+sync thread  running
+queued       0 event(s)
+last push    just now
+
+engram-carol-repo-lGEENu
+  path       /private/tmp/engram-carol-repo-lGEENu
+  sync       on
+  prompts    included, secrets redacted
+  queued     0
+```
+
+A committed `engram.toml` can decide for everyone who clones the repository: `[sync] allow =
+false` keeps it from being synced at all, and `[sync] prompts = "exclude"` keeps prompt text out
+whatever the local setting says. The file must be a regular file (not a symlink) of at most
+64 KiB; one Engram cannot read is treated as "not allowed".
+
+Offline, events wait in the outbox and are sent when the server answers again, in order and once;
+a push whose answer was lost is sent again and acknowledged as a duplicate. A very large burst
+(more than 1 000 paths, or an event over 256 KiB) is sent with its file list cut short and marked
+`files_truncated`; the team UI shows "list truncated" on that burst. Detail is lost, never the
+event.
+
+### "Device rejected": the two cases
+
+`engram sync status` and `engram doctor` say "device rejected" in two different situations, with
+different remedies.
+
+**The account was disabled, is still pending, or was made a viewer** (the server answers 403).
+The token is kept, pushing pauses, events keep queueing, and Engram asks the server once an hour
+whether the account may push again. Ask an admin; pushing resumes within an hour of the account
+being enabled again, with no new login. From the scratch run, after the admin disabled carol in
+the console:
+
+```text
+$ engram sync status
+mode         client
+server       http://127.0.0.1:18480
+signed in as oidc:mock:carol (device carol-laptop)
+device       device rejected
+sync thread  running
+queued       1 event(s), oldest just now
+last push    just now
+last error   device rejected: the server refused this device's user (disabled, pending or viewer); ask an admin, or run engram login
+
+engram-carol-repo-lGEENu
+  path       /private/tmp/engram-carol-repo-lGEENu
+  sync       on
+  prompts    included, secrets redacted
+  queued     1
+$ engram doctor
+ok   ref backend            files
+ok   content filters        none declared
+ok   remote mirror          no mirror refspec on origin
+ok   unresolved restores    none
+ok   watcher                running
+warn sync device            device rejected: the server refused this device's user (disabled, pending or viewer); ask an admin, or run engram login
+ok   sync server            last attempt: device rejected: the server refused this device's user (disabled, pending or viewer); ask an admin, or run engram login
+ok   sync backlog           1 event(s) waiting
+ok   sync dead letters      none
+
+Some checks need attention. Nothing above stops Engram working.
+```
+
+After the admin enabled her again, the next probe succeeded and the queue drained
+(`device ok`, `queued 0 event(s)`). With the fast test timers that took seconds; with the normal
+timers it takes up to an hour.
+
+**The device was revoked, or its token expired** (the server answers 401). The token is no longer
+valid, pushing stops, and events keep queueing until `engram login`:
+
+```text
+$ engram sync status
+mode         client
+server       http://127.0.0.1:18480
+signed in as oidc:mock:carol (device carol-laptop)
+device       device rejected
+sync thread  running
+queued       1 event(s), oldest just now
+last push    just now
+last error   device rejected: this device's token is no longer valid; run `engram login`
+[… 6 lines cut]
+$ engram doctor
+[… 5 lines cut]
+warn sync device            device rejected: this device's token is no longer valid; run `engram login`
+ok   sync server            last attempt: device rejected: this device's token is no longer valid; run `engram login`
+ok   sync backlog           1 event(s) waiting
+ok   sync dead letters      none
+
+Some checks need attention. Nothing above stops Engram working.
+```
+
+### The team UI
+
+Open the server's URL and sign in with the configured provider (company SSO through OIDC, or
+GitHub). A new account waits on a page that says "Your account is waiting for an administrator's
+approval." until an admin approves it, unless an auto-approve rule in the server's configuration
+matches it. The tabs:
+
+- **Timeline**: intents, bursts, checkpoints, restores, undos and redos across the people you can
+  see, newest first, filterable by user, repository and date range. A gap row says how many events
+  a device could not queue.
+- **Intent detail**: the title and prompt (or "prompt withheld"), its bursts with their paths, its
+  snapshots, and its restores with the blast-radius table and when it was computed ("Blast radius
+  computed 26/10/2026, 23:12:09" in the scratch run). Very long intents show up to 1 000 rows of
+  each kind and say how many more there are: "8 more snapshots not shown: the page shows the
+  oldest ones, up to the server's limit."
+- **Risky files**: per repository, the latest hotspot summary pushed by someone you can see, with
+  every factor in its own column; a factor nobody measured says "not measured", never 0. The
+  header names the pusher, the time and the window ("Pushed by alice · computed 26/10/2026,
+  23:11:58 · window 90 days"). 200 repositories per page, with Load more.
+- **My devices**: your devices, with Revoke.
+
+What you see: your own events and those of everyone who shares a team with you. In the scratch
+run carol (team Blue) saw none of team Red's events, filtering her timeline to alice returned an
+empty page rather than an error, and opening alice's intent said "Intent not found". Bob (team
+Red) saw his own and alice's events. Admins see everyone's.
+
+### The console
+
+Admins get a Console tab:
+
+- **All activity**: everyone's timeline. **User detail**: one person's activity, devices, last
+  login and last push.
+- **Users**: approve, change role, disable, enable, revoke a device. Every action asks first, in
+  the scratch run for example "Change the role of bob from member to viewer?", "Disable carol?
+  They are signed out and their devices stop syncing." and "Revoke the device “bob-laptop”? It
+  stops syncing until it signs in again." The last active admin cannot be demoted or disabled:
+  "Refused: this would leave the server without an active admin."
+- **Teams**: create, rename, delete, add and remove members.
+- **Repositories**: each repository's short key, pushers and status; disable stops pushes for it
+  ("Disable alice-service? Pushes for it are refused until it is enabled.").
+- **Audit log**: every login and admin action, filterable by actor, action and time. It cannot be
+  edited or deleted, not even through SQL.

@@ -468,6 +468,13 @@ migrations in [`schema/`](schema): `0001_init.sql`, `0002_notices.sql` (the agen
 re-derives unchanged files once) and the concurrent full pass has an order that a wall clock cannot
 give it (DESIGN-PHASE1 §3, §13b).
 
+**Superseded:** "schema version 5, five migrations" above. **As built now: schema version 6, six
+migrations.** `0006_sync.sql` adds the client side of the optional centralized tier
+(`sync_config`, `sync_repo`, `sync_outbox`, `sync_view_summary`), `repo.watch_error`, and the
+restore columns `op`, `scope` and `intent_id`. SQLite is still the only store on a laptop. The
+centralized tier adds a second store on a different machine, PostgreSQL 16 behind `engram-server`;
+it receives metadata pushed from laptops and is never in the capture or restore path (§10).
+
 The FTS5 table exists and `engram search` does not, so "FTS5 covers search initially" is a
 statement about the schema and not about the product.
 
@@ -631,6 +638,13 @@ that were not in the plan:
 
 **Superseded:** "503 tests" above was the count at step 6c. At `801bc5f` the suite is 808 passed,
 0 failed, 5 ignored.
+
+**Superseded:** "Phase 5 (team) … not started" in the table above. Team sync is built, as an
+optional centralized tier chosen at install time (`local`, `client`, `server`), described in §10
+and in [DESIGN-PHASE1 §13c](docs/DESIGN-PHASE1.md#13c-centralized-tier). Analytics, GitLab and
+JetBrains from the phase 5 row are not started. At the end of that work the suite is 1 137
+passed, 0 failed, 80 ignored on macOS (the 6 ignored before it, 73 tests that need a real
+Postgres, and the server load test); the Postgres tests pass against PostgreSQL 16.
 
 Phase 3 as written in that table remains unbuilt, and §2's Repowise entry is the argument for
 leaving it that way.
@@ -803,3 +817,34 @@ Known gaps that should be closed on the way, each stated in DESIGN-PHASE1 rather
 `worktree_cache` is declared and never written, so the stat cache dies with the daemon;
 `engram forget --purge` does not exist, so snapshot commits keep dropped commits reachable; and
 `extract`, `search`, `policy show` and `gc --repack` are unbuilt.
+
+---
+
+## 10. The centralized tier (running log, 2026-10)
+
+Phase 5's "team sync" was built as an optional tier for hundreds of users, chosen when Engram is
+installed. The engineering design, the recorded decisions (#28 onward) and the measurements are in
+[DESIGN-PHASE1 §13c](docs/DESIGN-PHASE1.md#13c-centralized-tier); this section states how it
+changes the bets above.
+
+- **Restore is still local.** Capture, restore and undo do not depend on the network, and the
+  server has no route that could cause a worktree change. §3's single-writer daemon is unchanged;
+  sync is a reader of the index on its own thread, and the burst path only checks two atomic flags
+  before writing one outbox row in the event's transaction. Release-build capture timing was
+  measured before and after (DESIGN-PHASE1 §13c).
+- **§4.5's "SQLite, and only SQLite" holds on the laptop.** The server uses PostgreSQL 16, because
+  it is a multi-user service with concurrent writers (about 15 writes per second for 500
+  developers), not because the laptop store was outgrown. DESIGN-PHASE1 decision #1 is
+  unchanged; decision #2's `MetadataSink` seam is now built as the outbox, the wire types and a
+  push transport, with no trait.
+- **What leaves a laptop is metadata only.** Intents with their prompt text (secret-shaped tokens
+  redacted, or withheld per repository), paths, timings, snapshot, restore and undo events, and
+  hotspot summaries. Never file contents, diffs or snapshot objects (README, "What is synced and
+  what never is").
+- **New third-party code, by binary.** `engramd` gained `ureq` with rustls (ring) for a blocking
+  HTTPS client on its sync thread, plus `nix` and `signal-hook`. The `engram` CLI gained only
+  `nix`. `engram-server` uses tokio, axum, hyper-util, rustls, tokio-postgres with deadpool,
+  openidconnect and oauth2 over reqwest 0.12. The loopback web UI of §4.9 is unchanged and still
+  hand-written.
+- **The open bet is the same.** The tier makes the team timeline possible; it does not show that
+  restore is the painkiller. Step 7, a week of real use, is still not done.
