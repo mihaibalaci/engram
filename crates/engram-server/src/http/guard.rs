@@ -2,8 +2,9 @@
 //!
 //! In order:
 //!
-//! 1. **Host** (browser surfaces): must equal the `public_url` authority, against DNS
-//!    rebinding (threat model T24). Machine routes skip it, so a laptop on the server host
+//! 1. **Host** (browser surfaces): `Host` (HTTP/1.1) and `:authority` (HTTP/2), whichever
+//!    are present, must equal the `public_url` authority, against DNS rebinding (threat
+//!    model T24). Machine routes skip it, so a laptop on the server host
 //!    can use `http://127.0.0.1:8480` while browsers use `http://localhost:8480`.
 //! 2. **Authentication.** Session routes read only the session cookie; device routes read
 //!    only `Authorization: Bearer engd_…` (a device token never opens the UI, and a cookie
@@ -21,7 +22,7 @@
 use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -55,11 +56,32 @@ pub struct DeviceCtx {
     pub identity: String,
 }
 
-fn host_ok(st: &AppState, headers: &HeaderMap) -> bool {
-    headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|h| h.eq_ignore_ascii_case(st.cfg.public_url.authority()))
+/// The request's authority equals `expected` (the `public_url` authority, lower case).
+///
+/// HTTP/1.1 carries it in `Host`; HTTP/2 carries it in `:authority`, which hyper puts into
+/// the request URI, and browsers on HTTP/2 send no `Host` at all (RFC 9113 §8.3.1). So the
+/// check reads both: at least one must be present, and every one present must match. A
+/// request with neither, or with two that disagree, is refused. Both are equally
+/// client-supplied, so this is the same DNS-rebinding defence for either protocol.
+#[must_use]
+pub fn host_matches(expected: &str, uri: &Uri, headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return false;
+    }
+    let host_ok = host.map(|v| v.to_str().is_ok_and(|h| h.eq_ignore_ascii_case(expected)));
+    let authority_ok = uri
+        .authority()
+        .map(|a| a.as_str().eq_ignore_ascii_case(expected));
+    match (host_ok, authority_ok) {
+        (None, None) => false,
+        (h, a) => h.unwrap_or(true) && a.unwrap_or(true),
+    }
+}
+
+fn host_ok(st: &AppState, req: &Request) -> bool {
+    host_matches(st.cfg.public_url.authority(), req.uri(), req.headers())
 }
 
 fn json_status(status: StatusCode, error: &str) -> Response {
@@ -71,7 +93,7 @@ pub async fn guard(
     req: Request,
     next: Next,
 ) -> Response {
-    if spec.surface != Surface::Machine && !host_ok(&st, req.headers()) {
+    if spec.surface != Surface::Machine && !host_ok(&st, &req) {
         return json_status(StatusCode::BAD_REQUEST, "bad_host");
     }
     if spec.auth == Auth::Public {
@@ -190,6 +212,9 @@ async fn device(st: &AppState, spec: &RouteSpec, req: &Parts) -> Result<DeviceCt
     let row: Option<DeviceRow> = lookup_token(&conn, token)
         .await
         .map_err(|e| st.db_fail("device lookup", e.into()).into_response())?;
+    // Back to the pool before `reject` takes one for its audit transaction: holding two per
+    // refused request would let pool_size refused devices starve every other route.
+    drop(conn);
     let Some(d) = row else {
         return Err(ApiError::Unauthorized.into_response());
     };
@@ -276,5 +301,51 @@ async fn reject(
     .await;
     if let Err(e) = result {
         st.db_errors.record("rejection audit", &e.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    fn headers(hosts: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in hosts {
+            h.append(header::HOST, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn host_or_authority_must_match_and_both_must_agree() {
+        let want = "engram.example.com:8443";
+        let origin_form: Uri = "/login".parse().unwrap();
+        let h2_form: Uri = "https://Engram.Example.com:8443/login".parse().unwrap();
+        let foreign: Uri = "https://evil.example:8443/login".parse().unwrap();
+        // HTTP/1.1: Host only.
+        assert!(host_matches(want, &origin_form, &headers(&[want])));
+        assert!(!host_matches(
+            want,
+            &origin_form,
+            &headers(&["evil.example:8443"])
+        ));
+        // HTTP/2 from a browser: :authority only, no Host.
+        assert!(host_matches(want, &h2_form, &headers(&[])));
+        assert!(!host_matches(want, &foreign, &headers(&[])));
+        // Neither, two Host headers, or a disagreement: refused.
+        assert!(!host_matches(want, &origin_form, &headers(&[])));
+        assert!(!host_matches(want, &origin_form, &headers(&[want, want])));
+        assert!(!host_matches(want, &foreign, &headers(&[want])));
+        assert!(!host_matches(
+            want,
+            &h2_form,
+            &headers(&["evil.example:8443"])
+        ));
+        assert!(host_matches(want, &h2_form, &headers(&[want])));
+        // Userinfo in the authority is not the public authority.
+        let userinfo: Uri = "https://u@engram.example.com:8443/".parse().unwrap();
+        assert!(!host_matches(want, &userinfo, &headers(&[])));
     }
 }

@@ -63,4 +63,7 @@ ulid = "1.2.1"
 # not unify dev-dependency features into `cargo build --release -p engram-server`.
 engram-server = { path = ".", features = ["testing"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+# HTTP/2 for tests/tls.rs, which must negotiate h2 as a browser does. Dev-only: resolver 3
+# keeps it out of `cargo build --release -p engram-server`.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
 tempfile = "3.27.0"
