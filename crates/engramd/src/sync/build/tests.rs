@@ -433,7 +433,7 @@ fn a_batch_stops_at_its_byte_budget_and_leaves_the_rest_pending() {
         f.burst(&paths);
     }
     let b = f.build();
-    assert!(b.sent.len() >= 1 && b.sent.len() < 20, "{}", b.sent.len());
+    assert!(!b.sent.is_empty() && b.sent.len() < 20, "{}", b.sent.len());
     assert_eq!(b.deferred, 20 - b.sent.len());
     let batch = b.batch(&b.sent, true, "01J00000000000000000000000");
     assert!(serde_json::to_vec(&batch).unwrap().len() <= MAX_BATCH_BYTES);

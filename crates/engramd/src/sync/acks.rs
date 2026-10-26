@@ -119,7 +119,6 @@ pub(super) fn apply_acks(engine: &Arc<Engine>, input: &AckInput<'_>) -> RpcResul
             }
             sync_config::record_push_ok(c, now).map_err(internal)?;
         }
-        drop(removed);
         // A summary that was delivered or dead-lettered is never needed again (review LOW-4).
         for id in summaries {
             c.execute("DELETE FROM sync_view_summary WHERE id = ?1", [&id])

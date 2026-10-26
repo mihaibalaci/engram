@@ -303,7 +303,7 @@ impl Run {
             let Ok(Some(row)) = engram_store::outbox::oldest_pending_of(reader, r.repo) else {
                 continue;
             };
-            let mut ctx = match self.repo_ctx(&[row.clone()]) {
+            let mut ctx = match self.repo_ctx(std::slice::from_ref(&row)) {
                 Some(c) => c,
                 None => continue,
             };
