@@ -1944,73 +1944,7 @@ impl Engine {
                     .unwrap_or_default(),
             )
         })?;
-        if edges.is_empty() {
-            return Ok(());
-        }
-
-        // Grouped by importing file: one file may reference several paths in the change set,
-        // and naming them all is what makes the warning actionable.
-        let mut by_file: std::collections::BTreeMap<
-            String,
-            (Vec<String>, String, u8, Vec<String>),
-        > = std::collections::BTreeMap::new();
-        for e in edges {
-            let slot = by_file.entry(e.from).or_insert_with(|| {
-                (Vec::new(), e.how.clone(), e.confidence, Vec::new())
-            });
-            slot.0.push(e.to);
-            if e.confidence > slot.2 {
-                slot.1 = e.how;
-                slot.2 = e.confidence;
-            }
-            slot.3.extend(e.symbols);
-        }
-
-        for (path, (mut targets, how, confidence, mut symbols)) in by_file {
-            targets.sort();
-            targets.dedup();
-            symbols.sort();
-            symbols.dedup();
-            match out.iter_mut().find(|c| c.path == path) {
-                Some(existing) => {
-                    existing.imports = targets;
-                    existing.import_how = Some(how);
-                    existing.symbols = symbols;
-                    // An import is evidence the co-change numbers cannot supply, so a file
-                    // that was only weakly correlated is promoted once it turns out to
-                    // actually reference the change set.
-                    if confidence >= 85 {
-                        existing.risk = "high".to_owned();
-                    } else if existing.risk == "low" {
-                        existing.risk = "medium".to_owned();
-                    }
-                }
-                None => out.push(engram_rpc::Coupled {
-                    path,
-                    // No shared bursts: this file has never been edited alongside the change
-                    // set, and is here purely because it references it. Reporting zero
-                    // support is the honest answer rather than a fabricated count.
-                    support: 0,
-                    own_bursts: 0,
-                    confidence,
-                    risk: if confidence >= 85 { "high" } else { "medium" }.to_owned(),
-                    imports: targets,
-                    import_how: Some(how),
-                    symbols,
-                    changed_symbols: Vec::new(),
-                }),
-            }
-        }
-
-        // Dependencies first, then by risk, so the causal evidence leads.
-        out.sort_by(|a, b| {
-            b.is_dependency()
-                .cmp(&a.is_dependency())
-                .then(risk_rank(&b.risk).cmp(&risk_rank(&a.risk)))
-                .then(b.confidence.cmp(&a.confidence))
-                .then(a.path.cmp(&b.path))
-        });
-        out.truncate(limit as usize);
+        merge_import_edges(edges, out, limit);
         Ok(())
     }
 
@@ -3225,6 +3159,86 @@ impl Engine {
     }
 }
 
+/// The merge rule of [`Engine::merge_imports`], on edges already read: one copy, shared with
+/// the sync thread's restore blast summary, which reads the same edges on its own connection.
+///
+/// An importer with confidence ≥ 85 is `high`; a co-change `low` is promoted to `medium` by an
+/// import; an import-only file is `high` or `medium` by confidence. Dependencies sort first.
+/// No edges leaves `out` exactly as it was.
+pub(crate) fn merge_import_edges(
+    edges: Vec<engram_store::ImportEdge>,
+    out: &mut Vec<engram_rpc::Coupled>,
+    limit: u32,
+) {
+    if edges.is_empty() {
+        return;
+    }
+
+    // Grouped by importing file: one file may reference several paths in the change set,
+    // and naming them all is what makes the warning actionable.
+    let mut by_file: std::collections::BTreeMap<
+        String,
+        (Vec<String>, String, u8, Vec<String>),
+    > = std::collections::BTreeMap::new();
+    for e in edges {
+        let slot = by_file.entry(e.from).or_insert_with(|| {
+            (Vec::new(), e.how.clone(), e.confidence, Vec::new())
+        });
+        slot.0.push(e.to);
+        if e.confidence > slot.2 {
+            slot.1 = e.how;
+            slot.2 = e.confidence;
+        }
+        slot.3.extend(e.symbols);
+    }
+
+    for (path, (mut targets, how, confidence, mut symbols)) in by_file {
+        targets.sort();
+        targets.dedup();
+        symbols.sort();
+        symbols.dedup();
+        match out.iter_mut().find(|c| c.path == path) {
+            Some(existing) => {
+                existing.imports = targets;
+                existing.import_how = Some(how);
+                existing.symbols = symbols;
+                // An import is evidence the co-change numbers cannot supply, so a file
+                // that was only weakly correlated is promoted once it turns out to
+                // actually reference the change set.
+                if confidence >= 85 {
+                    existing.risk = "high".to_owned();
+                } else if existing.risk == "low" {
+                    existing.risk = "medium".to_owned();
+                }
+            }
+            None => out.push(engram_rpc::Coupled {
+                path,
+                // No shared bursts: this file has never been edited alongside the change
+                // set, and is here purely because it references it. Reporting zero
+                // support is the honest answer rather than a fabricated count.
+                support: 0,
+                own_bursts: 0,
+                confidence,
+                risk: if confidence >= 85 { "high" } else { "medium" }.to_owned(),
+                imports: targets,
+                import_how: Some(how),
+                symbols,
+                changed_symbols: Vec::new(),
+            }),
+        }
+    }
+
+    // Dependencies first, then by risk, so the causal evidence leads.
+    out.sort_by(|a, b| {
+        b.is_dependency()
+            .cmp(&a.is_dependency())
+            .then(risk_rank(&b.risk).cmp(&risk_rank(&a.risk)))
+            .then(b.confidence.cmp(&a.confidence))
+            .then(a.path.cmp(&b.path))
+    });
+    out.truncate(limit as usize);
+}
+
 /// One journal row, on the caller's connection (so a caller's open transaction covers it).
 fn insert_journal(
     conn: &rusqlite::Connection,
@@ -4073,5 +4087,169 @@ mod sync_outbox_tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].0, "snapshot");
         assert_eq!(engine.sync_gate.outbox_len(), 1);
+    }
+}
+
+/// The two refactors the sync thread needs (design §5.5, §6.5 step 3) change no answer.
+#[cfg(test)]
+mod sync_read_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn the_hotspots_summary_on_a_scratch_reader_is_the_local_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "--quiet", "--initial-branch=main"]);
+        for (i, body) in ["fn a() {}\n", "fn b() {}\n", "fn c() {}\n"]
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(root.join(format!("f{i}.rs")), body).unwrap();
+            git(&root, &["add", "-A"]);
+            git(
+                &root,
+                &["commit", "--quiet", "-m", &format!("fix: change {i}")],
+            );
+        }
+        std::fs::write(root.join("f0.rs"), "fn a() { 1; }\n").unwrap();
+        git(&root, &["commit", "--quiet", "-am", "fix: again"]);
+
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("engram.db");
+        let engine = Engine::new(Store::open_writer(&db).unwrap());
+        let worktree = Worktree::discover(root.to_str().unwrap()).unwrap();
+        let git_dir = worktree.git_dir().to_path_buf();
+        let repo = engine.upsert_repo_row(&root, &git_dir, &worktree).unwrap();
+        let policy = Policy::new(
+            PolicyConfig::default(),
+            &root,
+            &git_dir,
+            tracked_paths(&worktree),
+        );
+        let w = Arc::new(Watched::new(repo, root.clone(), git_dir, policy));
+        engine
+            .capture(&w, SnapshotKind::Boundary, None, None, None)
+            .unwrap();
+
+        let params = crate::views::health::HealthParams {
+            dimension: crate::views::health::HealthDimension::Hotspots,
+            window_days: DEFAULT_WINDOW_DAYS,
+            lens: None,
+            limit: crate::views::health::SUMMARY_ROWS,
+        };
+        let local = crate::views::health::report(&engine, &w, &params).unwrap();
+        let reader = Store::open_scratch_reader(&db).unwrap();
+        let summary = crate::views::health::hotspots_summary(reader.conn(), &w).unwrap();
+
+        fn without_timing(mut v: serde_json::Value) -> serde_json::Value {
+            match &mut v {
+                serde_json::Value::Object(m) => {
+                    m.remove("build_ms");
+                    for x in m.values_mut() {
+                        *x = without_timing(x.take());
+                    }
+                }
+                serde_json::Value::Array(a) => {
+                    for x in a.iter_mut() {
+                        *x = without_timing(x.take());
+                    }
+                }
+                _ => {}
+            }
+            v
+        }
+        let local = without_timing(serde_json::to_value(&local).unwrap());
+        let summary = without_timing(serde_json::to_value(&summary).unwrap());
+        assert!(
+            local.to_string().contains("f0.rs"),
+            "the fixture must produce rows: {local}"
+        );
+        assert_eq!(local, summary);
+    }
+
+    fn coupled(path: &str, risk: &str) -> engram_rpc::Coupled {
+        engram_rpc::Coupled {
+            path: path.into(),
+            support: 3,
+            own_bursts: 4,
+            confidence: 40,
+            risk: risk.into(),
+            imports: Vec::new(),
+            import_how: None,
+            symbols: Vec::new(),
+            changed_symbols: Vec::new(),
+        }
+    }
+
+    fn edge(from: &str, to: &str, confidence: u8) -> engram_store::ImportEdge {
+        engram_store::ImportEdge {
+            from: from.into(),
+            to: to.into(),
+            lang: "rust".into(),
+            how: "use".into(),
+            confidence,
+            symbols: vec!["S".into()],
+        }
+    }
+
+    #[test]
+    fn the_import_merge_rule_is_the_one_merge_imports_applied() {
+        // No edges: nothing changes, not even the order.
+        let mut out = vec![coupled("z.rs", "low"), coupled("a.rs", "high")];
+        merge_import_edges(Vec::new(), &mut out, 50);
+        assert_eq!(
+            out.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            ["z.rs", "a.rs"]
+        );
+
+        let mut out = vec![coupled("weak.rs", "low"), coupled("strong.rs", "low")];
+        merge_import_edges(
+            vec![
+                edge("weak.rs", "lib.rs", 60),
+                edge("strong.rs", "lib.rs", 90),
+                edge("new_hi.rs", "lib.rs", 85),
+                edge("new_mid.rs", "lib.rs", 50),
+                edge("new_hi.rs", "api.rs", 70),
+            ],
+            &mut out,
+            50,
+        );
+        let by = |p: &str| out.iter().find(|c| c.path == p).unwrap().clone();
+        assert_eq!(by("weak.rs").risk, "medium", "a weak co-change is promoted");
+        assert_eq!(by("strong.rs").risk, "high");
+        assert_eq!(by("new_hi.rs").risk, "high");
+        assert_eq!(
+            by("new_hi.rs").support,
+            0,
+            "import-only files claim no co-change"
+        );
+        assert_eq!(by("new_hi.rs").imports, ["api.rs", "lib.rs"]);
+        assert_eq!(by("new_mid.rs").risk, "medium");
+        assert_eq!(
+            out[0].risk, "high",
+            "dependencies first, then by risk: {out:?}"
+        );
+
+        merge_import_edges(vec![edge("x.rs", "lib.rs", 90)], &mut out, 2);
+        assert_eq!(out.len(), 2, "the limit applies after the merge");
     }
 }

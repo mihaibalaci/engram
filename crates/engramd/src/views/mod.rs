@@ -37,6 +37,33 @@ use engram_store::queries::SnapshotRef;
 use crate::engine::{Engine, RpcResult, internal, refused};
 use crate::repo::Watched;
 
+/// Where a view's SQL reads run: the engine's writer connection (the local views, through
+/// `with_store`), or any other connection, such as the sync thread's read-only scratch
+/// reader. One copy of the view logic serves both, so the hotspots summary the sync thread
+/// pushes is the local view's answer, computed without taking the writer lock.
+pub trait ReadIndex {
+    fn read<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> RpcResult<T>) -> RpcResult<T>;
+}
+
+impl ReadIndex for Engine {
+    fn read<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> RpcResult<T>) -> RpcResult<T> {
+        self.with_store(|s| f(s.conn()))
+    }
+}
+
+impl ReadIndex for rusqlite::Connection {
+    fn read<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> RpcResult<T>) -> RpcResult<T> {
+        f(self)
+    }
+}
+
+/// So a caller holding `Arc<Engine>` passes it as it did before the trait existed.
+impl<R: ReadIndex> ReadIndex for std::sync::Arc<R> {
+    fn read<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> RpcResult<T>) -> RpcResult<T> {
+        (**self).read(f)
+    }
+}
+
 /// The tree every view reads, and the paths in it.
 #[derive(Debug, Clone)]
 pub struct TreeSource {
@@ -58,11 +85,9 @@ pub struct TreeSource {
 /// A repository with no snapshot is **refused**, not answered with an empty tree: "there is
 /// nothing captured yet" and "this repository has no files" are different statements, and only
 /// one of them is true here.
-pub fn tree_source(engine: &Engine, w: &Watched) -> RpcResult<TreeSource> {
-    let snapshot = engine
-        .with_store(|s| {
-            engram_store::queries::latest_snapshot(s.conn(), w.repo_id).map_err(internal)
-        })?
+pub fn tree_source(idx: &impl ReadIndex, w: &Watched) -> RpcResult<TreeSource> {
+    let snapshot = idx
+        .read(|c| engram_store::queries::latest_snapshot(c, w.repo_id).map_err(internal))?
         .ok_or_else(|| {
             refused(
                 "no snapshot has been captured yet; these views read the most recent snapshot \
@@ -93,14 +118,12 @@ pub struct Base {
 }
 
 /// Gather the shared half of every view.
-pub fn base(engine: &Engine, w: &Watched) -> RpcResult<Base> {
-    let tree = tree_source(engine, w)?;
-    let (scanned, stale) = engine.with_store(|s| {
-        let scanned =
-            engram_store::imports::scanned_paths(s.conn(), w.repo_id).map_err(internal)?;
-        let stale =
-            engram_store::imports::stale_scans(s.conn(), w.repo_id, engram_graph::SCANNER_VERSION)
-                .map_err(internal)?;
+pub fn base(idx: &impl ReadIndex, w: &Watched) -> RpcResult<Base> {
+    let tree = tree_source(idx, w)?;
+    let (scanned, stale) = idx.read(|c| {
+        let scanned = engram_store::imports::scanned_paths(c, w.repo_id).map_err(internal)?;
+        let stale = engram_store::imports::stale_scans(c, w.repo_id, engram_graph::SCANNER_VERSION)
+            .map_err(internal)?;
         Ok((scanned, stale))
     })?;
     let coverage = coverage_of(&tree, &scanned, stale, w.scan_in_progress());

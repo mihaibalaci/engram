@@ -25,7 +25,7 @@ use engram_rpc::{DeadCode, HealthResult, HistoryMeta, HotspotRow, Note, Trend, T
 
 use super::derive::{self, Budget, WorktreeBlobs};
 use super::ledger::{Absence, Derivation, publishable};
-use super::{Base, notes, wire};
+use super::{Base, ReadIndex, notes, wire};
 use crate::engine::{Engine, RpcResult, internal};
 use crate::repo::Watched;
 
@@ -323,8 +323,29 @@ fn fanout_options(window_days: u32) -> engram_store::cochange::PairOptions {
     }
 }
 
+/// The hotspots answer `engram health --hotspots` gives with its defaults (window
+/// [`crate::engine::DEFAULT_WINDOW_DAYS`], no lens, 50 rows), with every SQL read on `reader`.
+///
+/// The sync thread calls this on its read-only scratch connection, so the summary it pushes
+/// never takes the writer lock and is the same computation as the local view. The history walk
+/// reads git objects through `w`, as the local view does.
+pub fn hotspots_summary(reader: &rusqlite::Connection, w: &Watched) -> RpcResult<HealthResult> {
+    let started = std::time::Instant::now();
+    let params = HealthParams {
+        dimension: HealthDimension::Hotspots,
+        window_days: crate::engine::DEFAULT_WINDOW_DAYS,
+        lens: None,
+        limit: SUMMARY_ROWS,
+    };
+    let base = super::base(reader, w)?;
+    hotspots(reader, w, &base, &params, started)
+}
+
+/// Rows in a synced hotspots summary.
+pub const SUMMARY_ROWS: u32 = 50;
+
 fn hotspots(
-    engine: &Engine,
+    idx: &impl ReadIndex,
     w: &Watched,
     base: &Base,
     params: &HealthParams,
@@ -333,17 +354,12 @@ fn hotspots(
     let (walked, facts) = walk_history(w, params.window_days);
     let histories = path_histories(&walked);
 
-    let (dependents, fanout, observed_since) = engine.with_store(|s| {
-        let dependents =
-            engram_store::imports::dependents(s.conn(), w.repo_id).map_err(internal)?;
-        let fanout = engram_store::churn::cochange_fanout(
-            s.conn(),
-            w.repo_id,
-            fanout_options(params.window_days),
-        )
-        .map_err(internal)?;
-        let observed_since =
-            engram_store::churn::observed_since(s.conn(), w.repo_id).map_err(internal)?;
+    let (dependents, fanout, observed_since) = idx.read(|c| {
+        let dependents = engram_store::imports::dependents(c, w.repo_id).map_err(internal)?;
+        let fanout =
+            engram_store::churn::cochange_fanout(c, w.repo_id, fanout_options(params.window_days))
+                .map_err(internal)?;
+        let observed_since = engram_store::churn::observed_since(c, w.repo_id).map_err(internal)?;
         Ok((dependents, fanout, observed_since))
     })?;
 
@@ -360,9 +376,9 @@ fn hotspots(
     // Asked for exactly the rows being returned. A ranked top-N list would answer `None` for a
     // path outside it, and a path missing from a ranking is not an unmeasured path.
     let page_paths: BTreeSet<String> = page.iter().map(|(p, _)| p.clone()).collect();
-    let bursts = engine.with_store(|s| {
+    let bursts = idx.read(|c| {
         engram_store::churn::burst_churn_for(
-            s.conn(),
+            c,
             w.repo_id,
             super::architecture::window_start(params.window_days),
             &page_paths,
