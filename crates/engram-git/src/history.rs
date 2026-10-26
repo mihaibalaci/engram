@@ -319,6 +319,30 @@ fn subject_of(message: &str) -> String {
         .to_owned()
 }
 
+/// The root commit reached from HEAD by first parents: the parentless commit at the start of
+/// this branch's history. `None` for an unborn HEAD.
+///
+/// It identifies one repository across clones and users (two clones of it share it), which is
+/// what the sync tier keys repositories on, without sending any object id: the server sees
+/// only a hash of it. Bounded: a history longer than `max` commits gives `None` rather than an
+/// unbounded walk on an RPC thread.
+pub fn root_commit(worktree: &Worktree, max: u32) -> Result<Option<ObjectId>> {
+    let repo = worktree.gix();
+    let Some(mut id) = worktree.head_commit() else {
+        return Ok(None);
+    };
+    for _ in 0..max {
+        let commit = repo
+            .find_commit(id)
+            .map_err(|e| Error::Other(format!("find commit {id}: {e}")))?;
+        match commit.parent_ids().next() {
+            Some(parent) => id = parent.detach(),
+            None => return Ok(Some(id)),
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +363,28 @@ mod tests {
 
     fn walked(repo: &TestRepo, bounds: HistoryBounds, at: i64) -> Walked {
         walk_at(&repo.worktree(), bounds, at).expect("walk")
+    }
+
+    #[test]
+    fn the_root_commit_is_the_first_parentless_commit_behind_head() {
+        let t = TestRepo::new();
+        assert_eq!(
+            root_commit(&t.worktree(), 100).unwrap(),
+            None,
+            "unborn HEAD"
+        );
+        t.write("a.rs", b"1\n");
+        let first = t.commit_all("one");
+        t.write("a.rs", b"2\n");
+        t.commit_all("two");
+        t.write("a.rs", b"3\n");
+        t.commit_all("three");
+        assert_eq!(root_commit(&t.worktree(), 100).unwrap(), Some(first));
+        assert_eq!(
+            root_commit(&t.worktree(), 1).unwrap(),
+            None,
+            "a walk over its bound gives up rather than guessing"
+        );
     }
 
     #[test]

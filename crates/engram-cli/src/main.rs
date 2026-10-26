@@ -221,6 +221,63 @@ enum Command {
     Mcp,
     /// Stop the daemon.
     Stop,
+
+    /// Sign this machine in to a central Engram server and switch it to client mode.
+    ///
+    /// Device login: the server shows a code to approve in the browser, signed in with your
+    /// company SSO or GitHub. Nothing is sent until a repository is opted in with
+    /// `engram sync enable`, and file contents, diffs and snapshots are never sent.
+    Login {
+        /// The server, e.g. https://engram.example.com. http:// only to this machine.
+        url: String,
+        /// How this machine appears in the server's device list. Default: the host name.
+        #[arg(long)]
+        device_name: Option<String>,
+        /// A PEM file whose certificates become the only trusted roots for this server.
+        #[arg(long)]
+        ca_bundle: Option<String>,
+        /// Print the URL and code instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Sign out: back to local mode. Deletes everything queued for the server and the token.
+    Logout,
+    /// Per-repository sync of metadata to the central server.
+    Sync {
+        #[command(subcommand)]
+        command: SyncCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncCommand {
+    /// Opt this repository in. Only events from now on are sent.
+    Enable {
+        /// Do not send intent titles, prompt bodies or checkpoint labels.
+        #[arg(long)]
+        no_prompts: bool,
+        /// The name the team UI shows. Default: the directory name.
+        #[arg(long)]
+        display_name: Option<String>,
+    },
+    /// Opt this repository out and delete what is queued for it.
+    Disable,
+    /// Whether prompt text is sent for this repository.
+    Prompts {
+        #[arg(value_parser = ["include", "exclude"])]
+        setting: String,
+    },
+    /// What is queued, what was sent, and any problem.
+    Status,
+    /// Events the server refused for good.
+    DeadLetters {
+        /// Remove them from the outbox.
+        #[arg(long)]
+        clear: bool,
+        /// Do not ask before --clear.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -976,9 +1033,218 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                 println!("  ssh -N -L {port}:127.0.0.1:{port} <user>@<host>");
             }
         }
+        Command::Login {
+            url,
+            device_name,
+            ca_bundle,
+            no_browser,
+        } => login(
+            cli,
+            &mut c,
+            url,
+            device_name.clone(),
+            ca_bundle.clone(),
+            *no_browser,
+        )?,
+        Command::Logout => {
+            let r = c.call(Call::SyncLogout)?;
+            emit(cli, &r, |_| {
+                println!("Signed out. This machine is in local mode; nothing further leaves it.");
+                println!("Everything that was queued for the server was deleted.");
+            });
+        }
+        Command::Sync { command } => {
+            let here = || -> Result<String, ClientError> {
+                Ok(match &repo {
+                    Some(r) => r.clone(),
+                    None => std::env::current_dir()
+                        .map_err(|e| ClientError::Config(e.to_string()))?
+                        .display()
+                        .to_string(),
+                })
+            };
+            match command {
+                SyncCommand::Enable {
+                    no_prompts,
+                    display_name,
+                } => {
+                    let r = c.call(Call::SyncEnable {
+                        path: Some(here()?),
+                        prompts: no_prompts.then(|| "exclude".to_owned()),
+                        display_name: display_name.clone(),
+                    })?;
+                    emit(cli, &r, |r| {
+                        if let Response::SyncRepo(info) = r {
+                            render::sync_repo("Sync enabled for", info);
+                        }
+                    });
+                }
+                SyncCommand::Disable => {
+                    let r = c.call(Call::SyncDisable {
+                        path: Some(here()?),
+                    })?;
+                    emit(cli, &r, |r| {
+                        if let Response::SyncRepo(info) = r {
+                            render::sync_repo("Sync disabled for", info);
+                        }
+                    });
+                }
+                SyncCommand::Prompts { setting } => {
+                    let r = c.call(Call::SyncPrompts {
+                        path: Some(here()?),
+                        prompts: setting.clone(),
+                    })?;
+                    emit(cli, &r, |r| {
+                        if let Response::SyncRepo(info) = r {
+                            render::sync_repo("Prompt setting changed for", info);
+                        }
+                    });
+                }
+                SyncCommand::Status => {
+                    let r = c.call(Call::SyncStatus)?;
+                    emit(cli, &r, |r| {
+                        if let Response::SyncStatus(s) = r {
+                            render::sync_status(s);
+                        }
+                    });
+                }
+                SyncCommand::DeadLetters { clear, yes } => {
+                    if *clear {
+                        if !*yes && !confirm("Remove every dead letter from the outbox?")? {
+                            println!("Nothing was removed.");
+                            return Ok(());
+                        }
+                        let r = c.call(Call::SyncClearDead)?;
+                        emit(cli, &r, |r| {
+                            if let Response::SyncCleared(c) = r {
+                                println!("Removed {} dead letter(s).", c.removed);
+                            }
+                        });
+                    } else {
+                        let r = c.call(Call::SyncDeadLetters)?;
+                        emit(cli, &r, |r| {
+                            if let Response::SyncDeadLetters(rows) = r {
+                                render::dead_letters(rows);
+                            }
+                        });
+                    }
+                }
+            }
+        }
         Command::Stop | Command::Mcp => unreachable!("handled before connecting"),
     }
     Ok(())
+}
+
+/// `engram login`: start a device login, show the code, open the page, poll to the end.
+///
+/// Every URL and string printed here was validated by the daemon, which made the HTTP calls;
+/// the browser is opened with the URL as one argv element (never through a shell), and only
+/// after a second check that needs no network code: an `http://`/`https://` prefix and no byte
+/// outside `0x21..=0x7e`.
+fn login(
+    cli: &Cli,
+    c: &mut Client,
+    url: &str,
+    device_name: Option<String>,
+    ca_bundle: Option<String>,
+    no_browser: bool,
+) -> Result<(), ClientError> {
+    let r = c.call(Call::SyncLoginStart {
+        server_url: url.to_owned(),
+        device_name,
+        ca_bundle,
+    })?;
+    let Response::SyncLogin(info) = &r else {
+        return Err(ClientError::Config("unexpected reply to a login".into()));
+    };
+    let open = info
+        .verification_uri_complete
+        .clone()
+        .unwrap_or_else(|| info.verification_uri.clone());
+    if cli.json {
+        emit(cli, &r, |_| {});
+    } else {
+        println!("To sign this device in to {}, open", info.server_url);
+        println!();
+        println!("  {}", info.verification_uri);
+        println!();
+        println!("and enter the code   {}", info.user_code);
+        println!();
+    }
+    if !no_browser && has_display() && safe_to_open(&open) && open_browser(&open) && !cli.json {
+        println!("(Opened it in your browser.)");
+    }
+    if !cli.json {
+        println!("Waiting for approval…");
+    }
+    let started = std::time::Instant::now();
+    let deadline = std::time::Duration::from_secs(info.expires_in_secs.min(600));
+    let mut interval = std::time::Duration::from_secs(info.interval_secs.max(1));
+    loop {
+        std::thread::sleep(interval);
+        if started.elapsed() > deadline {
+            return Err(ClientError::Config(
+                "the login code expired before it was approved; run `engram login` again".into(),
+            ));
+        }
+        let r = c.call(Call::SyncLoginPoll)?;
+        let Response::SyncPoll(p) = &r else {
+            return Err(ClientError::Config(
+                "unexpected reply to a login poll".into(),
+            ));
+        };
+        match p.state.as_str() {
+            "pending" | "retry" => {}
+            "slow_down" => interval += std::time::Duration::from_secs(5),
+            "denied" => {
+                return Err(ClientError::Config(
+                    "the login was denied on the server; nothing was changed".into(),
+                ));
+            }
+            "expired" => {
+                return Err(ClientError::Config(
+                    "the login code expired before it was approved; run `engram login` again"
+                        .into(),
+                ));
+            }
+            "approved" => {
+                emit(cli, &r, |_| {
+                    println!();
+                    println!(
+                        "Signed in as {} on {}. If that is not you, run 'engram logout' now.",
+                        p.identity.as_deref().unwrap_or("?"),
+                        p.server_url.as_deref().unwrap_or(url)
+                    );
+                    println!();
+                    println!(
+                        "Nothing is sent until you opt a repository in: `engram sync enable`."
+                    );
+                });
+                return Ok(());
+            }
+            other => {
+                return Err(ClientError::Config(format!(
+                    "unexpected login state {other:?}"
+                )));
+            }
+        }
+    }
+}
+
+/// The CLI's own check before handing a URL to the OS, independent of the daemon's.
+fn safe_to_open(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Whether a browser could plausibly be shown: on Linux only with a display.
+fn has_display() -> bool {
+    if cfg!(target_os = "linux") {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    } else {
+        true
+    }
 }
 
 /// Print either JSON or the human rendering.

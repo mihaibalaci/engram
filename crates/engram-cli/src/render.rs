@@ -1746,6 +1746,143 @@ pub fn graph_level(g: &GraphResult, invocation: &str) {
     continuation(invocation, g.next_cursor.as_deref());
 }
 
+// ---------------------------------------------------------------------------
+// Sync to a central server
+// ---------------------------------------------------------------------------
+
+/// `engram sync status`.
+pub fn sync_status(s: &engram_rpc::SyncStatusInfo) {
+    if s.mode == "local" {
+        println!("mode         local (nothing leaves this machine)");
+        if let Some(url) = &s.server_url {
+            println!("last server  {url} (signed out)");
+        }
+        println!();
+        println!("Run `engram login <server-url>` to sync metadata of opted-in repositories.");
+        return;
+    }
+    println!("mode         client");
+    println!(
+        "server       {}",
+        s.server_url.as_deref().unwrap_or("(none recorded)")
+    );
+    println!(
+        "signed in as {}{}",
+        s.identity.as_deref().unwrap_or("?"),
+        s.device_name
+            .as_deref()
+            .map(|d| format!(" (device {d})"))
+            .unwrap_or_default()
+    );
+    let device = match (s.token_state.as_str(), s.last_error_class.as_deref()) {
+        ("rejected", _) | (_, Some("device_rejected")) => "device rejected",
+        ("ok", _) => "ok",
+        (other, _) => other,
+    };
+    println!("device       {device}");
+    println!("sync thread  {}", s.sync_thread);
+    println!(
+        "queued       {} event(s){}",
+        s.pending,
+        s.oldest_pending_age_secs
+            .map(|a| {
+                let age = i64::try_from(a).unwrap_or(0).saturating_mul(1_000_000);
+                format!(", oldest {}", ago(engram_core::Micros::now().0 - age))
+            })
+            .unwrap_or_default()
+    );
+    if s.dead_letters > 0 {
+        println!(
+            "dead letters {} ({} in the last 7 days); see `engram sync dead-letters`",
+            s.dead_letters, s.dead_letters_recent
+        );
+    }
+    println!(
+        "last push    {}",
+        s.last_push_at.map_or_else(|| "never".to_owned(), ago)
+    );
+    if let Some(e) = &s.last_error {
+        println!("last error   {e}");
+    }
+    println!();
+    if s.repos.is_empty() {
+        println!("No repository is opted in. Run `engram sync enable` in one.");
+        return;
+    }
+    for r in &s.repos {
+        sync_repo_line(r);
+    }
+}
+
+fn sync_repo_line(r: &engram_rpc::SyncRepoInfo) {
+    let state = match (r.enabled, r.server_state.as_str()) {
+        (false, _) => "off".to_owned(),
+        (true, "ok") => "on".to_owned(),
+        (true, "disabled") => "on, but disabled by a server admin".to_owned(),
+        (true, "forbidden") => "on, but forbidden by the committed engram.toml".to_owned(),
+        (true, other) => other.to_owned(),
+    };
+    let prompts = if r.prompts_forced_out {
+        "excluded (forced by engram.toml)".to_owned()
+    } else if r.prompts == "exclude" {
+        "excluded".to_owned()
+    } else {
+        "included, secrets redacted".to_owned()
+    };
+    println!("{}", r.display_name);
+    if let Some(root) = &r.root {
+        println!("  path       {root}");
+    }
+    println!("  sync       {state}");
+    println!("  prompts    {prompts}");
+    println!("  queued     {}", r.pending);
+    if r.gap_count > 0 {
+        println!(
+            "  missing    at least {} event(s) were not queued (outbox full)",
+            r.gap_count
+        );
+    }
+}
+
+/// `engram sync enable|disable|prompts`.
+pub fn sync_repo(verb: &str, r: &engram_rpc::SyncRepoInfo) {
+    println!("{verb} {}.", r.display_name);
+    println!();
+    sync_repo_line(r);
+    if verb == "Sync enabled for" {
+        println!();
+        if r.prompts == "exclude" || r.prompts_forced_out {
+            println!("Intent titles, prompt bodies and checkpoint labels are NOT sent.");
+        } else {
+            println!("Prompt text is sent as written, with secret-shaped tokens redacted. If an");
+            println!("agent pastes code into a prompt, that text is sent too. To keep prompts on");
+            println!("this machine: `engram sync prompts exclude`.");
+        }
+        println!("File contents, diffs and snapshot objects never leave this machine.");
+    }
+}
+
+/// `engram sync dead-letters`.
+pub fn dead_letters(rows: &[engram_rpc::DeadLetterInfo]) {
+    if rows.is_empty() {
+        println!("No dead letters.");
+        return;
+    }
+    for d in rows {
+        println!(
+            "{:<12} {}  {:<20} {:<16} {}",
+            d.kind,
+            short(&d.subject_id),
+            d.repo,
+            d.reason.as_deref().unwrap_or("-"),
+            d.dead_at.map_or_else(|| "-".to_owned(), ago)
+        );
+    }
+    println!();
+    println!("These events were refused for good and will not be retried.");
+    println!("`engram sync dead-letters --clear` removes them from the outbox.");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

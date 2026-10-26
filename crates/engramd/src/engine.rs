@@ -546,7 +546,49 @@ impl Engine {
             Call::PolicyExplain { path, target } => self
                 .policy_explain(path.as_deref(), &target)
                 .map(Response::Policy),
-            Call::DoctorRun { path } => self.doctor(path.as_deref()).map(Response::Doctor),
+            Call::DoctorRun { path } => {
+                let mut result = self.doctor(path.as_deref())?;
+                // Client mode only: in local mode this adds nothing.
+                result.checks.extend(crate::sync::rpc::doctor_checks(self)?);
+                Ok(Response::Doctor(result))
+            }
+
+            Call::SyncLoginStart {
+                server_url,
+                device_name,
+                ca_bundle,
+            } => crate::sync::rpc::login_start(
+                self,
+                &server_url,
+                device_name.as_deref(),
+                ca_bundle.as_deref(),
+            )
+            .map(Response::SyncLogin),
+            Call::SyncLoginPoll => crate::sync::rpc::login_poll(self).map(Response::SyncPoll),
+            Call::SyncLogout => crate::sync::rpc::logout(self).map(|()| Response::Done),
+            Call::SyncEnable {
+                path,
+                prompts,
+                display_name,
+            } => crate::sync::rpc::enable(
+                self,
+                path.as_deref(),
+                prompts.as_deref(),
+                display_name.as_deref(),
+            )
+            .map(Response::SyncRepo),
+            Call::SyncDisable { path } => {
+                crate::sync::rpc::disable(self, path.as_deref()).map(Response::SyncRepo)
+            }
+            Call::SyncPrompts { path, prompts } => {
+                crate::sync::rpc::set_prompts(self, path.as_deref(), &prompts)
+                    .map(Response::SyncRepo)
+            }
+            Call::SyncStatus => crate::sync::rpc::status(self).map(Response::SyncStatus),
+            Call::SyncDeadLetters => {
+                crate::sync::rpc::dead_letters(self).map(Response::SyncDeadLetters)
+            }
+            Call::SyncClearDead => crate::sync::rpc::clear_dead(self).map(Response::SyncCleared),
             Call::Shutdown => {
                 self.shutdown.store(true, Ordering::SeqCst);
                 Ok(Response::Done)

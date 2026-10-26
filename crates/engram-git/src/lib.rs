@@ -62,7 +62,7 @@ pub mod testing;
 pub use cache::{BlobCache, CachedBlob, MemoryCache, StatKey};
 pub use entry::{EntryKind, RelPath};
 pub use error::{Error, Result};
-pub use history::{CommitTouch, HistoryBounds, WALK_SLACK, Walked, walk};
+pub use history::{CommitTouch, HistoryBounds, WALK_SLACK, Walked, root_commit, walk};
 pub use policy::{CaptureAll, CapturePolicy, Decision, DenyList};
 pub use repo::Worktree;
 pub use restore::{

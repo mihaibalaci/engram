@@ -121,6 +121,7 @@ impl SyncGate {
         self.outbox_len.store(n, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn outbox_len(&self) -> u64 {
         self.outbox_len.load(Ordering::Relaxed)

@@ -219,6 +219,44 @@ pub enum Call {
     DoctorRun {
         path: Option<String>,
     },
+
+    // ---- optional sync to a central server (design §5.7a) ------------------------------
+    //
+    // None of these touches a worktree or deletes history, so none is mutating or
+    // destructive. None is reachable from the local web UI (`engramd/src/http.rs` maps no
+    // route to them) and none is an MCP tool.
+    /// Start a device login. The daemon checks the URL, calls the server, and validates what
+    /// it returns before anything reaches the CLI.
+    SyncLoginStart {
+        server_url: String,
+        device_name: Option<String>,
+        /// Absolute path of a PEM bundle whose certificates become the only trusted roots.
+        ca_bundle: Option<String>,
+    },
+    /// Poll the login started by `SyncLoginStart` once.
+    SyncLoginPoll,
+    /// Back to local mode: revoke this device (best effort), delete every queued row and the
+    /// token, stop the sync thread.
+    SyncLogout,
+    /// Opt a repository in. `prompts` is `include` or `exclude`; absent keeps the current
+    /// setting (`include` for a new opt-in).
+    SyncEnable {
+        path: Option<String>,
+        prompts: Option<String>,
+        display_name: Option<String>,
+    },
+    SyncDisable {
+        path: Option<String>,
+    },
+    SyncPrompts {
+        path: Option<String>,
+        prompts: String,
+    },
+    SyncStatus,
+    SyncDeadLetters,
+    /// Delete dead-lettered outbox rows (only those; no event row, history or worktree).
+    SyncClearDead,
+
     /// Shut the daemon down. Used by tests and `engram daemon --stop`.
     Shutdown,
 }
@@ -256,6 +294,15 @@ impl Call {
             Self::NoticeAck { .. } => "notice.ack",
             Self::PolicyExplain { .. } => "policy.explain",
             Self::DoctorRun { .. } => "doctor.run",
+            Self::SyncLoginStart { .. } => "sync.login_start",
+            Self::SyncLoginPoll => "sync.login_poll",
+            Self::SyncLogout => "sync.logout",
+            Self::SyncEnable { .. } => "sync.enable",
+            Self::SyncDisable { .. } => "sync.disable",
+            Self::SyncPrompts { .. } => "sync.prompts",
+            Self::SyncStatus => "sync.status",
+            Self::SyncDeadLetters => "sync.dead_letters",
+            Self::SyncClearDead => "sync.clear_dead",
             Self::Shutdown => "shutdown",
         }
     }
@@ -293,6 +340,15 @@ impl Call {
             | Self::NoticeAck { .. }
             | Self::PolicyExplain { .. }
             | Self::DoctorRun { .. }
+            | Self::SyncLoginStart { .. }
+            | Self::SyncLoginPoll
+            | Self::SyncLogout
+            | Self::SyncEnable { .. }
+            | Self::SyncDisable { .. }
+            | Self::SyncPrompts { .. }
+            | Self::SyncStatus
+            | Self::SyncDeadLetters
+            | Self::SyncClearDead
             | Self::Shutdown => false,
         }
     }
@@ -384,7 +440,96 @@ pub enum Response {
     /// transparent to serde, so the wire shape is unchanged.
     Health(Box<HealthResult>),
     Graph(GraphResult),
+    SyncLogin(SyncLoginInfo),
+    SyncPoll(SyncPollInfo),
+    SyncStatus(SyncStatusInfo),
+    SyncRepo(SyncRepoInfo),
+    SyncDeadLetters(Vec<DeadLetterInfo>),
+    SyncCleared(SyncCleared),
     Done,
+}
+
+/// A started device login: what to show the user. Everything here was validated by the
+/// daemon: the URLs have the configured server's origin, the code its alphabet.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncLoginInfo {
+    pub server_url: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub expires_in_secs: u64,
+    pub interval_secs: u64,
+}
+
+/// One poll of a device login.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncPollInfo {
+    /// `pending`, `slow_down`, `denied`, `expired`, `retry` (a network error; poll again) or
+    /// `approved`.
+    pub state: String,
+    pub server_url: Option<String>,
+    /// Set on `approved`: who the server says this device now belongs to.
+    pub identity: Option<String>,
+    pub device_id: Option<String>,
+    /// Why, for `retry`.
+    pub message: Option<String>,
+}
+
+/// One repository's sync state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncRepoInfo {
+    pub repo_id: String,
+    pub root: Option<String>,
+    pub display_name: String,
+    pub enabled: bool,
+    /// `include` | `exclude`.
+    pub prompts: String,
+    /// Set when the committed `engram.toml` forces prompts out whatever `prompts` says.
+    pub prompts_forced_out: bool,
+    /// `ok` | `disabled` (by a server admin) | `forbidden` (by the committed `engram.toml`).
+    pub server_state: String,
+    pub pending: u64,
+    pub gap_count: u32,
+}
+
+/// `engram sync status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncStatusInfo {
+    /// `local` | `client`.
+    pub mode: String,
+    pub server_url: Option<String>,
+    pub identity: Option<String>,
+    pub device_name: Option<String>,
+    pub device_id: Option<String>,
+    /// `none` | `ok` | `rejected`.
+    pub token_state: String,
+    /// `running` | `stopped`.
+    pub sync_thread: String,
+    pub repos: Vec<SyncRepoInfo>,
+    pub pending: u64,
+    pub oldest_pending_age_secs: Option<u64>,
+    pub dead_letters: u64,
+    /// Dead letters of the last 7 days.
+    pub dead_letters_recent: u64,
+    pub last_push_at: Option<i64>,
+    pub last_error: Option<String>,
+    /// `transient` | `misconfigured` | `device_rejected`.
+    pub last_error_class: Option<String>,
+}
+
+/// One dead-lettered outbox row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeadLetterInfo {
+    pub kind: String,
+    pub subject_id: String,
+    pub repo: String,
+    pub reason: Option<String>,
+    pub dead_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncCleared {
+    pub removed: u64,
 }
 
 /// Files outside a change set that historically moved with it.
@@ -1819,6 +1964,91 @@ mod tests {
     }
 
     #[test]
+    fn sync_calls_and_replies_round_trip_and_touch_nothing() {
+        let calls = [
+            Call::SyncLoginStart {
+                server_url: "http://127.0.0.1:8480".into(),
+                device_name: Some("laptop".into()),
+                ca_bundle: None,
+            },
+            Call::SyncLoginPoll,
+            Call::SyncLogout,
+            Call::SyncEnable {
+                path: Some("/w".into()),
+                prompts: Some("exclude".into()),
+                display_name: None,
+            },
+            Call::SyncDisable { path: None },
+            Call::SyncPrompts {
+                path: None,
+                prompts: "include".into(),
+            },
+            Call::SyncStatus,
+            Call::SyncDeadLetters,
+            Call::SyncClearDead,
+        ];
+        for call in calls {
+            assert!(
+                !call.is_mutating(),
+                "{} must not count as a worktree change",
+                call.method()
+            );
+            assert!(
+                !call.is_destructive(),
+                "{} deletes no history",
+                call.method()
+            );
+            let json = serde_json::to_string(&Envelope {
+                id: 3,
+                call: call.clone(),
+            })
+            .unwrap();
+            let back: Envelope = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.call.method(), call.method());
+        }
+        let status = Response::SyncStatus(SyncStatusInfo {
+            mode: "client".into(),
+            server_url: Some("http://127.0.0.1:8480".into()),
+            identity: Some("github:octocat".into()),
+            device_name: Some("laptop".into()),
+            device_id: Some("7".into()),
+            token_state: "ok".into(),
+            sync_thread: "running".into(),
+            repos: vec![SyncRepoInfo {
+                repo_id: "01J".into(),
+                root: Some("/w".into()),
+                display_name: "w".into(),
+                enabled: true,
+                prompts: "include".into(),
+                prompts_forced_out: false,
+                server_state: "ok".into(),
+                pending: 3,
+                gap_count: 0,
+            }],
+            pending: 3,
+            oldest_pending_age_secs: Some(9),
+            dead_letters: 0,
+            dead_letters_recent: 0,
+            last_push_at: None,
+            last_error: None,
+            last_error_class: None,
+        });
+        let json = serde_json::to_string(&Reply {
+            id: 4,
+            outcome: Outcome::ok(status.clone()),
+        })
+        .unwrap();
+        let back: Reply = serde_json::from_str(&json).unwrap();
+        match back.outcome {
+            Outcome::Ok(r) => match *r {
+                Response::SyncStatus(s) => assert_eq!(s.repos[0].pending, 3),
+                other => panic!("{other:?}"),
+            },
+            Outcome::Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
     fn a_restore_apply_without_a_requester_deserialises_as_unspecified() {
         // An older CLI sends no `requested_by`; it must still parse, and be recorded as `cli`.
         let json = r#"{"id":7,"method":"restore_apply","params":
@@ -1984,6 +2214,26 @@ mod tests {
                 limit: None,
                 cursor: None,
             },
+            Call::SyncLoginStart {
+                server_url: String::new(),
+                device_name: None,
+                ca_bundle: None,
+            },
+            Call::SyncLoginPoll,
+            Call::SyncLogout,
+            Call::SyncEnable {
+                path: None,
+                prompts: None,
+                display_name: None,
+            },
+            Call::SyncDisable { path: None },
+            Call::SyncPrompts {
+                path: None,
+                prompts: String::new(),
+            },
+            Call::SyncStatus,
+            Call::SyncDeadLetters,
+            Call::SyncClearDead,
         ];
         let names: std::collections::BTreeSet<&str> = calls.iter().map(Call::method).collect();
         assert_eq!(names.len(), calls.len(), "duplicate method name");
