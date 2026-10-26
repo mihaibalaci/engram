@@ -11,7 +11,8 @@
 //! count (default 1 000 000), so a small run can size the database before the full one.
 //!
 //! The targets are "under 500 ms" for a push and "under 300 ms" for a timeline page, both
-//! p95 on the test host. The test reports both against the targets and fails only if the
+//! p95 on the test host. The filter lists (drawn before every timeline) and the risky-files
+//! page are measured too and reported against the timeline's 300 ms. The test reports both against the targets and fails only if the
 //! seeding or a request fails: latency measured from another machine (through a tunnel, for
 //! example) includes the network and is reported, not judged.
 
@@ -71,7 +72,11 @@ async fn seed(s: &TestServer, n: i64) {
            SELECT row_number() OVER (ORDER BY u.id) - 1 AS ix, u.id AS user_id, d.id AS device_id
              FROM users u JOIN devices d ON d.user_id = u.id WHERE u.subject LIKE 'load-%';
          CREATE TEMP TABLE load_repos AS
-           SELECT row_number() OVER (ORDER BY id) - 1 AS ix, id AS repo_id, display_name FROM repos;"
+           SELECT row_number() OVER (ORDER BY id) - 1 AS ix, id AS repo_id, display_name FROM repos;
+         -- The clone each device pushes from: the events below put user ix u in repo u % REPOS.
+         INSERT INTO repo_clones (device_id, client_repo_id, repo_id, display_name)
+           SELECT u.device_id, 'load-clone-' || u.ix, r.repo_id, r.display_name
+             FROM load_users u JOIN load_repos r ON r.ix = u.ix % {REPOS};"
     ))
     .await
     .expect("seed users, teams, devices, repos");
@@ -296,6 +301,39 @@ async fn r_srv_7_5_load() {
         all.extend(times);
     }
 
+    // The other team-UI reads at this size: the filter lists and risky files.
+    let reads: Vec<(&str, &str, bool)> = vec![
+        ("member, filters", "/api/v1/ui/filters", false),
+        ("admin, filters", "/api/v1/ui/filters", true),
+        ("member, risky files", "/api/v1/ui/risky-files", false),
+        ("admin, risky files", "/api/v1/ui/risky-files", true),
+    ];
+    let mut read_lines = Vec::new();
+    for (label, url, as_admin) in &reads {
+        let b = if *as_admin { &mut ab } else { &mut mb };
+        let mut times = Vec::with_capacity(TIMELINE_REQUESTS);
+        let mut listed = 0;
+        for _ in 0..TIMELINE_REQUESTS {
+            let t = Instant::now();
+            let resp = b.get(url).await;
+            times.push(t.elapsed());
+            assert_eq!(resp.status, 200, "{label}: {}", resp.body);
+            listed = resp.json()["repos"].as_array().unwrap().len();
+        }
+        assert!(listed > 0, "{label} listed no repository");
+        let p = p95(times.clone());
+        read_lines.push(format!(
+            "  {label:<22} p50 {:7.1} ms  p95 {:7.1} ms  ({listed} repos; against 300 ms: {})",
+            ms(p50(times)),
+            ms(p),
+            if p < Duration::from_millis(300) {
+                "met"
+            } else {
+                "NOT met"
+            }
+        ));
+    }
+
     let push_p95 = p95(push_times.clone());
     let tl_p95 = p95(all.clone());
     println!(
@@ -332,4 +370,7 @@ async fn r_srv_7_5_load() {
             "NOT met"
         }
     );
+    for l in read_lines {
+        println!("{l}");
+    }
 }
