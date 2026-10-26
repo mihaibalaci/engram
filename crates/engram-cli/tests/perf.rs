@@ -15,12 +15,68 @@
 //! `--release`, because CC-11.1's per-endpoint budget is a statement about the product a user
 //! installs. The tests run unoptimised too, against the wider ceiling
 //! [`LARGE_REPO_CEILING`] documents, but the numbers worth recording are the release ones.
+//!
+//! `ENGRAM_PERF_SYNC=off|reachable|unreachable` (design §5.8) runs the two capture tests with
+//! sync on: `reachable` signs the daemon in to a local stub server that acknowledges every push
+//! and opts the repository in before the measured section; `unreachable` does the same and then
+//! stops the stub, so every push fails and backoff is active while capture is measured. `off`
+//! (the default) is local mode, the baseline.
 
 mod harness;
 
 use std::time::{Duration, Instant};
 
 use harness::Harness;
+use harness::stub_server::Stub;
+
+/// The sync configuration a capture measurement runs under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerfSync {
+    Off,
+    Reachable,
+    Unreachable,
+}
+
+fn perf_sync() -> PerfSync {
+    match std::env::var("ENGRAM_PERF_SYNC").as_deref() {
+        Err(_) | Ok("" | "off") => PerfSync::Off,
+        Ok("reachable") => PerfSync::Reachable,
+        Ok("unreachable") => PerfSync::Unreachable,
+        Ok(other) => {
+            panic!("ENGRAM_PERF_SYNC must be off, reachable or unreachable, not {other:?}")
+        }
+    }
+}
+
+/// Sign the daemon in to a fresh stub, when the configuration asks for sync.
+fn sign_in(h: &Harness, mode: PerfSync) -> Option<Stub> {
+    eprintln!("ENGRAM_PERF_SYNC={mode:?}");
+    if mode == PerfSync::Off {
+        return None;
+    }
+    let stub = Stub::start();
+    let out = h.ok(&["login", &stub.url(), "--no-browser"]);
+    assert!(out.contains("Signed in as"), "{out}");
+    Some(stub)
+}
+
+/// Opt the attached repository in; for `unreachable`, then stop the stub.
+fn opt_in(h: &Harness, stub: &mut Option<Stub>, mode: PerfSync) {
+    if mode == PerfSync::Off {
+        return;
+    }
+    h.ok(&["sync", "enable"]);
+    if mode == PerfSync::Unreachable {
+        drop(stub.take());
+    }
+    let s = h.json(&["sync", "status"]);
+    eprintln!(
+        "sync: mode {} thread {} repos {}",
+        s["sync_status"]["mode"],
+        s["sync_status"]["sync_thread"],
+        s["sync_status"]["repos"].as_array().map_or(0, Vec::len)
+    );
+}
 
 /// Big enough that a full scan per burst is unmistakable, small enough to build quickly.
 const FILES: usize = 20_000;
@@ -494,10 +550,15 @@ fn a_burst_on_a_large_repository_is_captured_promptly() {
     h.git(&["commit", "--quiet", "-m", "corpus"]);
     eprintln!("  built in {:?}", built.elapsed());
 
+    // Signed in (client mode) before the attach is timed; opted in before the burst is.
+    let mode = perf_sync();
+    let mut stub = sign_in(&h, mode);
+
     let attach = Instant::now();
     h.ok(&["init"]);
     let attach_took = attach.elapsed();
     eprintln!("attach (cold full scan): {attach_took:?}");
+    opt_in(&h, &mut stub, mode);
 
     let before = h.json(&["status"])["status"][0]["snapshots"]
         .as_u64()
@@ -570,7 +631,10 @@ fn a_restore_on_a_large_repository_is_prompt() {
     build_corpus(&h, FILES);
     h.git(&["add", "-A"]);
     h.git(&["commit", "--quiet", "-m", "corpus"]);
+    let mode = perf_sync();
+    let mut stub = sign_in(&h, mode);
     h.ok(&["init"]);
+    opt_in(&h, &mut stub, mode);
 
     let target = h.json(&["checkpoint", "-m", "before"])["snapshot"]["id"]
         .as_str()
