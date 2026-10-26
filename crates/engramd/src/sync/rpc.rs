@@ -176,13 +176,27 @@ pub fn login_poll(engine: &Arc<Engine>) -> RpcResult<SyncPollInfo> {
             device_id,
             identity,
         }) => {
-            let pending = engine
-                .sync
-                .login
-                .lock()
-                .map_err(|_| internal("login lock"))?
-                .take()
-                .ok_or_else(|| refused("the login was cancelled"))?;
+            // The lock was released while polling. Only the login this poll was for may be
+            // completed: if another `engram login` replaced it meanwhile, this approval (a
+            // token from `server`) is discarded rather than stored under the newer login's
+            // server URL (review SYNC-7).
+            let pending = {
+                let mut g = engine
+                    .sync
+                    .login
+                    .lock()
+                    .map_err(|_| internal("login lock"))?;
+                match g.as_ref() {
+                    None => return Err(refused("the login was cancelled")),
+                    Some(p) if p.device_code != code || p.server.as_str() != server.as_str() => {
+                        return Err(refused(
+                            "another `engram login` started while this one was waiting; this \
+                             approval was discarded",
+                        ));
+                    }
+                    Some(_) => g.take().ok_or_else(|| internal("login lock"))?,
+                }
+            };
             login_complete(engine, &pending, &token, &device_id, &identity)?;
             Ok(SyncPollInfo {
                 state: "approved".to_owned(),
@@ -816,6 +830,93 @@ mod tests {
             "{}",
             e.message
         );
+    }
+
+    /// A one-request HTTP server that approves a device-token poll. `during` runs after the
+    /// request arrived and before the answer is sent, i.e. while `login_poll` waits.
+    fn approving_server(during: impl FnOnce() + Send + 'static) -> ServerUrl {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = s.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            during();
+            let body = format!(
+                r#"{{"access_token":"engd_{}","device_id":"7","identity":"github:octocat"}}"#,
+                "a".repeat(64)
+            );
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        engram_sync::parse_server_url(&url).unwrap()
+    }
+
+    fn pending_login(server: ServerUrl, code: &str) -> PendingLogin {
+        PendingLogin {
+            server,
+            ca_bundle: None,
+            device_name: "d".into(),
+            device_code: code.into(),
+            expires_at: Instant::now() + Duration::from_secs(600),
+        }
+    }
+
+    #[test]
+    fn an_approval_for_a_login_replaced_while_polling_is_discarded() {
+        // Review SYNC-7: server A approves, but a second `engram login` to server B started
+        // while the poll was waiting. A's token must not be stored under B's URL.
+        let engine = Engine::new(Store::open_in_memory().unwrap());
+        let other = engram_sync::parse_server_url("https://b.example").unwrap();
+        let e2 = engine.clone();
+        let a = approving_server(move || {
+            *e2.sync.login.lock().unwrap() = Some(pending_login(other, "code-b"));
+        });
+        *engine.sync.login.lock().unwrap() = Some(pending_login(a, "code-a"));
+        let err = login_poll(&engine).unwrap_err();
+        assert!(err.message.contains("discarded"), "{}", err.message);
+        let kept = engine.sync.login.lock().unwrap();
+        assert_eq!(
+            kept.as_ref().map(|p| p.device_code.as_str()),
+            Some("code-b"),
+            "the newer login is left to finish"
+        );
+        drop(kept);
+        assert_eq!(status(&engine).unwrap().mode, "local");
+
+        // The login the poll was for is completed (here it stops at the missing state
+        // directory of an in-memory test engine, past the check).
+        let a = approving_server(|| {});
+        *engine.sync.login.lock().unwrap() = Some(pending_login(a, "code-a"));
+        let err = login_poll(&engine).unwrap_err();
+        assert!(err.message.contains("no state directory"), "{}", err.message);
     }
 
     #[test]
