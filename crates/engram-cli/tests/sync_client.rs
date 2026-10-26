@@ -847,9 +847,13 @@ fn dropped_by_logout(out: &str) -> u64 {
         .unwrap_or_else(|| panic!("no dropped-events line in: {out}"))
 }
 
+/// `(server_url, device_id, identity)`, the enabled opt-in count, and `(seq, kind, subject_id,
+/// touch)` per outbox row.
+type SignInAndQueue = (Vec<Option<String>>, i64, Vec<(i64, String, String, i64)>);
+
 /// What a login must leave alone: the sign-in, the opt-ins, and the outbox rows other than
 /// the hotspots summary, which the sync thread may add at any moment.
-fn sign_in_and_queue(h: &Harness) -> (Vec<Option<String>>, i64, Vec<(i64, String, String, i64)>) {
+fn sign_in_and_queue(h: &Harness) -> SignInAndQueue {
     let c = db(h);
     let cfg = c
         .query_row(
