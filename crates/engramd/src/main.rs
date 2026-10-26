@@ -28,6 +28,7 @@ mod peer;
 mod private_fs;
 mod repo;
 mod server;
+mod sync;
 mod sync_gate;
 mod views;
 

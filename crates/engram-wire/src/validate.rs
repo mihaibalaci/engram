@@ -454,7 +454,10 @@ fn check_event(e: &Event, now: i64) -> Result<(), Fault> {
             list(&d.rows, SUMMARY_ITEMS, "rows")?;
             for r in &d.rows {
                 path(&r.path, "rows[].path")?;
-                if r.score.is_some_and(|s| !s.is_finite()) {
+                if r.rank.is_some_and(|v| !v.is_finite() || v < 0.0) {
+                    return Err((Reason::BadEnum, "rows[].rank"));
+                }
+                if r.score.is_some_and(|v| v > 100) {
                     return Err((Reason::BadEnum, "rows[].score"));
                 }
             }

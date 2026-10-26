@@ -274,6 +274,8 @@ pub struct Engine {
     reattaching: Mutex<BTreeSet<PathBuf>>,
     /// Whether events are written to the sync outbox. Two atomics, read on every capture.
     pub sync_gate: SyncGate,
+    /// The sync thread's handle and wake-up channel. Never touched on a capture path.
+    pub sync: crate::sync::SyncState,
 }
 
 impl Engine {
@@ -287,7 +289,25 @@ impl Engine {
             attach_lock: Mutex::new(()),
             reattaching: Mutex::new(BTreeSet::new()),
             sync_gate,
+            sync: crate::sync::SyncState::new(),
         })
+    }
+
+    /// Every attached repository, with the `repos` lock released before returning.
+    pub fn watched_list(&self) -> Vec<Arc<Watched>> {
+        self.repos
+            .lock()
+            .map(|r| r.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Turn one repository's sync gate on or off, if it is attached.
+    pub fn set_repo_sync_enabled(&self, repo: RepoId, enabled: bool) {
+        if let Ok(repos) = self.repos.lock() {
+            for w in repos.values().filter(|w| w.repo_id == repo) {
+                w.set_sync_enabled(enabled);
+            }
+        }
     }
 
     /// Run a closure with the writer connection held.
@@ -3277,7 +3297,7 @@ fn load_sync_gate(store: &Store) -> SyncGate {
 ///
 /// The risk tier is computed before the path is moved out, which is the only subtlety: it is
 /// derived from the other fields rather than stored, so it has to be read first.
-fn coupled_from(c: engram_store::Coupling) -> engram_rpc::Coupled {
+pub(crate) fn coupled_from(c: engram_store::Coupling) -> engram_rpc::Coupled {
     let risk = c.risk().as_str().to_owned();
     engram_rpc::Coupled {
         path: c.path,

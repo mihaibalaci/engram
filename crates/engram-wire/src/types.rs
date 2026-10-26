@@ -432,8 +432,10 @@ pub struct HotspotRow {
     pub cochange_fanout: Option<u32>,
     pub engram_bursts: Option<u32>,
     pub fix_commits: Option<u32>,
-    pub rank: Option<u32>,
-    pub score: Option<f64>,
+    /// The local view's sort key (churn × dependents × co-change fan-out).
+    pub rank: Option<f64>,
+    /// The composite's value, 0–100.
+    pub score: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------

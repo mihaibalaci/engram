@@ -20,6 +20,10 @@ engram-graph.workspace = true
 engram-watch.workspace = true
 engram-intent.workspace = true
 engram-rpc.workspace = true
+# The sync wire format and the HTTPS transport. engram-sync is the only crate on the laptop
+# that links an HTTP/TLS stack (ureq + rustls/ring), and only engramd links it.
+engram-wire.workspace = true
+engram-sync.workspace = true
 directories = "6.0.0"
 getrandom = "0.4.3"
 gix = { version = "0.87.1", default-features = false, features = ["sha1"] }

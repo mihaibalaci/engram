@@ -47,6 +47,9 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(signal, term.clone())?;
     }
+    // Every public function of `engram-sync` runs this first, so no HTTP or payload code can
+    // run on a burst-settling thread (design §5.1). Registered before any thread exists.
+    engram_sync::set_thread_guard(crate::sync::thread_guard);
 
     // Held for the whole function: dropping it releases the lock, so this binding is what makes
     // "one daemon per machine" true for the duration.
@@ -65,8 +68,12 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
     // the two calls, and the peer check in the accept loop is the wall behind both.
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
 
+    let db_path = store.path().to_path_buf();
     let engine = Engine::new(store);
     report_unresolved_restores(&engine);
+    if let Err(e) = engine.sync.configure(state_dir.to_path_buf(), db_path) {
+        tracing::warn!(error = %e.message, "sync unavailable");
+    }
 
     // The web UI, on loopback with a fresh token per start. Failing to start it is a warning, not a
     // fatal error: the CLI and MCP paths are the product, and a port conflict must not stop them.
@@ -89,6 +96,14 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
             .spawn(move || engine.reattach_all())
             .map_err(ServeError::Io)?
     };
+
+    // Client mode only. In local mode no sync thread exists and no outbound socket is ever
+    // opened (R-MODE-2).
+    match crate::sync::start_if_client(&engine) {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!("local mode: no sync thread"),
+        Err(e) => tracing::warn!(error = %e.message, "could not start the sync thread"),
+    }
 
     // Recorded straight after binding and locking, so the sentinel knows which inodes are ours.
     let mut sentinel = Sentinel::new(socket, lock);
@@ -181,6 +196,9 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
     // boundary snapshot.
     engine.shutdown.store(true, Ordering::SeqCst);
     let _ = reattach.join();
+    // At most 3 s: a push in flight finishes or times out by itself, and an exit before its
+    // ack only means the next start sends a duplicate.
+    let _ = crate::sync::stop(&engine, std::time::Duration::from_secs(3));
     engine.shutdown_watchers();
     if reason.may_remove_socket() {
         let _ = std::fs::remove_file(socket);
