@@ -279,10 +279,34 @@ pub fn edit_config(
         )?;
     }
 
-    let text = toml::to_string(&table).map_err(|e| format!("cannot write server.toml: {e}"))?;
+    let mut text = toml::to_string(&table).map_err(|e| format!("cannot write server.toml: {e}"))?;
+    text.push_str(OIDC_EXAMPLE);
     config::parse(&text, env).map_err(|e| e.0)?;
     Ok((text, changes))
 }
+
+/// Appended, commented out, to every `server.toml` the installer writes (the rewrite drops
+/// comments, so it is written again each time): adding company SSO later is uncommenting and
+/// filling in this block, then a restart. It names every `[[oidc]]` key.
+pub const OIDC_EXAMPLE: &str = r#"
+# Company SSO (OpenID Connect: Okta, Entra ID, Google Workspace, Keycloak, ...).
+# To add a provider: uncomment the [[oidc]] block below, fill it in, and run
+# `systemctl restart engram-server`. Register <public_url>/auth/oidc/<id>/callback as the
+# redirect URI at the provider. The login page then shows one button per provider, next to
+# GitHub's. Repeat the block, with another id, for a second provider.
+#
+# [[oidc]]
+# id = "company"                  # 1-32 of a-z, 0-9, -; part of the callback URL
+# display_name = "Company SSO"    # the button says "Sign in with <display_name>" (default: id)
+# discovery_url = "https://sso.example.com/.well-known/openid-configuration"
+# client_id = "..."
+# client_secret = "..."           # or ENGRAM_SERVER_OIDC_COMPANY_CLIENT_SECRET (id upper-cased, - as _)
+# scopes = ["openid", "email", "profile"]   # the default; must include openid
+#
+# Optional, in the [provisioning] table: auto_approve_email_domains = ["example.com"]
+# activates accounts whose verified OIDC email is in one of those domains; bootstrap_admins
+# also accepts "oidc:<id>:sub:<sub>" and "oidc:<id>:email:<email>".
+"#;
 
 /// The GitHub client secret for this run: stdin when asked, else the environment. `None`
 /// when neither was given (an existing secret in the file is kept).
@@ -460,7 +484,10 @@ impl Step {
                     u = o.service_user
                 );
                 if *rewrite {
-                    s.push_str("; comments and key order in the file are not kept");
+                    s.push_str(
+                        "; comments and key order in the file are not kept (the commented \
+                         [[oidc]] example is written again)",
+                    );
                 }
                 for c in changes {
                     s.push_str("\n      ");
@@ -1169,6 +1196,44 @@ mod tests {
         // The same secret again changes nothing.
         let (_, changes) = edit_config(Some(&new), &o, Some("gh-secret-value"), &no_env).unwrap();
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn every_written_config_carries_the_commented_oidc_example() {
+        let (text, _) = edit_config(None, &opts(), None, &no_env).unwrap();
+        assert!(text.ends_with(OIDC_EXAMPLE), "{text}");
+        // Commented out: the file configures no OIDC provider.
+        assert!(config::parse(&text, &no_env).unwrap().oidc.is_empty());
+        // A rewrite (GitHub added) keeps exactly one copy, after the [github] table.
+        let mut o = opts();
+        o.github_client_id = Some("Iv1.abc".into());
+        let (new, _) = edit_config(Some(&text), &o, Some("s"), &no_env).unwrap();
+        assert_eq!(new.matches("# [[oidc]]").count(), 1, "{new}");
+        assert!(new.ends_with(OIDC_EXAMPLE));
+
+        // Uncommented, the block names every [[oidc]] key and is accepted next to GitHub.
+        let block: String = OIDC_EXAMPLE
+            .lines()
+            .skip_while(|l| *l != "# [[oidc]]")
+            .take_while(|l| *l != "#")
+            .map(|l| format!("{}\n", l.strip_prefix("# ").unwrap()))
+            .collect();
+        for key in [
+            "id",
+            "display_name",
+            "discovery_url",
+            "client_id",
+            "client_secret",
+            "scopes",
+        ] {
+            assert!(
+                block.lines().any(|l| l.starts_with(&format!("{key} = "))),
+                "{key} missing from\n{block}"
+            );
+        }
+        let cfg = config::parse(&format!("{new}{block}"), &no_env).unwrap();
+        assert_eq!(cfg.provider_ids(), ["github", "oidc:company"]);
+        assert_eq!(cfg.oidc[0].display_name, "Company SSO");
     }
 
     #[test]

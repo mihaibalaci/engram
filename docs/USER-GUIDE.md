@@ -57,7 +57,7 @@ commands for one scenario at a time are in [`USE-CASES.md`](USE-CASES.md).
 16. [Stopping and cleaning up](#16-stopping-and-cleaning-up)
 17. [Command reference](#17-command-reference)
 18. [The scratch repository script](#18-the-scratch-repository-script)
-19. [The centralized tier](#19-the-centralized-tier): install modes, `engram login`, `engram sync`, the team UI and the console
+19. [The centralized tier](#19-the-centralized-tier): install modes, sign-in providers (GitHub and company SSO), `engram login`, `engram sync`, the team UI and the console
 
 ## 0. Before you start
 
@@ -2812,6 +2812,69 @@ it, and waits up to 20 s for `/healthz`. It ends by printing the UI URL and the 
 register with the identity providers (`<public_url>/auth/github/callback` and
 `<public_url>/auth/oidc/<id>/callback`). The first run on a real host is part of the deployment
 record, not of this guide.
+
+### Sign-in providers: GitHub and company SSO
+
+The server can offer GitHub, company SSO through OpenID Connect, or both at once. The login page
+shows one button per configured provider ("Sign in with GitHub", "Sign in with Company SSO") and
+none for a provider that is not configured; users pick one. With no provider configured the page
+says "No sign-in provider is configured." Both live in `/etc/engram/server.toml` (0600, owned by
+the service user), and a change takes effect at `systemctl restart engram-server`.
+
+**GitHub.** Create an OAuth App on GitHub with the Authorization callback URL
+`<public_url>/auth/github/callback`, then let the installer write the keys; the secret is read
+from stdin, never from the command line:
+
+```text
+# engram-server install --github-client-id <client id> --github-client-secret-stdin --bootstrap-admin github-id:<your numeric GitHub id>
+```
+
+That gives this table (`allowed_orgs`, `oauth_base` and `api_base` are optional; the bases are
+for GitHub Enterprise Server):
+
+```toml
+[github]
+client_id = "<client id>"
+client_secret = "<secret>"          # or ENGRAM_SERVER_GITHUB_CLIENT_SECRET
+allowed_orgs = []                   # non-empty: only active members of one of these orgs may sign in
+```
+
+**Company SSO (OIDC).** Register an application at the provider (Okta, Entra ID, Google
+Workspace, Keycloak) with the redirect URI `<public_url>/auth/oidc/<id>/callback`, using an `id`
+you choose. Then add an `[[oidc]]` table to `server.toml` and restart. Every installer-written
+`server.toml` ends with this block commented out, so adding a provider means uncommenting it and
+filling it in:
+
+```toml
+[[oidc]]
+id = "company"                  # 1-32 of a-z, 0-9, -; part of the callback URL
+display_name = "Company SSO"    # the button says "Sign in with <display_name>" (default: id)
+discovery_url = "https://sso.example.com/.well-known/openid-configuration"
+client_id = "..."
+client_secret = "..."           # or ENGRAM_SERVER_OIDC_COMPANY_CLIENT_SECRET (id upper-cased, - as _)
+scopes = ["openid", "email", "profile"]   # the default; must include openid
+```
+
+Repeat the table with another `id` for a second provider. `discovery_url` must be `https` and end
+in `/.well-known/openid-configuration`; the issuer is the part before it. The server contacts the
+provider at the first sign-in, not at start, so a provider that is down does not stop the server.
+`engram-server check-config --config /etc/engram/server.toml` (as the service user) prints
+`providers: github, oidc:company` when the file is right. In the `[provisioning]` table,
+`auto_approve_email_domains = ["example.com"]` activates accounts whose verified OIDC email is
+in one of those domains, and `bootstrap_admins` also accepts `oidc:<id>:sub:<sub>` and
+`oidc:<id>:email:<email>`. The installer rewrites `server.toml` when its flags change a key, and
+the rewrite drops comments you added (the `[[oidc]]` example is written again), but it keeps
+every `[[oidc]]` table.
+
+**One person, two providers.** An account belongs to one provider identity: GitHub's numeric
+user id, or the OIDC provider's issuer and subject. Accounts are never linked by email. Someone
+who signs in through GitHub and then through company SSO gets two accounts. The second is
+pending unless an auto-approve rule matches it. Each account has its own devices, events and team
+memberships. There is no merge. To keep one account, the admin approves the account to keep, adds
+it to the teams, and disables the other in the console (Users → Disable). That signs the other
+account out and stops its devices from syncing; its events stay in the timeline under that
+account. Ask people to use one provider, and say which one, to avoid duplicates in the first
+place.
 
 ### `engram login` and `engram logout`
 

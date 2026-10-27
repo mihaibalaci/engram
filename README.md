@@ -284,9 +284,16 @@ graph LR
   mode no outbox row is written and no sync thread runs. Nothing sync-related runs on the burst
   thread beyond two atomic loads.
 - **Sign-in.** Company SSO through generic OIDC (authorization code with PKCE and discovery, so
-  Okta, Entra ID, Google Workspace or Keycloak work by configuration), or GitHub OAuth2. Laptops
-  get a per-device token through a device login (`engram login URL`, approve a code in the
-  browser), revocable from the console.
+  Okta, Entra ID, Google Workspace or Keycloak work by configuration), GitHub OAuth2, or both:
+  the login page shows one "Sign in with …" button per configured provider and users pick one.
+  GitHub is a `[github]` table in `/etc/engram/server.toml` (the installer writes it from
+  `--github-client-id` and `--github-client-secret-stdin`); each OIDC provider is an `[[oidc]]`
+  table (`id`, `display_name`, `discovery_url`, `client_id`, `client_secret`, `scopes`), added by
+  editing the file and restarting the service. The installer leaves a commented-out `[[oidc]]`
+  example at the end of the file. An account belongs to one provider identity, so one person
+  signing in through both gets two accounts ([user guide](docs/USER-GUIDE.md#sign-in-providers-github-and-company-sso)).
+  Laptops get a per-device token through a device login (`engram login URL`, approve a code in
+  the browser), revocable from the console.
 - **Who sees what.** Roles are admin, member and viewer. A member or viewer sees their own events
   and the events of users who share a team with them; a user in no team sees only their own;
   admins see everything. Viewers cannot push. The rule is applied in every query, not in the UI.
