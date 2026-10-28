@@ -57,7 +57,7 @@ commands for one scenario at a time are in [`USE-CASES.md`](USE-CASES.md).
 16. [Stopping and cleaning up](#16-stopping-and-cleaning-up)
 17. [Command reference](#17-command-reference)
 18. [The scratch repository script](#18-the-scratch-repository-script)
-19. [The centralized tier](#19-the-centralized-tier): install modes, sign-in providers (GitHub and company SSO), `engram login`, `engram sync`, the team UI and the console
+19. [The centralized tier](#19-the-centralized-tier): install modes, sign-in providers (GitHub and company SSO), `engram login`, `engram sync`, the team UI and the console, and [a real server and client install on one Linux host](#example-a-real-server-and-client-install-on-one-linux-host)
 
 ## 0. Before you start
 
@@ -2643,7 +2643,10 @@ of the sections above. Each run used a scratch prefix and state
 directory under `/tmp`, and client mode ran against a scratch `engram-server` on
 `127.0.0.1:18480`, with a mock OIDC provider standing in for company SSO and
 `ENGRAM_SYNC_FAST_TIMERS=1` so that pushes and probes happen within seconds. The identity
-`oidc:mock:carol` is that mock provider's.
+`oidc:mock:carol` is that mock provider's. The last subsection,
+[Example: a real server and client install on one Linux host](#example-a-real-server-and-client-install-on-one-linux-host),
+is different: it is the test deployment on an Ubuntu 24.04 host with the release binaries, the
+normal timers and a real local OIDC provider.
 
 ### Install modes
 
@@ -2810,8 +2813,8 @@ changes only the keys its flags name, and `--dry-run` lists them as `key: old �
 shown as `(redacted)`), runs the migrations as `engram`, installs `engram-server.service`, starts
 it, and waits up to 20 s for `/healthz`. It ends by printing the UI URL and the callback URLs to
 register with the identity providers (`<public_url>/auth/github/callback` and
-`<public_url>/auth/oidc/<id>/callback`). The first run on a real host is part of the deployment
-record, not of this guide.
+`<public_url>/auth/oidc/<id>/callback`). The first run on a real host, with its output, is in
+[Example: a real server and client install on one Linux host](#example-a-real-server-and-client-install-on-one-linux-host).
 
 ### Sign-in providers: GitHub and company SSO
 
@@ -2855,8 +2858,9 @@ client_secret = "..."           # or ENGRAM_SERVER_OIDC_COMPANY_CLIENT_SECRET (i
 scopes = ["openid", "email", "profile"]   # the default; must include openid
 ```
 
-Repeat the table with another `id` for a second provider. `discovery_url` must be `https` and end
-in `/.well-known/openid-configuration`; the issuer is the part before it. The server contacts the
+Repeat the table with another `id` for a second provider. `discovery_url` must be `https` (or
+`http` on a loopback host: `localhost`, `127.0.0.1`, `::1`) and end in
+`/.well-known/openid-configuration`; the issuer is the part before it. The server contacts the
 provider at the first sign-in, not at start, so a provider that is down does not stop the server.
 `engram-server check-config --config /etc/engram/server.toml` (as the service user) prints
 `providers: github, oidc:company` when the file is right. In the `[provisioning]` table,
@@ -3069,3 +3073,205 @@ Admins get a Console tab:
   ("Disable alice-service? Pushes for it are refused until it is enabled.").
 - **Audit log**: every login and admin action, filterable by actor, action and time. It cannot be
   edited or deleted, not even through SQL.
+
+### Example: a real server and client install on one Linux host
+
+This is the test deployment of 27 and 28 October 2026 (host clock UTC), on Ubuntu 24.04.5,
+x86_64. The release binaries were cross-built on a Mac with
+`cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.39`: `engram` and `engramd` from
+`fef7c07`, `engram-server` from `959e35d` (`engram-server --version` prints `features: none`).
+The server and the client run on the same host. The server listens on `127.0.0.1:8480` only,
+with TLS off, and a browser reaches it through an SSH tunnel. Every `engram` call that was not
+meant to touch the live index ran with `ENGRAM_STATE_DIR` set to a fresh `mktemp -d`.
+
+**Server mode.** Postgres 16 was already installed from the Ubuntu packages, bound to
+localhost, so `--install-postgres` was not needed. The dry run (same command with `--dry-run`)
+printed the same 11 steps. The run, as root, from the directory the binaries were unpacked into
+(two lines are shortened where they show `...`):
+
+```text
+# ENGRAM_STATE_DIR=$S ./engram install --mode server --listen 127.0.0.1:8480 --public-url http://localhost:8480 --yes
+[1/11] create system user engram: useradd --system --home-dir /var/lib/engram-server --shell /usr/sbin/nologin engram
+[2/11] create Postgres role engram (LOGIN, no superuser, no createdb)
+[3/11] create database engram owned by engram: createdb -O engram engram
+[4/11] copy /root/engram-central-20261027-1113/engram-server -> /usr/local/bin/engram-server (0755 root)
+[5/11] directory /etc/engram (0750 root:engram)
+[6/11] write /etc/engram/server.toml (0600 engram:engram)
+[7/11] migrate: runuser -u engram -- /usr/local/bin/engram-server migrate --config /etc/engram/server.toml
+... INFO engram_server::db::migrate: applied migration version=1 name="init"
+database at schema version 1
+[8/11] write /etc/systemd/system/engram-server.service (0644)
+[9/11] run: systemctl daemon-reload
+[10/11] run: systemctl enable --now engram-server.service (...)
+Created symlink /etc/systemd/system/multi-user.target.wants/engram-server.service -> /etc/systemd/system/engram-server.service.
+[11/11] wait up to 20 s for GET /healthz to answer 200
+      GET http://127.0.0.1:8480/healthz: 200
+```
+
+Postgres authenticates the `engram` role by peer authentication over the Unix socket, so no
+database password exists anywhere. The role is not a superuser and cannot create databases or
+roles. Upgrading to a newer `engram-server` was `engram-server install --yes` run from the new
+binary's directory: 4 steps (copy the binary, migrate, which was a no-op at version 1, restart,
+wait for `/healthz`). Re-running it with only `--bootstrap-admin github-id:9979225` changed one
+key, which its dry run listed as `provisioning.bootstrap_admins: (unset) → ["github-id:9979225"]`,
+and wrote the commented-out `[[oidc]]` example at the end of the file.
+A GitHub client id without a secret is refused before anything changes:
+`--github-client-id <id> --dry-run` alone answers "github.client_secret is missing".
+
+What the host looked like afterwards:
+
+| Check | Command | Result |
+|---|---|---|
+| service | `systemctl status engram-server` | active (running), enabled; runs as user and group `engram` |
+| listeners | `ss -ltnp` | `127.0.0.1:8480` (engram-server); Postgres `127.0.0.1:5432` and `[::1]:5432` |
+| health | `GET http://127.0.0.1:8480/healthz` | `200 {"ok":true}` |
+| config | `runuser -u engram -- engram-server check-config --config /etc/engram/server.toml` | `ok (listen 127.0.0.1:8480, public_url http://localhost:8480, tls off, providers: none)` |
+| modes | `stat` | `/etc/engram` 750 root:engram; `server.toml` 600 engram:engram |
+| login page | `GET /login` with `Host: localhost:8480` | no sign-in button, "No sign-in provider is configured." |
+
+The unit sets `User=engram`, `UMask=0077`, `NoNewPrivileges`, `ProtectSystem=strict`,
+`ProtectHome`, `PrivateTmp`, `PrivateDevices`, an empty `CapabilityBoundingSet=`,
+`MemoryDenyWriteExecute`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`,
+`ReadOnlyPaths=/etc/engram` and `After=network.target postgresql.service`.
+
+**A sign-in provider.** GitHub was not configured in this deployment. To give the server
+named local users, a local OpenID Connect provider ([Dex](https://dexidp.io/) v2.45.1, users and
+bcrypt password hashes in its own config) runs on the same host as `dex.service`, bound to
+`127.0.0.1:5556`, and stands in for company SSO. engram-server needed no change: it is one
+`[[oidc]]` table. These are the keys that were set in `/etc/engram/server.toml` (the secret is
+not shown; it was copied from Dex's 0600 `client_secret` file):
+
+```toml
+[[oidc]]
+id = "local"
+display_name = "Local users"
+discovery_url = "http://localhost:5556/dex/.well-known/openid-configuration"   # http: loopback host
+client_id = "engram-server"
+client_secret = "..."
+
+[provisioning]
+bootstrap_admins = ["github-id:9979225", "oidc:local:email:admin@engram.balaci.eu"]
+auto_approve_email_domains = ["engram.balaci.eu"]
+```
+
+After `systemctl restart engram-server`, `check-config` printed
+`ok (listen 127.0.0.1:8480, public_url http://localhost:8480, tls off, providers: oidc:local)`
+and the login page had one button, "Sign in with Local users". The redirect URI registered at
+the provider is `http://localhost:8480/auth/oidc/local/callback`. The first sign-in of
+admin@engram.balaci.eu matched the bootstrap spec and became the admin (audit action
+`bootstrap_admin`). The second, mihai@engram.balaci.eu, matched the auto-approve domain and
+became an active member (`login_success` with `auto_approved: true`). Because an admin now exists,
+the `github-id:9979225` spec would no longer make anyone an admin.
+
+**Reaching it from a laptop.** The browser on the Mac uses an SSH tunnel; port 5556 is only
+needed for the Dex sign-in page:
+
+```text
+$ ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password -N -L 8480:127.0.0.1:8480 -L 5556:127.0.0.1:5556 root@172.16.10.41
+```
+
+then opens `http://localhost:8480/`.
+
+**Client mode.** The host already had a local install with an index at schema v5 and a daemon
+watching `/root/demo`. Before the upgrade, the index was backed up with python3
+`sqlite3.Connection.backup()`, migration 0006 was rehearsed on a copy (row counts,
+`integrity_check` and `foreign_key_check` compared), and the old daemon was stopped with
+`engram stop`. The dry run, from the directory with the new binaries:
+
+```text
+# ./engram install --mode client --server-url http://127.0.0.1:8480 --enroll /root/demo --device-name kyloren-root --prefix /usr/local/bin --state-dir /root/.local/share/engram --service --no-browser --yes --dry-run
+engram install --mode client (dry run: nothing is changed)
+  binaries:  /usr/local/bin
+  state:     /root/.local/share/engram
+  service:   systemd-system
+ 1. stop engramd if running (because /usr/local/bin/engram, /usr/local/bin/engramd, /etc/systemd/system/engramd@.service, /etc/systemd/system/engramd@root.service.d/engram.conf change)
+ 2. copy /root/engram-central-20261027-1113/engram -> /usr/local/bin/engram (0755)
+ 3. copy /root/engram-central-20261027-1113/engramd -> /usr/local/bin/engramd (0755)
+ 4. write /etc/systemd/system/engramd@.service (0644)
+      | [Unit]
+      | Description=Engram daemon for %i
+      | After=local-fs.target
+      | 
+      | [Service]
+      | Type=simple
+      | User=%i
+      | ExecStart=/usr/local/bin/engramd
+      | ExecStop=/usr/local/bin/engram stop
+      | Environment=ENGRAM_IDLE_TIMEOUT_SECS=0
+      | # ENGRAM_STATE_DIR comes from the per-instance drop-in written by the installer
+      | KillSignal=SIGTERM
+      | TimeoutStopSec=60
+      | SendSIGKILL=no
+      | Restart=on-failure
+      | RestartSec=5
+      | 
+      | [Install]
+      | WantedBy=multi-user.target
+ 5. write /etc/systemd/system/engramd@root.service.d/engram.conf (0644)
+      | [Service]
+      | Environment=ENGRAM_STATE_DIR=/root/.local/share/engram
+ 6. write /root/.local/share/engram/service.json (0600)
+      | {"manager":"systemd-system","unit":"engramd@root.service"}
+ 7. run: systemctl daemon-reload
+ 8. run: systemctl enable engramd@root.service (unless `systemctl is-enabled --quiet engramd@root.service` succeeds)
+ 9. run: systemctl start engramd@root.service (unless `systemctl is-active --quiet engramd@root.service` succeeds)
+10. check that engramd answers on /root/.local/share/engram/daemon.sock
+11. device login to http://127.0.0.1:8480 (the URL is validated by the daemon at login)
+12. enroll /root/demo: attach it and enable sync (prompt text included, redacted)
+```
+
+The same command without `--dry-run`. It stops at step 11 until the code is approved:
+
+```text
+[1/12] stop engramd if running (because /usr/local/bin/engram, /usr/local/bin/engramd, /etc/systemd/system/engramd@.service, /etc/systemd/system/engramd@root.service.d/engram.conf change)
+      skipped: engramd is not running
+[2/12] copy /root/engram-central-20261027-1113/engram -> /usr/local/bin/engram (0755)
+[3/12] copy /root/engram-central-20261027-1113/engramd -> /usr/local/bin/engramd (0755)
+[4/12] write /etc/systemd/system/engramd@.service (0644)
+[5/12] write /etc/systemd/system/engramd@root.service.d/engram.conf (0644)
+[6/12] write /root/.local/share/engram/service.json (0600)
+[7/12] run: systemctl daemon-reload
+[8/12] run: systemctl enable engramd@root.service (unless `systemctl is-enabled --quiet engramd@root.service` succeeds)
+Created symlink /etc/systemd/system/multi-user.target.wants/engramd@root.service -> /etc/systemd/system/engramd@.service.
+[9/12] run: systemctl start engramd@root.service (unless `systemctl is-active --quiet engramd@root.service` succeeds)
+[10/12] check that engramd answers on /root/.local/share/engram/daemon.sock
+      engramd is answering
+[11/12] device login to http://127.0.0.1:8480 (the URL is validated by the daemon at login)
+To sign this device in to http://127.0.0.1:8480, open
+  http://localhost:8480/device
+and enter the code   XSZL-SXPH
+Waiting for approval…
+Signed in as oidc:local:mihai@engram.balaci.eu on http://127.0.0.1:8480. If that is not you, run 'engram logout' now.
+Nothing is sent until you opt a repository in: `engram sync enable`.
+[12/12] enroll /root/demo: attach it and enable sync (prompt text included, redacted)
+      Sync enabled for demo (prompts include). Only events from now on are sent.
+Installed: engram and engramd in /usr/local/bin, state in /root/.local/share/engram, engramd under systemd-system.
+```
+
+The daemon applied migration 6 when the service started (`applying migration version=6
+name="sync"`) and re-attached `/root/demo` on its own. The state directory is now 0700 and
+`daemon.sock` 0600 (both were 755 under the old binaries), and every other state file is 0600.
+
+**The device login.** mihai opened `http://localhost:8480/device` through the tunnel, already
+signed in through "Local users", and entered `XSZL-SXPH`. The page named the requesting device,
+`kyloren-root`, before asking for approval, and after Approve it said "Approved. The laptop
+finishes signing in within a few seconds." The installer then printed the "Signed in as" line
+above. The server keeps the device as id 1 for user mihai, stores only a hash of its token, and
+wrote an audit row `device_approved` with `{"device_name": "kyloren-root"}`. The token itself is
+in `/root/.local/share/engram/device.token` (0600). The device appears under mihai's **My
+devices** and in the console's user detail (client 0.1.0, last IP 127.0.0.1, active).
+
+**After the install.** `systemctl restart engramd@root` stopped the daemon through `engram stop`
+and started a new one, which logged `re-attached root=/root/demo watching=true` and
+`sync thread started`. `engram status` in `/root/demo` said `watching yes`, with no `engram init`.
+`engram sync status` reported mode `client`, server `http://127.0.0.1:8480`, signed in as
+`oidc:local:mihai@engram.balaci.eu (device kyloren-root)`, device `ok`, sync thread `running`,
+and `demo` with sync on and prompts included and redacted. Two edits to a new file
+`.engram-sync-check.txt` and `engram checkpoint -m "deploy-client sync check: .engram-sync-check.txt"`
+were pushed within about 15 s each with the normal timers, and the queue went back to
+`queued 0 event(s)`. Signed in as mihai, the team timeline showed three rows for repository
+`demo`, newest first: the checkpoint with that label and the two bursts. The admin's console
+showed the same three rows under All activity, both accounts under Users, mihai's device under
+his user detail, and `demo` under Repositories with one pusher. The bursts carry paths, change
+kinds and counts only; a data-only dump of the server database contained no text from the file
+and no code or commit message from the repository.
