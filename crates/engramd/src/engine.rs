@@ -37,6 +37,8 @@ use engram_watch::policy::{Policy, PolicyConfig};
 use crate::repo::{RepoThread, Watched};
 use crate::sync_gate::{self, Decision, SyncGate};
 
+mod runs;
+
 pub type RpcResult<T> = Result<T, RpcError>;
 
 pub fn refused(msg: impl Into<String>) -> RpcError {
