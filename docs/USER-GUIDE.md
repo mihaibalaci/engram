@@ -36,6 +36,13 @@ the code. All of them are in
 `main`, and the sections below show the fixed behaviour; the others are open. The
 commands for one scenario at a time are in [`USE-CASES.md`](USE-CASES.md).
 
+**Which sections apply to which install mode.** Sections 0 to 18 describe the `local` product, which
+is what `client` mode also runs on a laptop: capture, restore, undo, the views and the loopback web
+UI never need a network and are the same in every mode. Section 19 describes the optional
+centralized tier (`client` and `server` modes). Its outputs come from other runs (debug binaries on
+a branch, and one real Linux host), and §19 says which. Read §19 before enabling sync: it copies
+metadata, including prompt text unless you exclude it, to a server where teammates and admins can read it.
+
 ## Contents
 
 0. [Before you start](#0-before-you-start)
@@ -57,12 +64,14 @@ commands for one scenario at a time are in [`USE-CASES.md`](USE-CASES.md).
 16. [Stopping and cleaning up](#16-stopping-and-cleaning-up)
 17. [Command reference](#17-command-reference)
 18. [The scratch repository script](#18-the-scratch-repository-script)
-19. [The centralized tier](#19-the-centralized-tier): install modes, sign-in providers (GitHub and company SSO), `engram login`, `engram sync`, the team UI and the console, and [a real server and client install on one Linux host](#example-a-real-server-and-client-install-on-one-linux-host)
+19. [The centralized tier](#19-the-centralized-tier): install modes, sign-in providers (GitHub and company SSO), `engram login`, `engram sync`, the team UI and the console, [who can see what, and what to tell the people who push](#who-can-see-what-and-what-to-tell-the-people-who-push), and [a real server and client install on one Linux host](#example-a-real-server-and-client-install-on-one-linux-host)
 
 ## 0. Before you start
 
-Engram is two binaries. `engram` is the CLI and the MCP server; `engramd` is the daemon, which
-`engram` starts on first use and finds next to itself, then on `PATH`.
+In `local` and `client` modes Engram is two binaries. `engram` is the CLI and the MCP server;
+`engramd` is the daemon, which `engram` starts on first use and finds next to itself, then on
+`PATH`. The optional server (§19) is a third binary, `engram-server`, installed on one Linux host
+and not needed on a laptop.
 
 ```sh
 cargo build --release          # target/release/engram and target/release/engramd
@@ -139,7 +148,7 @@ graph TD
     PATHS -->|"error"| PATHSFAIL["print the error<br/>exit 1"]
     PATHS --> FITS{"socket path within the sockaddr_un limit?"}
     FITS -->|"no"| TOOLONG["exit 1"]
-    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 5"]
+    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 6"]
     OPEN -->|"error"| OPENFAIL["engramd: cannot open index<br/>exit 1"]
     OPEN -->|"index ready"| LOCK{"server::run: flock on the lock file"}
     LOCK -->|"another daemon holds it"| RUNNING["another daemon already holds the lock<br/>exit 0"]
@@ -1996,6 +2005,8 @@ Limits:
 ## 11. Web UI and the SSH tunnel
 
 The daemon serves a web UI on `127.0.0.1` only, with a bearer token minted at each daemon start.
+This is the local UI and it is the same in every install mode. The central server's team UI and
+console are separate pages served by `engram-server`, described in [§19](#the-team-ui).
 `engram ui` opens it in a browser; `--print` prints the URL instead (token replaced here):
 
 ```text
@@ -2530,7 +2541,8 @@ refs/engram/snapshot/01M5R30DTSPJ686B8KJAX79G74
 
 ## 17. Command reference
 
-Checked against `crates/engram-cli/src/main.rs` at `801bc5f`. Global: `--json`, `--repo <path>`.
+Checked against `engram --help` and `engram <command> --help` from a debug build of `c787f5e`
+(2026-10-28) as well as `crates/engram-cli/src/main.rs`. Global: `--json`, `--repo <path>`.
 
 | Command | Arguments and flags | Section |
 |---|---|---|
@@ -2564,6 +2576,13 @@ Checked against `crates/engram-cli/src/main.rs` at `801bc5f`. Global: `--json`, 
 | `sync disable`, `sync status` | — (`status` also `--json`) | §19 |
 | `sync prompts` | `include\|exclude` | §19 |
 | `sync dead-letters` | `--clear`, `--yes` | §19 |
+
+The server binary has four subcommands (`engram-server --help`): `serve [--config PATH]`,
+`migrate [--config PATH]`, `check-config [--config PATH]` and `install [flags]`, plus `--version`
+and `--help`. `engram-server install` takes `--config PATH`, `--prefix DIR`, `--service-user NAME`,
+`--db-name NAME`, `--db-user NAME`, `--install-postgres`, `--listen ADDR`, `--public-url URL`,
+`--github-client-id ID`, `--github-client-secret-stdin`, `--github-allowed-org ORG` (repeat),
+`--bootstrap-admin SPEC` (repeat), `--yes` and `--dry-run`; it runs on Linux, as root. §19 has them in use.
 
 Not built: `extract`, `forget --purge`, `search`, `policy show`, `watch`, `gc --repack`.
 
@@ -3071,8 +3090,39 @@ Admins get a Console tab:
 - **Teams**: create, rename, delete, add and remove members.
 - **Repositories**: each repository's short key, pushers and status; disable stops pushes for it
   ("Disable alice-service? Pushes for it are refused until it is enabled.").
-- **Audit log**: every login and admin action, filterable by actor, action and time. It cannot be
-  edited or deleted, not even through SQL.
+- **Audit log**: every login and every administrative change (user, team, device and repository
+  actions), filterable by actor, action and time. It cannot be edited or deleted, not even through
+  SQL. It does not record reads: opening All activity, a user's activity or the users list writes no
+  row, so the log cannot say which admin looked at whose activity.
+
+### Who can see what, and what to tell the people who push
+
+This subsection is about the people whose work is recorded. It states what the code does; it is
+not legal advice and makes no compliance claim.
+
+- **What leaves a laptop** is the table under [`engram sync`](#engram-sync) and in the README's
+  [What is synced](../README.md#what-is-synced-and-what-never-is). Nothing leaves in `local` mode, or in
+  `client` mode for a repository you have not opted in.
+- **The default sends prompt text.** A repository opted in with no other flag sends intent titles,
+  prompt bodies and checkpoint labels, with secret-shaped tokens redacted. Redaction matches
+  literal token prefixes; it does not detect passwords, JWTs, customer data or code pasted into a
+  prompt. `--no-prompts` (at install or `sync enable`), `engram sync prompts exclude` or a
+  committed `[sync] prompts = "exclude"` withholds prompt text.
+- **Withholding prompts does not withhold paths.** Repository-relative paths, agent names and model
+  names are still sent, and paths alone show what someone worked on.
+- **Teammates read prompt text.** A member or viewer sees the full intent body, bursts, snapshots
+  and restores of every user who shares a team with them, not only their own. A user in no team
+  sees only their own events. Repositories are not a boundary. Admins see everything.
+- **Nothing is deleted.** The server has no retention and no per-user or per-repository purge.
+  `engram sync disable` and `engram logout` delete what is still queued on the laptop; they do not
+  delete what the server already holds. Disabling a repository in the console stops new events only.
+- **Admin reads are not audited** (see the console above).
+- **The console shows metadata, not files.** It cannot show file contents or diffs, because they are
+  never sent. It shows which paths changed, when, under which intent and prompt, and by whom.
+- **Open decisions, for the project owner and the organisation, not settled by the software:**
+  whether employees are told before the console is enabled for them and how; whether the prompt
+  default should be `exclude`; who may see prompt text; whether console reads are audited; how long
+  the server keeps data. If an employer mandates the install, the opt-in is the employer's decision.
 
 ### Example: a real server and client install on one Linux host
 

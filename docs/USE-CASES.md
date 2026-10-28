@@ -1,6 +1,10 @@
 # Engram use cases
 
-Five situations, each with the commands to run in order. Every command here was run for the
+Eight situations. Cases 1 to 5 are for one developer on a `local` install, each with the commands to
+run in order. Cases 6 to 8 are for the optional team tier ([guide §19](USER-GUIDE.md#19-the-centralized-tier)):
+a team lead, an admin and a security reviewer, who need a server (`engram install --mode server`)
+and laptops in `client` mode. Cases 6 to 8 are screens and a few commands, and say how much of each
+has been verified. Every command in cases 1 to 5 was run for the
 [user guide](USER-GUIDE.md), and the comment beside it names the guide section that documents it.
 Most of those sections show that exact invocation with its real output. Three show a different
 invocation of the same command, and their comments say which one.
@@ -8,7 +12,8 @@ invocation of the same command, and their comments say which one.
 refused (G1, [README Known gaps](../README.md#known-gaps)).
 
 Use cases 1 and 2 are why Engram exists. Cases 3 to 5 use the read-only views, which are a
-convenience. For when Engram adds little and another tool fits better, see
+convenience. Cases 6 to 8 are oversight, not recovery: they serve someone other than the person
+whose work is recorded, and the tier adds no recovery feature. For when Engram adds little and another tool fits better, see
 [When to use something else](#when-to-use-something-else) at the end, and the README's
 ["Why use it"](../README.md#why-use-it).
 
@@ -182,13 +187,134 @@ import edge already explains are filtered out, and the `pairs` line counts both.
   answers "No usable edit history yet" ([guide §8](USER-GUIDE.md#architecture-coupling-files-that-change-together-without-importing-each-other)).
 - Co-change is correlation, not dependency.
 
+## 6. A team lead wants to see what agents did across the team last week
+
+**Need.** See what agents changed across several people and repositories in the last week: which
+sessions, on which paths, and which files look risky.
+
+**Before it works.** Each developer is in `client` mode (`engram install --mode client` or
+`engram login`) and has opted the repository in (`engram sync enable`). Only events after the
+opt-in reach the server, so a repository enabled today shows nothing from last week. Nobody who has
+not opted in appears. An account that is not in your team, or that no team shares with you, is
+invisible to you unless you are an admin
+([guide §19](USER-GUIDE.md#the-team-ui)).
+
+**Steps (screens, in the team UI).**
+
+1. Sign in at the server's URL with the configured provider. A new account waits for an admin to
+   approve it.
+2. **Timeline**: filter by user, repository and a date range covering last week. Rows are intents,
+   bursts, checkpoints, restores, undos and redos, newest first. A gap row says how many events
+   a device could not queue.
+3. Open an intent for its title and prompt (or "prompt withheld"), the paths its bursts touched, its
+   snapshots, and its restores with the blast-radius table.
+4. **Risky files**: per repository, the latest hotspot summary pushed by someone you can see, with
+   every factor in its own column; a factor nobody measured says "not measured".
+
+**What to read.** A restore row with a blast-radius table tells you someone restored and what that
+restore left behind. It does not tell you whether the restore was right.
+
+**What it cannot answer.**
+
+- It shows metadata, not files. There are no file contents or diffs on the server, so you cannot
+  see what a change did, only which paths changed, when and under which prompt. For the change
+  itself you need the developer's repository.
+- It shows only opted-in repositories and only events after the opt-in. A quiet timeline can mean
+  nobody opted in.
+- A member or viewer sees the same team only. Prompt text is withheld where the developer
+  excluded prompts, but paths and agent and model names are still shown.
+- Intents appear only if the work was grouped into one. The Claude Code and Cursor adapters have
+  run only against fixtures, so a session may show as bursts with no prompt text.
+- The risky files figures are churn, dependents and fan-out. They are not a quality verdict.
+
+**Verified.** The timeline, intent detail and risky files were exercised on a scratch server with a
+mock identity provider and in headless Chrome, including filtering by user and the visibility
+rules. On the one test host, seven events from a test file (bursts, snapshots and a checkpoint)
+reached the timeline. Intent and restore rows were never synced on that host.
+
+## 7. An admin onboards a user and revokes a lost laptop
+
+**Need.** Give a new developer access, put them in a team, and, when a laptop is lost, stop that
+laptop from pushing.
+
+**Steps (console, as an admin; [guide §19](USER-GUIDE.md#the-console)).**
+
+1. The new person signs in at the server URL. Unless an auto-approve rule in the server's
+   configuration matches (an email domain or a GitHub organisation), the account is `pending`.
+2. **Console, Users**: approve the account and set a role (admin, member or viewer). A viewer
+   cannot push. The console asks for confirmation before each action.
+3. **Console, Teams**: add the person to a team. Until then they see only their own events.
+4. On the developer's laptop: `engram login <server-url>`, approve the printed code at the
+   server's `/device` page while signed in, then `engram sync enable` in each repository.
+5. A lost laptop: **Console, Users**, revoke the device (for example "Revoke the device
+   “bob-laptop”? It stops syncing until it signs in again."). To remove the person, disable the
+   account: they are signed out and their devices stop syncing. The last active admin cannot be
+   demoted or disabled.
+
+**What to read.** After a revoke, the laptop's `engram sync status` and `engram doctor` say "device
+rejected: this device's token is no longer valid; run `engram login`". Events keep queueing on the
+laptop and stop being sent.
+
+**What it cannot do.**
+
+- Revoking a device stops pushing. It does not touch the laptop's files and cannot reach its
+  working tree, and it does not delete what the server already holds.
+- A device that is offline learns of the revoke when it next contacts the server.
+- Disabling a user and disabling a repository stop new events; nothing already synced is deleted.
+- Teams are managed by hand. They do not come from identity-provider groups.
+
+**Verified.** The device login, the console actions (approve, roles, disable and enable, revoke,
+teams) and the device-rejected states were exercised on the Mac against a scratch server with a
+mock provider and with accelerated timers. On the test host only the device login (approved at
+`/device`) and the sign-in through Dex were done; console actions were not exercised there. Real
+GitHub login and company single sign-on have not been exercised at all.
+
+## 8. A security reviewer wants the audit trail
+
+**Need.** Know who signed in, who approved which device or user, who changed a role, and when.
+
+**Steps (console, as an admin; [guide §19](USER-GUIDE.md#the-console)).**
+
+1. **Console, Audit log**.
+2. Filter by actor, action and time.
+
+**What the log records.** Server start, logins (success and failure), logout, bootstrap admin,
+device approve, deny, revoke, lockout and token rejection, user approve, role change, disable and
+enable, team create, rename, delete and member changes, and repository enable and disable. It is
+append-only: `UPDATE`, `DELETE` and `TRUNCATE` on it fail through database triggers.
+
+**What it cannot answer.**
+
+- **Which admin read whose activity or prompts, and when.** Console reads (all activity, a user's
+  activity, the users list) write no audit row. If your review needs read-access evidence, it is
+  not available, and whether to add it is an open decision.
+- **It cannot tell you what a prompt said or what a change did.** It holds actions, not content.
+- **It is not tamper-proof against the server's own host.** The triggers can be dropped by the
+  database table owner, and the log is not shipped off the host (accepted risk A-3; no
+  off-host shipping exists).
+- **Retention.** Nothing is deleted, which suits an audit log and also means nothing synced can be
+  purged for a deletion request.
+
+**Verified.** The append-only behaviour and one audit row per action were tested against
+PostgreSQL 16 (`tests/audit.rs` and the console tests). On the test host the audit log recorded
+the device approval. Console actions beyond that were exercised on the Mac only.
+
 ## When to use something else
 
 - **One agent, good built-in checkpoints, frequent commits.** The agent's own undo (Claude Code
   `/rewind`, Cursor checkpoints) plus `git` covers most of what Engram would. `/rewind` also
   rewinds the conversation, which Engram cannot. Engram still adds value here when the agent
   changes files through bash commands, which `/rewind` does not cover.
-- **History shared across a team.** Engram's index is local to one machine; nothing syncs it.
+- **History shared across a team.** *Superseded (2026-10-28):* in `local` mode the index stays on one
+  machine and nothing syncs it. In `client` mode, metadata for repositories you opt in is pushed to
+  your team's server (cases 6 to 8). The server never has file contents or diffs, so it is not a way to
+  share the code or its history. Use git for that.
+- **A team that cannot accept prompts and paths on a central server.** Stay in `local` mode, or use
+  `client` mode with prompts excluded and weigh that paths, agent names and model names are still sent.
+- **A hosted product with a vendor, support and a compliance statement.** Engram's server is
+  self-hosted and has been deployed once as a test. It has no production hosting, no company
+  sign-in integration, no retention and no support.
+- **A measured verdict on how well agents work.** The team views show activity, not quality.
 - **A call graph, test impact or deep code-health analysis.** Engram's views are built from import
   edges, edit bursts and the git log, with no call sites. Use
   [Repowise](https://github.com/repowise-dev/repowise) for that.

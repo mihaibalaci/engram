@@ -1,6 +1,6 @@
 # Engram
 
-Intent-centric time machine for AI-heavy development.
+Intent-centric time machine for AI-heavy development, with an optional team tier.
 
 When an agent session touches 40 files across three concerns, `git log` becomes a wall of
 machine-authored commits with no recoverable intent. Two things get lost: which change
@@ -19,11 +19,53 @@ engram undo                      # and that was reversible too
 engram redo                      # changed your mind again
 ```
 
+## What Engram is for
+
+Engram has two purposes. They share the capture pipeline and nothing else that matters.
+
+| | **Recovery** (the original purpose) | **Team visibility** (optional, added later) |
+|---|---|---|
+| Install mode | `local`, the default | `client` on laptops, `server` on one Linux host |
+| Who it serves | The developer whose agent changed the files | A teammate or an admin, who is not the person whose work is recorded |
+| What success is | A restore that works, and can be undone | Someone else can see what agents did across people and repositories |
+| Where the data goes | Stays on the machine | Metadata is copied to a server: prompt text (unless excluded), repository-relative paths, timings, restore events. Never file contents or diffs |
+| Built, tested | Yes, steps 1 to 6 of the build order | Yes, in test form (see [Status](#status)) |
+| Used for real work | **No.** Step 7, a week of real use, is not done | **No.** Run once on a test host with a test repository |
+
+How they relate:
+
+- The team tier adds no recovery feature. Capture, restore and undo are unchanged and never need
+  the network, and no server route reaches a working tree. The only link is data: a restore event,
+  with a file-level blast-radius summary, is one of the things a client pushes, so a team can see
+  that someone restored and what that restore stranded. That is oversight of recovery, not
+  recovery.
+- The tier is closer to monitoring than to recovery. A server where an admin, and teammates in the
+  same team, can read the prompts and file paths of the people who push is a different kind of
+  product from a tool that lets one engineer undo an agent's mistake, and the original pitch,
+  "code never leaves the laptop", no longer describes a `client` install: code still does not
+  leave, but prompts and paths do. Whether that makes developers less willing to use the local
+  half has not been measured.
+- Which of the two is the headline is **an open decision for the project owner**, not settled in
+  these documents (see [DESIGN-PHASE1 §13c](docs/DESIGN-PHASE1.md#recorded-decision-purpose-reassessment-2026-10-28)).
+
+What is proven and what is not:
+
+| Claim | Evidence | Not shown |
+|---|---|---|
+| Restore is path-scoped, undoable, and leaves HEAD, the index and the stash alone | Acceptance and fault-injection tests against real git repositories ([Status](#status)) | Use on a real project |
+| Restore is the painkiller | None. The thesis is untested | Step 7 |
+| Intents match what agents did | Fixtures, and an agent calling the MCP tools | A live Claude Code or Cursor session ([Known gaps](#known-gaps)) |
+| The server and the sync work | 73 Postgres tests at the last full recording (two more were added later), an authorization matrix of 43 routes by 11 principals, 129 browser assertions against a mock identity provider, two reviews of the whole branch | Real GitHub login, company SSO, TLS on a network address, production hosting, server-side retention |
+| The sync adds under 5 % to capture | Release builds on one laptop, 12 medians, closest +4.2 % | The 5 % is measured against a figure that includes a fixed 1.2 s debounce; the cost of the capture work alone is not measured |
+| Someone needs a team view | One request, from the project owner | Any developer, team or organisation asking for it |
+
 ## Why use it
 
-Engram's value is recovery from AI agent changes that works no matter which tool made them. It
-works at the level of "what that agent was asked to do", and it never touches your git state or
-your own work. Everything else in this repository supports that.
+The reasons below are about **recovery in `local` mode**. The team tier does not support any of
+them: it adds visibility for someone other than you, at the price of copying metadata to a server.
+Engram's recovery value is recovery from AI agent changes that works no matter which tool made
+them. It works at the level of "what that agent was asked to do", and it never touches your git
+state or your own work.
 
 1. **It covers changes that in-agent checkpoints miss.** Engram watches the filesystem, not one
    tool's edit history. Claude Code's `/rewind` does not cover changes made by bash commands it
@@ -48,41 +90,73 @@ The Architecture, Code Health and Knowledge Graph views help you get oriented an
 They overlap with [Repowise](https://github.com/repowise-dev/repowise), which goes much deeper,
 so they are a convenience, not the reason to use Engram.
 
-**Where it adds little:**
+**Where it adds little, or another tool fits better:**
 
 - You use one agent with good built-in checkpoints and commit often.
-- You need the code itself shared across a team. Engram is local first; the optional
-  [centralized tier](#the-centralized-tier) shares metadata (intents, prompt text, paths,
-  timings, restore events), never file contents or diffs.
+- You need the conversation rewound, branched or searched. Engram cannot reach inside an agent
+  host (see [What this does not do](#what-this-does-not-do)).
 - You need a call graph or test-impact analysis. Use Repowise.
+- You need the code itself shared across a team. Engram never syncs file contents or diffs.
+- Your team cannot or will not accept prompts and file paths on a central server. Use `local`
+  mode, or `client` mode with prompts excluded, and note that paths, agent names and model names
+  are still sent when prompts are excluded.
+- You want a hosted product with a vendor, support and a compliance story. The server is
+  self-hosted, has been deployed once for testing, and has no production hosting, no company
+  sign-in integration, no retention and no support.
+- You want a measured verdict on the quality or productivity of agents. The hotspot figures are
+  churn, dependents and fan-out, and the views say which five dimensions are not measured.
+- You use Windows. macOS and Linux only.
 
-**The value is still a hypothesis.** Engram has not been used for real work yet; that is step 7
-of the [build order](docs/DESIGN-PHASE1.md#17-build-order). Grouping changes by intent is the main
-difference from other tools, and it depends on session adapters that have been tested only
-against fixtures, never against a live Claude Code or Cursor installation
+**The value is still a hypothesis, for both purposes.** Engram has not been used for real work yet;
+that is step 7 of the [build order](docs/DESIGN-PHASE1.md#17-build-order). Grouping changes by
+intent is the main difference from other tools, and it depends on session adapters that have been
+tested only against fixtures, never against a live Claude Code or Cursor installation
 ([Known gaps](#known-gaps)). Without that grouping, Engram is a careful filesystem snapshotter
-with a good undo. That is useful, but easier to replace.
+with a good undo, and a team timeline built from it has no prompt text to show. That is useful,
+but easier to replace. The team tier was built and deployed to a test host before the
+single-developer value was tested, so it carries the same unproven premise plus a server, a
+database, an identity integration and a privacy surface.
 
-A week of real use would settle it. What to count:
+A week of real use would settle the single-developer question. What to count:
 
 - how often you restored
 - how long recovery took compared with doing it in git
 - whether intents matched what the agents actually did
 - how many blast-radius warnings were right, and how many were noise
+- how many intents came from a live adapter or MCP, and how many sessions had none
+- whether any restore was needed that `/rewind` or `git` could not have done
+- whether capture was ever noticeable, and what `engram doctor` said at the end
+
+Before any wider rollout of the tier, the list in
+[DESIGN.md §9](DESIGN.md#9-next-step) applies as well.
 
 ## Status
 
 **Working, unpolished.** Implementation steps 1 through 6 of the
 [build order](docs/DESIGN-PHASE1.md#17-build-order) are done, plus the gap-closure, blast-radius
 and codemap-views work that followed them, the fixes for the review of those views, and the
-optional [centralized tier](#the-centralized-tier) with its installer. On macOS 1 137 tests pass
-and 80 are ignored: the 6 long-running or helper tests ignored before, 73 server tests that need
-a real Postgres, and the server load test, which is run by name against a scratch database. The
-Postgres tests pass against PostgreSQL 16 (73 of 73). The suite includes acceptance tests that
-drive the real binaries against real git repositories; clippy is clean at `-D warnings` on macOS
-and for the Linux target. Step 7 — *use it for
-a week before building any UI* — is **not** done, and it is the step the whole phase exists to
+optional [centralized tier](#the-centralized-tier) with its installer. Step 7, *use it for
+a week before building any UI*, is **not** done, and it is the step the whole phase exists to
 reach.
+
+Tests, from `cargo test --workspace` on macOS at `c787f5e`:
+**1 138 passed, 0 failed, 82 ignored.** The 82 ignored are the 6 long-running or helper tests that
+were ignored before the tier, and 76 in `engram-server`: 75 that need a real PostgreSQL and the
+server load test, which is run by name against a scratch database. The Postgres tests last passed
+against PostgreSQL 16.15 at 73 of 73, before two more were added; the later server tests passed
+against the host's Postgres, and that count was not recorded. The suite includes acceptance tests that drive the real binaries
+against real git repositories. `cargo clippy --workspace --all-targets -- -D warnings` is clean
+on macOS, and was clean for the Linux target at the end of the tier work.
+
+What the centralized tier has and has not had:
+
+| Done | Not done |
+|---|---|
+| Built; reviewed (design review round 3 approved; four per-phase reviews and a whole-branch security review approved, with 4 LOW findings and 1 INFO from the whole-branch review still open; the open LOW items from all reviews are listed under [Known gaps](#known-gaps)) | Real GitHub login: skipped twice, no OAuth App was ever configured |
+| Deployed once, as a test, on one Ubuntu 24.04 host: server and client on the same machine, one demo repository, two users from Dex, one device. Seven events from two test edits and a checkpoint reached Postgres and showed in the team timeline and the console | Company SSO: no provider has been chosen |
+| Sign-in tested through Dex (a real OIDC provider, on the host) and a mock provider | TLS on a network address: tested in `tests/tls.rs`, never deployed |
+| Authorization matrix, 43 routes by 11 principals, all as expected | Production hosting, server backups and restore drill, server-side retention or deletion |
+| Capture timing before and after, 12 medians inside the +5 % budget | Push latency with a local database (4.8 s p95 through an SSH-tunnelled database, against a 500 ms target); the two Linux-only tests have been compiled but not run; intents, restores, undo and redo were never synced on the host; the launchd agent and systemd user unit were never loaded |
 
 You can point it at a repository today:
 
@@ -181,6 +255,9 @@ manifests inside the request. The timeline under them still refreshes every 5 s,
 view is showing. The UI remains hand-written HTML, CSS and ES2020 with no npm, no bundler and
 no build step; `crates/engramd/ui/` holds five checked-in assets served from a compile-time
 allow-list, token-gated exactly as the page is.
+The central server's team UI and console are a different, separate page set under
+`crates/engram-server/ui/` (seven files, also compile-time allow-listed); see
+[The centralized tier](#the-centralized-tier).
 
 **What is still not a code map.** No call graph, no call-site analysis, no type resolution, no
 C4 views and no test impact ([DESIGN.md §4.3](DESIGN.md#43-structural-blast-radius--three-tiers)).
@@ -222,9 +299,77 @@ Nothing to do: engram is already installed as asked (binaries in /tmp/engram-ins
 Client and server installs, the device login and the console are in
 [USER-GUIDE §19](docs/USER-GUIDE.md#19-the-centralized-tier).
 
+Source: [`docs/diagrams/install-modes.mmd`](docs/diagrams/install-modes.mmd).
+
+```mermaid
+graph LR
+    subgraph local["mode local (the default; the original product)"]
+        L_BIN["engram + engramd"]
+        L_IDX[("SQLite index<br/>refs/engram/*")]
+        L_UI["loopback web UI"]
+        L_BIN --- L_IDX
+        L_BIN --- L_UI
+    end
+
+    subgraph client["mode client = local + sync (laptop)"]
+        C_BIN["engram + engramd<br/>unchanged capture, restore, undo"]
+        C_OUT[("sync_outbox<br/>written only for repositories<br/>opted in with engram sync enable")]
+        C_SYNC["sync thread<br/>after engram login (device token)"]
+        C_BIN --> C_OUT
+        C_OUT --> C_SYNC
+    end
+
+    subgraph server["mode server = engram-server (one Linux host per team)"]
+        S_BIN["engram-server<br/>systemd service"]
+        S_PG[("PostgreSQL 16")]
+        S_UI["team UI and management console<br/>admin / member / viewer"]
+        S_IDP["sign-in: company OIDC and/or GitHub<br/>(test deployment: Dex, local users)"]
+        S_BIN --- S_PG
+        S_BIN --- S_UI
+        S_BIN --- S_IDP
+    end
+
+    NOTHING(["nothing leaves the machine"])
+    local --- NOTHING
+    C_SYNC ==>|"METADATA ONLY, HTTPS<br/>prompt text (unless excluded),<br/>relative paths, timings,<br/>restore events<br/>NEVER file contents,<br/>diffs or snapshot objects"| S_BIN
+    S_BIN -.->|"acks and retry hints only"| C_SYNC
+```
+
+### Who should use which mode
+
+| You are | Use | Why, and what to know first |
+|---|---|---|
+| One developer who wants recovery | `local` | Nothing leaves the machine. This is the whole recovery product |
+| A developer on a team that runs a server, and you accept that teammates in your team and the admins can read what you push | `client`, with `engram sync enable` per repository | Only repositories you opt in are sent, and only events after the opt-in. The default sends prompt text; `--no-prompts` withholds it, but paths, agent names and model names are still sent |
+| A developer on a team that runs a server, and you do not want your prompts or paths there | `local`, or `client` with no repository opted in | Installing `client` mode alone sends nothing until a repository is enabled |
+| An admin or platform engineer who wants a team timeline, risky files across repositories and an audit log | `server`, on one Linux host, after reading [open decisions](#open-decisions-before-a-rollout) | One test deployment exists. There is no production hosting, no company sign-in, no TLS deployment, no retention |
+| A team that needs a vendor, support or a compliance statement | Something else | None exists for Engram's server |
+
+### Open decisions before a rollout
+
+These belong to the project owner or the organisation. The documents record them and do not decide them.
+
+- **Positioning.** Is Engram a recovery tool with an optional team view, or a team oversight tool with
+  local recovery? The README opens with recovery because that is what is built and tested, not
+  because the question is settled.
+- **Telling the people who are observed.** Nothing in the software or the documents requires or
+  provides an employee notice. If an install is mandated by an employer, the opt-in is the
+  employer's decision. Anyone whose prompts and file paths are visible to teammates or admins
+  should be told before it starts, in terms that match [what is synced](#what-is-synced-and-what-never-is),
+  who can see it, how to exclude prompts, and that nothing is deleted. Whether employee-monitoring rules or works-council
+  consultation apply is unknown; these documents make no compliance claim.
+- **The prompt default.** Prompt text is sent unless excluded. Whether the default should be
+  `exclude` is undecided.
+- **Whether console reads are audited.** The audit log records logins and changes; reading
+  someone's activity is not recorded.
+- **Visibility.** Today teammates in the same team see each other's prompts; the alternatives are
+  admin-only or own-only.
+- **Retention and deletion on the server.** None exists.
+
 ## The centralized tier
 
-An optional server for teams of up to a few hundred developers. Laptops in `client` mode push
+An optional server, designed for teams of up to a few hundred developers (that scale has not been
+measured with a local database; see [Status](#status)). Laptops in `client` mode push
 metadata about what agents did; the server stores it in Postgres and shows it to the people
 allowed to see it. Capture, restore and undo stay fully local: a restore never needs the network,
 the server never writes to a laptop, and no server route can cause a worktree change. The laptop
@@ -295,13 +440,14 @@ graph LR
   Laptops get a per-device token through a device login (`engram login URL`, approve a code in
   the browser), revocable from the console.
 - **Who sees what.** Roles are admin, member and viewer. A member or viewer sees their own events
-  and the events of users who share a team with them; a user in no team sees only their own;
-  admins see everything. Viewers cannot push. The rule is applied in every query, not in the UI.
+  and the events of users who share a team with them, **including the full prompt text of those
+  intents**; a user in no team sees only their own; admins see everything. Repositories are not a
+  boundary. Viewers cannot push. The rule is applied in every query, not in the UI.
 - **Team UI and console.** A timeline of intents and events across the team, filterable by user,
   repository and time; intent detail; risky files from the pushed hotspot summaries. The console
   adds all activity, per-user activity, user management (approve, roles, disable and enable,
   revoke devices), teams, repository enable and disable, and an append-only audit log of logins
-  and admin actions.
+  and admin actions (changes and logins, not reads).
 - **Security.** TLS for any non-loopback address (the server refuses to listen off loopback
   without it); Postgres bound to localhost, reached over the Unix socket with peer
   authentication; session cookies with CSRF tokens and Origin and Host checks; authorization on
@@ -342,24 +488,40 @@ Sync is opt-in per repository (`engram sync enable`), and only events after the 
 | Hotspot summaries (up to 50 rows of numbers per repository, every 6 hours) | Author names and emails, ownership rows |
 | A repository key (a hash of the root commit) and a display name | The device token in a body, `ui.token`, MCP approvals, notices, adapter transcripts, environment variables, log lines |
 
+Four things the table does not make obvious:
+
+1. **The default sends prompt text.** A repository opted in with no other flag has `prompts =
+   include` (`schema/0006_sync.sql`). Excluding prompts takes `--no-prompts` at install or
+   `engram sync enable`, `engram sync prompts exclude`, or a committed `[sync] prompts = "exclude"`.
+2. **Excluding prompts does not exclude paths.** Only intent titles and bodies and checkpoint labels
+   are withheld. Repository-relative paths in bursts, restores, blast-radius rows and hotspot
+   summaries, and the agent and model names, are still sent. Paths alone show what someone worked on.
+3. **Teammates see prompt text, not only admins.** A member or viewer sees the full intent body of
+   every user who shares a team with them. Admins see all.
+4. **Nothing is deleted and console reads are not audited.** The server has no retention and no
+   per-user or per-repository purge. The audit log records logins and administrative changes; an
+   admin reading someone's activity leaves no row.
+
 Redaction runs on the laptop before the push and again on the server before storage. It
 recognises the token shapes the capture scanner already refuses (PEM private keys, AWS, GitHub,
 Slack, OpenAI, Anthropic, Google, Stripe and npm tokens, Postgres URLs with a password) plus
-Engram device tokens and `postgresql://` URLs with a password. It does not detect source code.
+Engram device tokens and `postgresql://` URLs with a password. It matches literal token prefixes. It does
+not detect source code, generic passwords, JWTs or customer data pasted into a prompt, and it
+redacts any word that begins with a listed prefix.
 
 ## Using it
 
 | Document | Contents |
 |---|---|
 | [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md) | One section per capability, from attach to doctor, each with commands and their real output |
-| [`docs/USE-CASES.md`](docs/USE-CASES.md) | Five scenarios: the need, the commands in order, what to read in the output, what to watch out for |
-| [`docs/CASE-STUDIES.md`](docs/CASE-STUDIES.md) | Defects found while building Engram: what happened, the mechanism, the fix and what is guaranteed now |
+| [`docs/USE-CASES.md`](docs/USE-CASES.md) | Five single-developer scenarios and three team-tier scenarios: the need, the commands in order, what to read in the output, what to watch out for |
+| [`docs/CASE-STUDIES.md`](docs/CASE-STUDIES.md) | Defects found while building Engram, including six from the centralized tier: what happened, the mechanism, the fix and what is guaranteed now |
 
 ## Design
 
 | Document | Contents |
 |---|---|
-| [`DESIGN.md`](DESIGN.md) | Problem, prior art, strategic bet, phasing |
+| [`DESIGN.md`](DESIGN.md) | Problem, prior art, strategic bet, phasing, risks, and §10 on the centralized tier |
 | [`docs/DESIGN-PHASE1.md`](docs/DESIGN-PHASE1.md) | Phase 1 engineering design: architecture, snapshot/restore algorithms, capture policy, MCP, recorded decisions |
 | [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the diagrams embedded in these documents, including [`codemap-views.mmd`](docs/diagrams/codemap-views.mmd) — where each view's numbers come from — and [`restore-decision.mmd`](docs/diagrams/restore-decision.mmd) — which restore to run. Each diagram's section names the code it was drawn from; [`docs/diagrams/README.md`](docs/diagrams/README.md) lists them all |
 | [`schema/0001_init.sql`](schema/0001_init.sql) | The data model, with the measurements that justify its shape |
@@ -381,6 +543,11 @@ compelling from a terminal, no amount of graph is going to save it.
 The web UI above was built out of that order, on request, before step 7 ran. That does not retire
 the risk the bet names, it defers it: nobody has yet used the CLI for a week. What is honoured is
 the part that matters — the homepage is a list of intents and there is no graph on it.
+
+*Since:* the three views and then the centralized tier were also built before step 7. The tier does
+not test the bet (it adds no recovery feature) and it is a third surface built ahead of it, which
+makes the eventual answer more expensive to act on ([DESIGN.md §2](DESIGN.md#strategic-warning),
+[§9](DESIGN.md#9-next-step)).
 
 ## The safety contract
 
@@ -483,25 +650,71 @@ distrust the rest:
   `refs/engram/*` until `engram forget --purge` exists. Rewriting history to remove a secret is
   not complete without it.
 
-In the centralized tier:
+In the centralized tier (the ids in brackets are the ones the build's reviews gave the finding):
 
 - **TLS mode is implemented and tested, not deployed.** The test install binds `127.0.0.1` and
   is reached over an SSH tunnel; enabling a network address needs a certificate, a firewall
   decision and a host name.
+- **The real GitHub login has never been exercised.** No GitHub OAuth App was configured in either
+  deployment step. Sign-in was tested through Dex on the host and a mock provider on the Mac. The
+  systemd units for the server and the daemon did run on the host; the launchd agent and the
+  systemd user unit were never loaded.
+- **No company sign-in.** No OIDC provider has been chosen; teams cannot come from IdP groups.
 - **No proxy support.** The laptop connects to the server directly; `HTTPS_PROXY` is not read.
-- **No server-side deletion.** Nothing synced is ever deleted on the server: no retention, no
-  per-user or per-repository purge. Disabling a repository stops new events only.
-- **Prompt text can contain code.** Redaction removes secret-shaped tokens; it does not detect
-  source code pasted into a prompt. Exclude prompts per repository if that matters.
+- **No server-side deletion, retention, backup drill or off-host audit shipping.** Nothing synced
+  is ever deleted on the server. Disabling a repository stops new events only.
+- **Console reads are not audited.** The audit log records logins and admin changes (user,
+  team, device and repository actions). Reading all activity or one person's activity writes no row.
+- **Prompt text is sent by default and teammates can read it.** See
+  [What is synced](#what-is-synced-and-what-never-is). Redaction is a list of literal token prefixes, and
+  it does not detect code pasted into a prompt.
+- **A committed `engram.toml` restriction can be missed (SEC-F4).** The line-based reader can miss
+  a root `sync = {...}` that follows a multi-line value and then read the file as open. Sync is
+  still opt-in per clone, so this only drops a committed restriction.
 - **Linux-only tests run only on a Linux host.** The other-uid socket rejection
   (`peer::tests::linux_other_uid_is_rejected`) and the installer's root config rewrite
   (`install::tests::config_rewrite_keeps_service_owner`) are compiled and linted for Linux on the
-  Mac but run only during a deployment.
-- **Push latency at 500 developers is not yet measured on a server with a local database.**
-  Through an SSH-tunnelled database a 200-event push took 4.8 s at p95 (target 500 ms); ingest
-  makes about three database round trips per event.
-- **The real GitHub login and the systemd units have not been exercised yet**; the mock OIDC
-  provider covers sign-in in the automated and browser tests.
+  Mac and never run.
+- **Push latency with a local database is not measured.** Through an SSH-tunnelled database a
+  200-event push took 4.8 s at p95 (target 500 ms); ingest makes about three database round trips
+  per event. Admin risky files at 1 M events was 294 ms p95 against a 300 ms budget and grows with history (UI-7).
+- **Capture overhead of the sync code is not fully established.** The +5 % budget was met on a
+  figure that includes the fixed 1.2 s debounce; the daemon-side burst work metric was never
+  extracted, so a regression in the capture work itself is possible (R-1).
+- **A new file's first burst was reported as `change_kind: "modify"`, not `add`,** on the host. Not investigated.
+- **Open LOW review findings.** SEC-F1 (no regression test for a foreign `iss` or future `iat` in an
+  ID token), SEC-F2 (a cross-site GET can count misses and lock a victim's device-approval lookup for
+  10 minutes), SEC-F3 (`service.json` is trusted without an owner or mode check), M-10 (HTTP/2 idle
+  connections stay open), SYNC-9 (gap counts survive logout), SYNC-10 (`sync disable` does not stop a
+  bisect already in flight), SYNC-11 (no test for the over-cap restore gap fix), UI-7 (risky-files
+  cost grows with history), UI-8 (cut filter lists are not shown), UI-9 (Load more has no in-flight
+  guard), R-3 (a `local` re-run against a stopped daemon starts a daemon and prints one skipped
+  action instead of "Nothing to do").
+- **Two more low items from the earlier reviews.** A refused peer on the daemon socket can produce
+  a lot of log lines (one warning per refused connection, no rate limit), and the automatic
+  re-attach at daemon start can pick up a directory that another user deleted and recreated as a
+  git repository under a world-writable parent, without an `engram init` (fix-first review; reaching
+  either needs the 0700 state directory or the parent to be wrong first).
+- **The test deployment's sign-in is weak.** Both Dex test users have a 6-character password that
+  equals the test host's root password; the helper's 12-character minimum was lowered to accept it.
+  The password also appeared once in a remote command's argument list (it was not written to a
+  file or log). Dex keeps its keys and sessions in memory and has no rate limiting in this setup.
+  Both passwords need changing before anyone else is given access
+  (`/usr/local/lib/engram-dex/set-password.sh <email>` on the host).
+- **Hardening still undone (A-3).** A separate migration owner role and an admin MFA policy are not
+  built, in addition to the off-host audit shipping named above. A host or database administrator
+  can still alter the audit log.
+- **Cleanup left to the owner.** `/tmp/engram-deploy` on the Mac (it holds the host's
+  credentials), the host's rehearsal copies `/tmp/engram-rehearsal-20261027-153051/` and
+  `/tmp/engram-rehearsal-20261028-100914/`, the staging directory
+  `/root/engram-central-20261027-1113/`, the test file `/root/demo/.engram-sync-check.txt`, the
+  stale `/tmp/demo` repository row on the host, and the `engram_test` role in the host's Postgres.
+- **Not exercised on the host:** syncing intents, restores, undo and redo; console actions
+  (disable, revoke, role change); the hourly re-probe after a 403 with normal timers (it ran on
+  the Mac with fast timers); the browser-open path of `engram login` (`--no-browser` was used
+  everywhere); the "list truncated" label for a burst over 1 000 paths in a browser (unit and
+  integration tests only); `systemd-analyze verify` on the units; `--ca-bundle` through the
+  installer; browsers other than Chrome.
 
 Found while writing the [user guide](docs/USER-GUIDE.md), each reproduced there with its output:
 
@@ -616,7 +829,7 @@ partial-page fallback has never been browser-tested. No screen reader has been u
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 1137 passed, 80 ignored (macOS)
+cargo test --workspace        # 1138 passed, 82 ignored (macOS, c787f5e)
 cargo clippy --workspace --all-targets -- -D warnings
 target/release/engramd --version   # prints the version, opens nothing
 ```
@@ -671,18 +884,21 @@ crates/engram-wire     the sync wire protocol v1: metadata-only types, limits, t
 crates/engram-sync     the laptop's HTTPS transport (ureq + rustls), device login, backoff;
                        linked only by engramd
 crates/engram-server   the central server: axum, Postgres, OIDC and GitHub sign-in, device
-                       login, team UI, console, audit log, `engram-server install`
+                       login, team UI, console, audit log, `engram-server install`;
+                       its web UI is seven checked-in files under ui/ (index.html,
+                       device.html, app.js, device.js, pending.js, app.css, login.css)
 ```
 
 Source: [`docs/diagrams/architecture.mmd`](docs/diagrams/architecture.mmd).
 
 ```mermaid
 graph TD
-    subgraph roles["process roles"]
+    subgraph roles["process roles on a laptop"]
         CLIBIN["engram CLI<br/>thin JSON-RPC client"]
         MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
         DAEMON["engramd<br/>single writer"]
         VIEWS["engramd::views<br/>composition, on demand, derivation ledger"]
+        SYNCT["sync thread (client mode only)<br/>reads the outbox, builds the payload at push time"]
     end
 
     subgraph crates["library crates"]
@@ -693,13 +909,21 @@ graph TD
         WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
         INTENT["engram-intent<br/>MCP tools, approval, attribution"]
         RPC["engram-rpc<br/>wire types, UDS transport"]
+        WIRE["engram-wire<br/>sync wire types: metadata only,<br/>limits, the shared validator"]
+        SYNCC["engram-sync<br/>HTTPS transport (ureq + rustls),<br/>device login, backoff; linked only by engramd"]
     end
 
-    subgraph surfaces["external surfaces"]
+    subgraph surfaces["external surfaces on a laptop"]
         WT["working tree<br/>files only, never HEAD/index/stash"]
         ODB["git object store<br/>refs/engram/*"]
-        DB["SQLite (WAL)<br/>index + journal"]
+        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v6)"]
         UI["web UI<br/>127.0.0.1 only, token-authenticated"]
+    end
+
+    subgraph central["OPTIONAL server tier (install mode server; one per team, not on the laptop)"]
+        SERVER["engram-server<br/>tokio + axum; OIDC and GitHub sign-in,<br/>team UI, management console, audit log;<br/>links engram-core and engram-wire only"]
+        PG[("PostgreSQL 16<br/>users, devices, events, audit_log")]
+        SERVER --> PG
     end
 
     CLIBIN --> CORE
@@ -718,6 +942,9 @@ graph TD
     DAEMON --> INTENT
     DAEMON --> RPC
     DAEMON --> VIEWS
+    DAEMON --> WIRE
+    DAEMON --> SYNCC
+    DAEMON --> SYNCT
 
     VIEWS --> GRAPH
     VIEWS --> STORE
@@ -731,16 +958,24 @@ graph TD
     WATCH --> GIT
     INTENT --> CORE
     RPC --> CORE
+    WIRE --> CORE
+    SYNCC --> WIRE
+    SERVER --> WIRE
+    SERVER --> CORE
 
     GIT --> ODB
     GIT --> WT
     WATCH --> WT
     STORE --> DB
     DAEMON --> UI
+    DB -->|"pending outbox rows"| SYNCT
+    SYNCT ==>|"HTTPS push, METADATA ONLY: prompt text (unless excluded), repository-relative paths,<br/>timings, restore events. No file contents, no diffs, no snapshot objects.<br/>Opt-in per repository."| SERVER
+    SERVER -.->|"acks and retry hints only;<br/>no route reaches a working tree"| SYNCT
 ```
 
 Dependencies point one way: `engram-core` depends on nothing internal, `engramd` depends on
-everything. `engram-store` depends on `engram-git` because the restore journal persists a domain
+every library crate (and `engram-sync` and `engram-wire` for the sync thread), and `engram-server`
+links `engram-core` and `engram-wire` only. `engram-store` depends on `engram-git` because the restore journal persists a domain
 object defined there. `engram-cli` links only `engram-core`, `engram-intent` and `engram-rpc` — it
 never opens the index or the object database, because that would make it a second writer.
 

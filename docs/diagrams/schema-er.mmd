@@ -1,5 +1,5 @@
 ---
-title: Engram — index schema, version 5
+title: Engram — index schema, version 6
 ---
 erDiagram
     repo ||--o{ intent : "repo_id"
@@ -13,6 +13,9 @@ erDiagram
     repo ||--o{ agent_notice : "repo_id"
     repo ||--o{ file_import : "repo_id"
     repo ||--o{ file_import_scan : "repo_id"
+    repo ||--o| sync_repo : "repo_id"
+    repo ||--o{ sync_outbox : "repo_id"
+    repo ||--o{ sync_view_summary : "repo_id"
 
     intent ||--o{ burst : "intent_id"
     intent }o--o| snapshot : "before_snapshot_id (no FK)"
@@ -35,6 +38,7 @@ erDiagram
         TEXT common_dir
         TEXT policy_json
         TEXT policy_hash
+        TEXT watch_error "migration 0006"
     }
     intent {
         TEXT id PK
@@ -90,6 +94,9 @@ erDiagram
         TEXT undoes_restore_id FK "what makes redo possible"
         TEXT state
         TEXT requested_by "cli, extension, mcp, hook"
+        TEXT op "migration 0006: restore, undo, redo"
+        TEXT scope "migration 0006: before_intent, intent, snapshot, paths"
+        TEXT intent_id "migration 0006"
     }
     restore_op {
         TEXT restore_id PK, FK
@@ -141,4 +148,34 @@ erDiagram
         INTEGER edges
         INTEGER scanner "SCANNER_VERSION that derived the row; 0 = before 0005"
         INTEGER derived_seq "pass order, from meta.derive_seq"
+    }
+    sync_config {
+        INTEGER id PK "singleton row"
+        TEXT mode "local or client; no row means local"
+        TEXT server_url
+        TEXT identity "display only"
+        TEXT token_state "none, ok, rejected"
+        TEXT last_error_class "transient, misconfigured, device_rejected"
+    }
+    sync_repo {
+        TEXT repo_id PK, FK
+        INTEGER enabled "opt-in per repository; default off"
+        TEXT prompts "include (the default) or exclude"
+        INTEGER enabled_at "older events are never pushed"
+        TEXT server_state "ok, disabled, forbidden"
+        INTEGER gap_count
+    }
+    sync_outbox {
+        INTEGER seq PK
+        TEXT repo_id FK
+        TEXT kind "intent, burst, snapshot, restore, view_summary"
+        TEXT subject_id "ULID of the local row; payload built at push time"
+        TEXT state "pending or dead"
+        INTEGER touch "bumped when a later change folds in"
+    }
+    sync_view_summary {
+        TEXT id PK
+        TEXT repo_id FK
+        INTEGER computed_at
+        TEXT payload_json "hotspot summary, redacted at push"
     }

@@ -8,6 +8,13 @@ mechanism, how it was found, what changed, what Engram guarantees now, and its s
 Finding ids (H1, M1, …) refer to the code review of `801bc5f` and are defined in
 [README, Known gaps in the views](../README.md#known-gaps-in-the-views-review-of-801bc5f).
 
+Cases 8 to 13 are from the centralized-tier build (2026-10-26 to 2026-10-28). Their finding ids
+(M-1, M-2, SEC-UI-1, SYNC-1 and so on) are the ones the build's own design and code reviews gave;
+those review notes are task notes that are not committed to this repository, so each entry cites the
+commit whose message states the finding and the test that now guards it. Where the commit and the
+repository do not say something, the entry says so. None of these cases involves a user, a customer
+or a production system: the server has been deployed once, for testing.
+
 ## 1. `engramd --version` migrated a live index
 
 **What happened.** Someone ran `engramd --version` expecting a version string. The daemon started
@@ -78,7 +85,7 @@ graph TD
     PATHS -->|"error"| PATHSFAIL["print the error<br/>exit 1"]
     PATHS --> FITS{"socket path within the sockaddr_un limit?"}
     FITS -->|"no"| TOOLONG["exit 1"]
-    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 5"]
+    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 6"]
     OPEN -->|"error"| OPENFAIL["engramd: cannot open index<br/>exit 1"]
     OPEN -->|"index ready"| LOCK{"server::run: flock on the lock file"}
     LOCK -->|"another daemon holds it"| RUNNING["another daemon already holds the lock<br/>exit 0"]
@@ -327,6 +334,212 @@ timeline
 `a_replaced_lock_file_stops_the_daemon` and
 `losing_the_socket_or_lock_must_not_delete_the_replacement` in `crates/engramd/src/lifecycle.rs`;
 [DESIGN-PHASE1 §13, "Four daemon bugs found by deploying to a remote host"](DESIGN-PHASE1.md#four-daemon-bugs-found-by-deploying-to-a-remote-host).
+
+## 8. The Postgres tests were blocked, and the user chose the test host's database
+
+**What happened.** The brief for the server required integration tests against a real PostgreSQL
+and said not to skip them silently. At the first server phase the Mac had none: `which postgres
+psql pg_ctl` found nothing, `brew list` had no Postgres formula, `docker info` showed a client with
+the daemon stopped, and nothing listened on 5432. The build paused and asked whether to install
+one on the Mac. The user answered to do the installation on the test host, 172.16.10.41. PostgreSQL
+16.15 went there (listening on localhost only), with a test-only role that could create databases.
+The tests reached it from the Mac through an SSH tunnel on `127.0.0.1:15432`. At a later phase the
+same question came up again, and the user chose the same host's database through the same tunnel
+rather than installing anything on the Mac.
+
+**Mechanism.** The server's tests create and drop a database per test, so they need a server
+with a role that can create databases. Without `ENGRAM_TEST_DATABASE_URL` the harness fails with
+"set ENGRAM_TEST_DATABASE_URL" instead of passing, which is how a missing database became a
+question to the user and not a green run that had tested nothing.
+
+**How it was found.** By checking for Postgres before writing the first test that needs it, as the
+brief said to.
+
+**What changed.** The Postgres-gated tests are marked `#[ignore]` and run with
+`ENGRAM_TEST_DATABASE_URL` set. 73 passed against PostgreSQL 16.15 at the end of the work, and all of
+them passed again after `959e35d` (that later count was not recorded).
+
+**What this left behind, as the record states it.**
+
+- The 200-event push latency was measured through the SSH-tunnelled database: p95 4 775 ms against a
+  500 ms target. That figure includes the tunnel, so it neither meets nor misses the target for a
+  local database. It is listed as not verified.
+- A test role, `engram_test`, remains on the host, and two files with the host credentials remain
+  in `/tmp/engram-deploy` on the Mac. Both are listed in the final report for the user to
+  decide on.
+
+**What is guaranteed now.** The Postgres tests cannot silently pass without a database. In the record they
+have only run against that one host's database.
+
+**Sources.** Commit `f2d872f` (the test database harness) and the README's "Building" section; the
+build's verification and final-report notes, sections "Real Postgres", "Not verified" and U-4 (not
+committed). The two answers are paraphrased from those notes.
+
+## 9. Every browser route answered 400 once TLS was on
+
+**What happened.** In TLS mode the server's Host check rejected every request that arrived over
+HTTP/2. HTTP/2 has no `Host` header: a browser sends the `:authority` pseudo-header instead, which
+hyper exposes in the request's URI authority. The check read only `Host`, so each browser route
+would have answered `400 bad_host`. The test suite had not caught it. The record does not say why;
+the fix commit says only that `tests/tls.rs` "now negotiates h2", which suggests the earlier test
+client did not use HTTP/2 (an inference).
+
+**Mechanism.** The Host check exists to defeat DNS rebinding. It compared the request's `Host` to
+the configured public URL and did not look anywhere else. Over ALPN-negotiated HTTP/2 the header is
+absent, so the comparison failed for a legitimate browser.
+
+**How it was found.** The first behaviour review of the server core, and the security review of the
+same phase, both raised it as a blocking finding (M-1 in one, SEC-2 in the other).
+
+**What changed.** `host_matches` now reads the `Host` header and the URI authority. At least one
+must be present, every one present must match the configured authority, and two `Host` headers are
+refused. A side effect: an absolute-form HTTP/1.1 request whose URI authority differs from `Host`
+is now refused too. The TLS test now negotiates HTTP/2 with a dev-only client. The commit records
+that `/login` over HTTP/2 answers 200, that a foreign `:authority` answers 400 `bad_host`, and that
+the new test fails (400 against 200) when the old Host-only check is put back. The same commit
+bounded silent TLS connections (a first-request deadline of 10 s, an HTTP/1.1 header and idle
+timeout of 30 s, HTTP/2 keep-alive pings).
+
+**What is guaranteed now.** Over HTTP/1.1 and HTTP/2 alike, a request is accepted only if every
+authority it carries matches the configured public URL. **Not guaranteed:** M-10, found later by
+the second review, is still open. After the first request an HTTP/2 connection is not closed for
+idleness (hyper's keep-alive pings keep a live peer's connection open), although the review found
+a module comment that says idle time is bounded. TLS mode has been tested (`tests/tls.rs`, 5 of 5 passed) and never
+deployed on a network address.
+
+**Sources.** Commit `8596726`; `host_matches` in `crates/engram-server/src/http/guard.rs`; tests
+`host_or_authority_must_match_and_both_must_agree` (same file) and
+`silent_tls_clients_are_closed_at_every_phase` in `crates/engram-server/tests/tls.rs`; README Known
+gaps (TLS mode, M-10).
+
+## 10. A path segment written itself into the append-only audit log
+
+**What happened.** The login callbacks take the identity provider's id from the URL path. When the
+id was not a configured provider, the server still used it as the "provider key" in a warning log
+line and in the `detail` of an `audit_log` row. A request with a long id, or one containing an
+encoded newline, could therefore put text of the sender's choosing, of any length, into the log and
+into the audit table.
+
+**Mechanism.** The callback handlers did their work (limiter, state check, failure handling) before
+checking that the provider existed, so the untrusted segment reached the writers. The audit log is
+append-only by trigger (decision #35 in [DESIGN-PHASE1 §14](DESIGN-PHASE1.md#14-recorded-decisions)), so a
+row written this way cannot be edited or deleted through SQL.
+
+**How it was found.** The first behaviour and security reviews of the server core (M-2 and SEC-1).
+
+**What changed.** `complete()` now answers 404 for an unconfigured OIDC id, and for the GitHub
+callback when `[github]` is absent, before the login limiter, the state check and any log or audit
+write. So every provider key that reaches `tracing` or `audit_log.detail` is a configured id. The
+test `a_callback_for_an_unconfigured_provider_is_404_and_writes_nothing` sends an id of more than 300
+characters containing `%0A`, an unknown short id, and the GitHub callback; all three get 404, no
+`login_failure` row is written, 25 more requests are not counted by the limiter, and a configured
+provider still writes its row.
+
+**What is guaranteed now.** Only configured provider ids reach the log and the audit log. A
+companion fix in the same phase (M-8, `50897fd`) made configuration parse errors stop quoting the
+offending line, so a secret in `server.toml` cannot reach the log through an error.
+
+**Sources.** Commit `646a971`; `pages::complete` in `crates/engram-server/src/http/pages.rs`; test
+in `crates/engram-server/tests/oidc.rs`; commit `50897fd`.
+
+## 11. One intent detail could return hundreds of megabytes
+
+**What happened.** The server's intent-detail response returned every burst, snapshot and restore
+row of an intent, and the risky-files view returned all the visible repositories in one response. A single
+intent with many events, or an account that could see many repositories, could make one request
+read and send a very large response. The security review rated it MEDIUM and blocking (SEC-UI-1).
+Its estimate of the worst case for intent detail was about 512 MB; after the fix, about 7 MiB.
+
+**Mechanism.** The queries had no row or byte cap on what they returned. The fix adds them.
+
+**How it was found.** The review of the server UI phase (SEC-UI-1, with UI-1, UI-3 and UI-5).
+
+**What changed.** Each kind in intent detail (bursts, snapshots, restores) is capped at 1 000 rows
+and at 2 MiB of bodies, computed in SQL over the body sizes so that only the rows shown leave the
+database. The response says how many it cut (`not_shown`, `truncated`) and the page prints "N more
+snapshots not shown". Risky files are paged, at most 200 repositories and 8 MiB per page, with a
+cursor and a Load more button. Lists of users, teams, repositories, devices and filters are cut at
+5 000 with a truncated flag. The tests `intent_detail_is_bounded_per_kind_and_counts_what_it_cut`
+and `risky_files_pages_by_name_within_a_row_and_byte_budget` fail when the budgets are set to the
+largest value: one run showed 13 rows with 0 cut, the other a page of 10 052 453 bytes.
+
+**What is guaranteed now.** A request to these endpoints is bounded in rows and bytes, and the
+screen says what it left out. **Not guaranteed:** UI-7, admin risky files at 1 million events
+took 294 ms p95 against a 300 ms budget and grows with history; UI-8 and UI-9 are open (cut filter
+lists are not shown; Load more has no in-flight guard).
+
+**Sources.** Commit `d607b33`; `intent_detail` and `DETAIL_ROWS` and `DETAIL_BYTES_PER_KIND` in
+`crates/engram-server/src/db/read.rs`; tests in `crates/engram-server/tests/visibility.rs`.
+
+## 12. A committed `[sync]` restriction was missed, and one spelling still is
+
+**What happened.** A repository can commit an `engram.toml` with `[sync] allow = false` or
+`[sync] prompts = "exclude"`, and the laptop must obey it. The reader that decides this is line
+based, not a TOML parser. The security review of the laptop-side sync found that valid TOML
+spellings of the header were not read as the sync table: the fix lists `[sync] # c`, `["sync"]`,
+`['sync']`, `[[sync]]` and a header with a leading byte-order mark. A restriction written that
+way would be skipped, and the consequence the review named is that a committed restriction is
+ignored and prompt text is sent. A second finding: the file was read without checking what it was,
+so a symlink or a very large file was not refused up front. The fix's test uses a symlink to
+`/dev/zero`. (The first-round review text
+is not in the repository; this is from the fix's commit message and the second-round review.)
+
+**Mechanism.** A reader that recognises the literal `[sync]` fails open on anything it does not
+recognise, which for a restriction means no restriction.
+
+**How it was found.** The security review of the sync phase (SYNC-1, MEDIUM and blocking; SYNC-2).
+
+**What changed.** Headers are reduced to their key path, with comments, whitespace and quotes
+removed, so all those spellings open the table. A header it cannot understand, `[sync.x]`, or any
+top-level key whose first part is, or may be, `sync` (including `sync = { ... }`) closes sync
+instead. The file is read only if it is a regular file (checked with `symlink_metadata` and again
+on the open handle), at most 64 KiB, and UTF-8; anything else closes sync. Tests:
+`every_spelling_of_the_sync_header_opens_the_table`, and a `/dev/zero` symlink that must be refused
+in under 2 seconds.
+
+**What is guaranteed now.** The unreadable or unrecognised cases fail closed. **Not guaranteed
+(SEC-F4, open, low):** the reader has no notion of multi-line values. A line that starts with `[`
+inside a multi-line string or array ends the root table for it, so a later root-level `sync = {
+allow = false }` is ignored and the file reads as open. It needs a contrived file, and sync stays
+opt-in per clone, so the effect is that a committed restriction is dropped. It is not fixed.
+
+**Sources.** Commit `a510f73`; `crates/engramd/src/sync/toml_gate.rs` and its tests; README Known
+gaps (SEC-F4); [USER-GUIDE §19, `engram sync`](USER-GUIDE.md#engram-sync).
+
+## 13. Logging in to a second server while signed in to the first
+
+**What happened.** The review of the laptop-side sync raised, as a behaviour finding (SYNC-3,
+MEDIUM), what should happen when `engram login` is run against a different server while the
+machine is already a client. The reason it matters is in the data model: the queued events and the
+per-repository opt-ins belong to the server they were opted in for, and the outbox holds up to
+200 000 pending rows. The review's original wording is not in the repository, so this entry does
+not claim what the old code did beyond what the fix changes. Because the fix changed what the user
+sees, the build stopped and asked the user, and the user chose "option A".
+
+**Mechanism.** One outbox, one set of opt-ins and one device token per laptop, and no record of
+which server a queued event was meant for. A login to another server would have to keep, move or
+drop them.
+
+**How it was found.** The review of the sync phase (SYNC-3).
+
+**What changed.** While in client mode, a login to any server other than the configured one is
+refused before that server is contacted: "already signed in to <A> as <identity>; run `engram
+logout` first". The check runs again when an approval completes. Servers are compared in normalised
+form (scheme, lower-cased host, effective port, path without a trailing slash). A login to the same
+server keeps the queue and the opt-ins, which is the recovery path after a rejected token. Switching
+servers is `engram logout`, which deletes what was queued and now says how many: "Deleted N queued
+event(s) that had not reached the server." The test
+`a_login_to_another_server_is_refused_and_changes_nothing` checks the message, that sign-in,
+opt-ins and outbox rows are unchanged, and that the second server received zero requests.
+
+**What is guaranteed now.** Queued events and opt-ins are never carried from one server to another
+by a login. **Not guaranteed (SYNC-9, open, low):** gap counts survive logout, so after switching,
+the first batch to the new server can report a gap earned on the old one (a count and a time, not
+content).
+
+**Sources.** Commit `574a6f4`; `refuse_other_server` in `crates/engramd/src/sync/rpc.rs`; tests in
+`crates/engram-cli/tests/sync_client.rs` and `crates/engramd/src/sync/rpc.rs`;
+[USER-GUIDE §19, `engram login` and `engram logout`](USER-GUIDE.md#engram-login-and-engram-logout).
 
 ## Synthetic walkthrough: cases 3 and 4, reproduced
 

@@ -4,6 +4,10 @@
 **Status:** Design proposal. Phase 1 is built; parts of this document have been superseded by
 what the implementation learned. Superseded text is kept and marked, never deleted — the record
 of what was believed and then corrected is the more useful half.
+**Reassessed:** 2026-10-28, after the optional centralized tier was added (§10). Two purposes now
+share this repository, recovery and team visibility; §2, §3, §5, §7, §8 and §9 carry dated notes,
+and the full reassessment is the recorded decision in
+[DESIGN-PHASE1 §13c](docs/DESIGN-PHASE1.md#recorded-decision-purpose-reassessment-2026-10-28).
 **Implementation:** [`docs/DESIGN-PHASE1.md`](docs/DESIGN-PHASE1.md) is the engineering design and
 carries the running log of corrections. **Diagrams:** [`docs/diagrams/`](docs/diagrams).
 
@@ -31,6 +35,13 @@ commits, restore point from the ref namespace — and "structural blast radius" 
 worth building only in one direction: *what does a path-scoped restore strand*, asked at the
 moment of the restore. Not "what breaks if I change this", and not an explorable map. See §4.3,
 which is the section this document got most wrong.
+
+*Since (2026-10-28), on scope:* this section describes a single developer's problem, and the
+product that answers it is the `local` install. A second purpose has been added that is not
+about this problem: letting someone other than the developer, a teammate or an admin, see what
+agents did across people and repositories (§10). It uses the same capture pipeline and answers a
+different question (oversight, not recovery). The problem statement above is unchanged and is
+still the only one the tool has been tested against.
 
 ### Requirements
 
@@ -155,6 +166,32 @@ has not happened. Without intents, Engram is a filesystem snapshotter with a goo
 statement, with when *not* to use Engram, is in the README's
 ["Why use it"](README.md#why-use-it).
 
+*Since (2026-10-28):* the paragraph above is about the single developer and `local` mode only. It
+is not an argument for the centralized tier, which adds no recovery feature (§10).
+
+### The centralized tier and the "vitamin, not a painkiller" warning (recorded 2026-10-28)
+
+The warning above is kept at full strength. This note records how the optional team tier (§10)
+does and does not answer it.
+
+- **What it does not answer.** The tier does not show that restore is the painkiller, and it does
+  not make a restore better. It is a fourth surface built before step 7: after the web UI, the
+  three views and blast radius. The warning's logic, that people admire a view once and do not
+  reopen it, applies to a team timeline and a console at least as much as to a map. The record
+  has no usage of either. The only request for the tier came from the project owner, not from
+  a developer or a team, so demand from a team or an organisation is an assumption.
+- **What it does answer, partly.** A team timeline is not a map: it is a list of what happened,
+  with an audit log and a way to turn off a lost laptop. Someone who has to review agent activity
+  across a team has a recurring task, which a one-off architecture picture does not. That is a
+  reason the tier might be used more than the views. It is an argument, not a measurement.
+- **What it changes.** Its purpose is oversight by someone other than the person whose work is
+  recorded, so the "painkiller" is a different person's pain. A developer who would use the local
+  half may use it less once prompts and paths can be read by teammates and admins. That is a
+  risk, not an observed effect (§7).
+- **What stays.** The decision rule in the warning stands: when choosing between a better
+  surface and a faster restore, pick restore. Which of the two purposes is Engram's headline is an
+  **open decision for the project owner**; it is not made here.
+
 ---
 
 ## 3. Core architectural decision
@@ -170,6 +207,15 @@ Rationale:
 - Code never leaves the laptop → sidesteps the enterprise security review that kills dev tools
 
 Cloud sync is added later for team features, as an option, never a dependency.
+
+*Since (2026-10-28):* the optional tier exists (§10), and the bullet "Code never leaves the laptop →
+sidesteps the enterprise security review" is no longer a clean description of a `client` install.
+Code, diffs and snapshot objects still never leave. Prompt text (unless a repository excludes
+it), repository-relative paths, agent and model names, timings and restore events do, for
+repositories opted in with `engram sync enable`. In `local` mode, and in `client` mode before a
+repository is opted in, nothing leaves. A server and its database also bring their own security
+review, which is not sidestepped. "Never a dependency" holds: nothing on the laptop needs the
+server to work.
 
 ### Daemon language: Rust
 
@@ -621,7 +667,7 @@ painkiller works.
 | 2 | VS Code extension: timeline, one-click restore, Monaco diff |
 | 3 | Tier-1 tree-sitter blast radius + test impact |
 | 4 | GitHub App, PR check runs, SCIP for precision |
-| 5 | Team sync, analytics, GitLab, JetBrains |
+| 5 | Team sync, analytics, GitLab, JetBrains. **Superseded in part (2026-10-28):** team sync is built in test form, see the table below; analytics, GitLab and JetBrains are not started |
 
 **Where this actually stands.** Phase 1 is built — steps 1 through 6 of the
 [build order](docs/DESIGN-PHASE1.md#17-build-order), 503 tests, clippy clean — plus three things
@@ -633,8 +679,8 @@ that were not in the plan:
 | Gap closure after the §2 survey | built: retention + GC, agent notices, `redo` and path-scoped `undo`, session adapters, `engram diff` content |
 | Restore-scoped blast radius, three tiers | built — but it is *not* phase 3 as specified above (no tree-sitter, no test impact) |
 | A loopback web UI | built out of order, before step 7 |
-| Architecture, Code Health and Knowledge Graph views | built (commits `d8e8032`..`801bc5f`, DESIGN-PHASE1 §13b); the review of `801bc5f` found 2 HIGH and 6 MEDIUM issues, all open |
-| Phase 2 (VS Code), phase 4 (GitHub), phase 5 (team) | not started |
+| Architecture, Code Health and Knowledge Graph views | built (commits `d8e8032`..`801bc5f`, DESIGN-PHASE1 §13b); the review of `801bc5f` found 2 HIGH and 6 MEDIUM issues, all open. **Superseded:** all eight are fixed on `main` (`5abd3a6`..`6e21258`); the lower findings L1 to L4 and N5 to N8 are open |
+| Phase 2 (VS Code), phase 4 (GitHub), phase 5 (team) | not started. **Superseded for phase 5:** see below |
 
 **Superseded:** "503 tests" above was the count at step 6c. At `801bc5f` the suite is 808 passed,
 0 failed, 5 ignored.
@@ -648,6 +694,17 @@ Postgres, and the server load test); the Postgres tests pass against PostgreSQL 
 
 Phase 3 as written in that table remains unbuilt, and §2's Repowise entry is the argument for
 leaving it that way.
+
+**Phase 5 (team sync), as of 2026-10-28.** The 1 137 above was the count when the tier was
+finished. On `c787f5e` the suite is **1 138 passed, 0 failed, 82 ignored** on macOS.
+
+| | Status |
+|---|---|
+| Built and tested | Install modes `local`, `client`, `server` (`engram install`); the laptop outbox and sync thread (metadata only, opt-in per repository); `engram login`, `logout` and `sync ...`; `engram-server` on PostgreSQL 16; sign-in through generic OIDC and GitHub OAuth2; roles admin, member and viewer; the team timeline, intent detail and risky files; the management console (all activity, per-user activity, user management, device revocation, teams, repository enable and disable, audit log); the TLS mode (tested in `tests/tls.rs`) |
+| Deployed | Once, as a test, on one Ubuntu 24.04 host: server and client on the same machine, one demo repository, two users from Dex, one device, seven events from two test edits and a checkpoint |
+| Partly built | Server-side redaction is a list of literal token prefixes. Company sign-in works by configuration (`[[oidc]]`) and has never been used with a company provider. Teams are created by hand; they cannot come from IdP groups |
+| Not built or not done | Company OIDC provider (none chosen). TLS deployed on a network address. Production hosting, server backups and a restore drill, monitoring, an upgrade procedure. Retention and deletion on the server (nothing synced is ever deleted). Audit of console reads. Off-host audit shipping and admin MFA policy. Proxy support on the laptop. A separate migration owner role. Real GitHub login (never exercised). Push latency with a local database (4.8 s p95 through a tunnelled database against a 500 ms target). The two Linux-only tests run on a Linux host. Not exercised on the host: the hourly 403 re-probe with normal timers, the browser-open path of `engram login`, the "list truncated" label in a browser, `systemd-analyze verify` on the units. The test sign-in is weak: both Dex users have a 6-character password equal to the host's root password, and Dex has no rate limiting in that setup. Cleanup left to the owner: `/tmp/engram-deploy` on the Mac (host credentials), the host's `/tmp/engram-rehearsal-*` copies and `/root/engram-central-20261027-1113/`. Any use by a developer, a team or an organisation |
+| Not started | Analytics, GitLab, JetBrains (phase 5 row), phases 2 and 4 |
 
 ---
 
@@ -741,6 +798,44 @@ Code or Cursor install. Mitigated by nothing load-bearing depending on them — 
 cannot find its product reports `unavailable` with a reason — but "works with any agent" is not
 yet a fact.
 
+*Added 2026-10-28, with the centralized tier (§10).* None of these is mitigated to zero.
+
+**Privacy and oversight.** A `client` install copies prompt text, paths, agent and model names and
+restore events to a server where teammates in the same team, and every admin, can read them.
+The defaults favour sharing: prompt text is sent unless excluded; excluding it does not remove
+paths, agent names or model names; redaction is a list of literal token prefixes, not detection;
+nothing synced is deleted; the audit log does not record console reads. The original risk list
+protected the developer ("your tool copied my AWS keys into git objects"); this one concerns the
+developer being observed. Nothing in the software or the documents provides an employee notice,
+and whether employee-monitoring rules apply in a given setting is unknown. Mitigation: sync is
+off until a repository is opted in; a committed `engram.toml` can only restrict it; `local` mode
+sends nothing.
+
+**Differentiation may erode on the local side.** The recovery pitch depends on a developer
+trusting the tool with their working tree. A tool that can also report their prompts to a
+manager may be avoided or worked around. Unmeasured; an assumption, not an observation.
+
+**The value of the tier is unproven, and it was built before the bet was tested.** No developer,
+team or organisation is on record asking for it; the evidence for it is that it is carefully
+built and reviewed, not that anyone needs it. If step 7 shows restore is rarely needed, or
+intents do not match what agents did, the team timeline shows a team data that is not useful, at
+the cost of a server and a privacy surface. It also raised maintenance: 12 crates, a second
+database, an HTTP and TLS stack on both sides, and 215 crates in `engram-server`'s dependency
+tree.
+
+**Server security surface.** A network-facing service holds every opted-in user's prompts and
+paths. Its host and its admin are trusted (accepted risk A-3 in the build's threat model; the
+audit log's immutability rests on database triggers that the table owner can drop). Four low
+findings from the security reviews are still open, and the real GitHub login, TLS on a network
+address and production hosting are untested. A security review of the server was necessary and
+found real defects before release (CASE-STUDIES 8 to 13); it does not make the surface small.
+The test deployment's own sign-in is weak: both Dex users have a 6-character password equal to
+the host's root password, Dex keeps its keys in memory and has no rate limiting in that setup, and
+that password appeared once in a remote command's argument list. The deployment's credentials and
+scratch copies (`/tmp/engram-deploy` on the Mac, `/tmp/engram-rehearsal-*` and
+`/root/engram-central-20261027-1113/` on the host) are still to be cleaned up by the owner. An
+admin MFA policy and a separate migration owner role are not built.
+
 ---
 
 ## 8. Open questions
@@ -790,8 +885,16 @@ yet a fact.
   rejected rather than deferred — see §4.3 and the Repowise entry in §2. **Superseded in part:**
   an architecture map was built, over import edges and Engram's own edit history (§4.9). A call
   graph, test impact and type resolution stay rejected.
-- Whether intent should be a first-class object pushed to the remote (team visibility) or stay
-  local-only (privacy, simplicity)
+- ~~Whether intent should be a first-class object pushed to the remote (team visibility) or stay
+  local-only (privacy, simplicity)~~ **Answered (2026-10-28), as an option rather than either/or.**
+  Intents are pushed, with a narrow metadata-only subset, only for repositories opted in per
+  clone, only from `client` installs, and a committed `engram.toml` can forbid it or exclude
+  prompt text. Prompt text is included by default, which is the privacy-leaning half of the
+  question answered towards sharing. Still open, and the owner's: whether the default should be
+  `exclude`, who may see prompt text (same team, admins only, or own only), whether console reads
+  should be audited, and how long the server keeps anything.
+- Is Engram's headline recovery or team oversight? **Added 2026-10-28; open, for the project
+  owner.** Both are built. The documents present recovery first because it is what is tested.
 - Multi-repo / monorepo boundaries for blast radius
 - How to attribute intent when a human edits on top of an agent session mid-burst
 - Whether per-test coverage can be obtained cheaply enough across ecosystems to make test
@@ -812,6 +915,27 @@ built so far, and every additional surface built before it is settled makes the 
 more expensive to act on. A web UI and three tiers of blast radius exist; a week of daily use
 does not. *Since:* so do the Architecture, Code Health and Knowledge Graph views (§4.9). Step 7 is
 still not done.
+
+*Since (2026-10-28):* so does the centralized tier (§10): a server, a database, an identity
+integration, an installer, and 53 commits. The sentence above, that every surface built before
+the bet is settled makes the answer more expensive to act on, applies to it more than to the
+earlier ones. The next step is still step 7. The tier is deployed for test only and should not
+be rolled out to a team first.
+
+**Count in the week, in addition to what the README lists:** how many intents came from a live
+adapter or MCP and how many sessions had none; whether any restore was needed that `/rewind` or
+`git` could not have done; whether capture was noticeable; whether anything was captured that
+should have been refused. A proposed rule (an assumption, not a decision): if a week of heavy
+agent use has no restore and no case where Engram beat git or the agent's own checkpoint, the
+recovery thesis is unproven and the tier should not be rolled out.
+
+**Before any rollout of the tier,** in this order of dependence: a pilot of a few developers in
+`client` mode, one real repository each, with the prompt policy decided first; real company
+sign-in and real GitHub sign-in; TLS on a real host name; push latency against a local
+database; the two Linux-only tests run on Linux; the open low findings closed or accepted
+(README Known gaps); server retention, deletion, backup and a restore drill; a decision on
+auditing console reads and on who may see prompt text; a written notice to the people observed,
+and whatever legal or policy review the organisation needs, which these documents cannot supply.
 
 Known gaps that should be closed on the way, each stated in DESIGN-PHASE1 rather than hidden:
 `worktree_cache` is declared and never written, so the stat cache dies with the daemon;
@@ -840,7 +964,9 @@ changes the bets above.
 - **What leaves a laptop is metadata only.** Intents with their prompt text (secret-shaped tokens
   redacted, or withheld per repository), paths, timings, snapshot, restore and undo events, and
   hotspot summaries. Never file contents, diffs or snapshot objects (README, "What is synced and
-  what never is").
+  what never is"). "Metadata" is not "harmless": the default includes prompt text, withholding
+  prompts keeps paths, agent and model names, teammates in a team read each other's prompts, and
+  nothing is deleted on the server.
 - **New third-party code, by binary.** `engramd` gained `ureq` with rustls (ring) for a blocking
   HTTPS client on its sync thread, plus `nix` and `signal-hook`. The `engram` CLI gained only
   `nix`. `engram-server` uses tokio, axum, hyper-util, rustls, tokio-postgres with deadpool,
@@ -848,3 +974,8 @@ changes the bets above.
   hand-written.
 - **The open bet is the same.** The tier makes the team timeline possible; it does not show that
   restore is the painkiller. Step 7, a week of real use, is still not done.
+- **The tier is a second purpose (2026-10-28).** Recovery serves the developer whose work was
+  changed; the tier serves someone else, and is closer to oversight than to recovery. It adds no
+  recovery feature. The one data link is that restore events with a file-level blast-radius
+  summary are synced, so a team can see that someone restored and what it stranded. See the note
+  under §2 on the "vitamin, not a painkiller" warning, and the open questions in §8.

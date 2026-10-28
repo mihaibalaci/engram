@@ -6,10 +6,10 @@ kept: renders drift from their sources.
 
 | Source | Shows | Embedded in |
 |---|---|---|
-| [`architecture.mmd`](architecture.mmd) | crates, process roles and external surfaces | README, Layout · DESIGN-PHASE1 §12 |
+| [`architecture.mmd`](architecture.mmd) | all twelve crates, process roles, external surfaces, and the optional server tier with the one boundary crossing, labelled metadata only | README, Layout · DESIGN-PHASE1 §12 |
 | [`snapshot-restore-lifecycle.mmd`](snapshot-restore-lifecycle.mmd) | capture through restore and undo | DESIGN §4.2 · DESIGN-PHASE1 §6 |
 | [`blast-radius-tiers.mmd`](blast-radius-tiers.mmd) | the three blast-radius tiers | DESIGN §4.3 · DESIGN-PHASE1 §6 |
-| [`schema-er.mmd`](schema-er.mmd) | the index schema at version 5 | DESIGN-PHASE1 §3 |
+| [`schema-er.mmd`](schema-er.mmd) | the index schema at version 6, including the four sync tables | DESIGN-PHASE1 §3 |
 | [`restore-decision.mmd`](restore-decision.mmd) | which restore to run | USER-GUIDE §5 · DESIGN-PHASE1 §13 |
 | [`codemap-views.mmd`](codemap-views.mmd) | where every number in the three views comes from | not embedded |
 | [`undo-redo-sequence.mmd`](undo-redo-sequence.mmd) | restore, undo and redo, and the paths each touches | USER-GUIDE §6 |
@@ -22,6 +22,7 @@ kept: renders drift from their sources.
 | [`retention-gc.mmd`](retention-gc.mmd) | what one GC pass keeps and drops | USER-GUIDE §14 |
 | [`graph-zoom-levels.mmd`](graph-zoom-levels.mmd) | Knowledge Graph levels and canvas zoom | USER-GUIDE §10 |
 | [`deploy-incident-timeline.mmd`](deploy-incident-timeline.mmd) | case study 7 as a timeline | CASE-STUDIES 7 |
+| [`install-modes.mmd`](install-modes.mmd) | the three install modes (`local`, `client`, `server`) and what crosses the machine boundary | README, Install modes |
 | [`central-tier.mmd`](central-tier.mmd) | the centralized tier: the laptop's outbox and sync thread, `engram-server`, Postgres, the identity providers, browsers, and the trust boundaries | README, The centralized tier · DESIGN-PHASE1 §13c |
 
 Every diagram draws what the code on `main` does. The review fixes redrew

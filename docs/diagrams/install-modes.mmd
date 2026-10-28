@@ -1,0 +1,34 @@
+---
+title: Engram — the three install modes and what crosses the machine boundary
+---
+graph LR
+    subgraph local["mode local (the default; the original product)"]
+        L_BIN["engram + engramd"]
+        L_IDX[("SQLite index<br/>refs/engram/*")]
+        L_UI["loopback web UI"]
+        L_BIN --- L_IDX
+        L_BIN --- L_UI
+    end
+
+    subgraph client["mode client = local + sync (laptop)"]
+        C_BIN["engram + engramd<br/>unchanged capture, restore, undo"]
+        C_OUT[("sync_outbox<br/>written only for repositories<br/>opted in with engram sync enable")]
+        C_SYNC["sync thread<br/>after engram login (device token)"]
+        C_BIN --> C_OUT
+        C_OUT --> C_SYNC
+    end
+
+    subgraph server["mode server = engram-server (one Linux host per team)"]
+        S_BIN["engram-server<br/>systemd service"]
+        S_PG[("PostgreSQL 16")]
+        S_UI["team UI and management console<br/>admin / member / viewer"]
+        S_IDP["sign-in: company OIDC and/or GitHub<br/>(test deployment: Dex, local users)"]
+        S_BIN --- S_PG
+        S_BIN --- S_UI
+        S_BIN --- S_IDP
+    end
+
+    NOTHING(["nothing leaves the machine"])
+    local --- NOTHING
+    C_SYNC ==>|"METADATA ONLY, HTTPS<br/>prompt text (unless excluded),<br/>relative paths, timings,<br/>restore events<br/>NEVER file contents,<br/>diffs or snapshot objects"| S_BIN
+    S_BIN -.->|"acks and retry hints only"| C_SYNC

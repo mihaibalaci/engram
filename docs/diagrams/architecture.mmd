@@ -2,11 +2,12 @@
 title: Engram — crates, process roles and external surfaces
 ---
 graph TD
-    subgraph roles["process roles"]
+    subgraph roles["process roles on a laptop"]
         CLIBIN["engram CLI<br/>thin JSON-RPC client"]
         MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
         DAEMON["engramd<br/>single writer"]
         VIEWS["engramd::views<br/>composition, on demand, derivation ledger"]
+        SYNCT["sync thread (client mode only)<br/>reads the outbox, builds the payload at push time"]
     end
 
     subgraph crates["library crates"]
@@ -17,13 +18,21 @@ graph TD
         WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
         INTENT["engram-intent<br/>MCP tools, approval, attribution"]
         RPC["engram-rpc<br/>wire types, UDS transport"]
+        WIRE["engram-wire<br/>sync wire types: metadata only,<br/>limits, the shared validator"]
+        SYNCC["engram-sync<br/>HTTPS transport (ureq + rustls),<br/>device login, backoff; linked only by engramd"]
     end
 
-    subgraph surfaces["external surfaces"]
+    subgraph surfaces["external surfaces on a laptop"]
         WT["working tree<br/>files only, never HEAD/index/stash"]
         ODB["git object store<br/>refs/engram/*"]
-        DB["SQLite (WAL)<br/>index + journal"]
+        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v6)"]
         UI["web UI<br/>127.0.0.1 only, token-authenticated"]
+    end
+
+    subgraph central["OPTIONAL server tier (install mode server; one per team, not on the laptop)"]
+        SERVER["engram-server<br/>tokio + axum; OIDC and GitHub sign-in,<br/>team UI, management console, audit log;<br/>links engram-core and engram-wire only"]
+        PG[("PostgreSQL 16<br/>users, devices, events, audit_log")]
+        SERVER --> PG
     end
 
     CLIBIN --> CORE
@@ -42,6 +51,9 @@ graph TD
     DAEMON --> INTENT
     DAEMON --> RPC
     DAEMON --> VIEWS
+    DAEMON --> WIRE
+    DAEMON --> SYNCC
+    DAEMON --> SYNCT
 
     VIEWS --> GRAPH
     VIEWS --> STORE
@@ -55,9 +67,16 @@ graph TD
     WATCH --> GIT
     INTENT --> CORE
     RPC --> CORE
+    WIRE --> CORE
+    SYNCC --> WIRE
+    SERVER --> WIRE
+    SERVER --> CORE
 
     GIT --> ODB
     GIT --> WT
     WATCH --> WT
     STORE --> DB
     DAEMON --> UI
+    DB -->|"pending outbox rows"| SYNCT
+    SYNCT ==>|"HTTPS push, METADATA ONLY: prompt text (unless excluded), repository-relative paths,<br/>timings, restore events. No file contents, no diffs, no snapshot objects.<br/>Opt-in per repository."| SERVER
+    SERVER -.->|"acks and retry hints only;<br/>no route reaches a working tree"| SYNCT

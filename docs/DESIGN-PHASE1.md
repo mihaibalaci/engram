@@ -4,6 +4,11 @@
 **Status:** Draft for review. Steps 1–6 of §17 are built; step 7 is not. Later sections append
 corrections rather than rewriting earlier text — the running log of what was believed and then
 corrected is the point.
+**Reassessed 2026-10-28:** the optional centralized tier (§13c, decisions #28 to #42) added a second
+purpose, team visibility, beside recovery. See
+[Recorded decision: purpose reassessment](#recorded-decision-purpose-reassessment-2026-10-28).
+Statements below that say sync, a server or a remote do not exist are marked superseded where
+they occur.
 **Parent:** [`DESIGN.md`](../DESIGN.md) — problem framing, prior art, phasing
 **Diagrams:** [`diagrams/`](diagrams) — mermaid sources for the four embedded below
 **Scope:** ~~the phase 1 slice only — daemon, storage, snapshot/restore, burst detection, MCP, CLI.
@@ -35,6 +40,9 @@ the state of their git repository, nothing else about it matters.
 
 **Non-goals for phase 1.** Symbol graphs, test impact, any UI, GitHub, team sync, Windows,
 JetBrains, and anything that pushes to a remote.
+*Superseded in part (2026-10-28):* "team sync" and "anything that pushes to a remote" were later
+built as the optional centralized tier (§13c). `local` mode, the default, still pushes nothing.
+A web UI, symbol-level import narrowing and the three views were also built (§13a, §13b).
 
 ---
 
@@ -216,7 +224,7 @@ makes unchanged files free "forever"; across a restart that is currently false. 
 rather than in a backlog, because a schema table with no writer is exactly the kind of thing a
 reader would otherwise assume works.
 
-#### Entity relationships at version 5
+#### Entity relationships at version 6
 
 Source: [`diagrams/schema-er.mmd`](diagrams/schema-er.mmd). `intent.before_snapshot_id` carries no
 foreign key on purpose — §8 explains why retention has to protect it by rule instead.
@@ -224,6 +232,9 @@ foreign key on purpose — §8 explains why retention has to protect it by rule 
 This heading said "at version 4" until migration 0005. The diagram was updated in place: what
 changed from version 4 is `file_import_scan.scanner`, `file_import_scan.derived_seq`, and the
 `derive_seq` key in `meta`.
+*Updated 2026-10-28:* the heading now says version 6. The diagram gained `sync_config`, `sync_repo`,
+`sync_outbox` and `sync_view_summary`, `repo.watch_error` and the restore columns `op`, `scope` and
+`intent_id` from migration 0006 (§13c).
 
 *Correction:* checked column by column against `schema/0001_init.sql` later, five attribute names
 in the diagram were not the columns' names, and they were renamed in place: `intent.attribution`
@@ -244,6 +255,9 @@ erDiagram
     repo ||--o{ agent_notice : "repo_id"
     repo ||--o{ file_import : "repo_id"
     repo ||--o{ file_import_scan : "repo_id"
+    repo ||--o| sync_repo : "repo_id"
+    repo ||--o{ sync_outbox : "repo_id"
+    repo ||--o{ sync_view_summary : "repo_id"
 
     intent ||--o{ burst : "intent_id"
     intent }o--o| snapshot : "before_snapshot_id (no FK)"
@@ -266,6 +280,7 @@ erDiagram
         TEXT common_dir
         TEXT policy_json
         TEXT policy_hash
+        TEXT watch_error "migration 0006"
     }
     intent {
         TEXT id PK
@@ -321,6 +336,9 @@ erDiagram
         TEXT undoes_restore_id FK "what makes redo possible"
         TEXT state
         TEXT requested_by "cli, extension, mcp, hook"
+        TEXT op "migration 0006: restore, undo, redo"
+        TEXT scope "migration 0006: before_intent, intent, snapshot, paths"
+        TEXT intent_id "migration 0006"
     }
     restore_op {
         TEXT restore_id PK, FK
@@ -372,6 +390,36 @@ erDiagram
         INTEGER edges
         INTEGER scanner "SCANNER_VERSION that derived the row; 0 = before 0005"
         INTEGER derived_seq "pass order, from meta.derive_seq"
+    }
+    sync_config {
+        INTEGER id PK "singleton row"
+        TEXT mode "local or client; no row means local"
+        TEXT server_url
+        TEXT identity "display only"
+        TEXT token_state "none, ok, rejected"
+        TEXT last_error_class "transient, misconfigured, device_rejected"
+    }
+    sync_repo {
+        TEXT repo_id PK, FK
+        INTEGER enabled "opt-in per repository; default off"
+        TEXT prompts "include (the default) or exclude"
+        INTEGER enabled_at "older events are never pushed"
+        TEXT server_state "ok, disabled, forbidden"
+        INTEGER gap_count
+    }
+    sync_outbox {
+        INTEGER seq PK
+        TEXT repo_id FK
+        TEXT kind "intent, burst, snapshot, restore, view_summary"
+        TEXT subject_id "ULID of the local row; payload built at push time"
+        TEXT state "pending or dead"
+        INTEGER touch "bumped when a later change folds in"
+    }
+    sync_view_summary {
+        TEXT id PK
+        TEXT repo_id FK
+        INTEGER computed_at
+        TEXT payload_json "hotspot summary, redacted at push"
     }
 ```
 
@@ -1291,6 +1339,11 @@ no filesystem access. The rest of the views work went into existing crates: `eng
 `history.rs`, a bounded first-parent revwalk; `engram-store` gained `churn.rs`, the co-change pair
 query and `queries::latest_snapshot`; and `engramd::views` composes them. No crate was added, and
 the crate count is still nine.
+*Superseded (2026-10-28):* the centralized tier added three: `engram-wire`, `engram-sync` and
+`engram-server` (§13c). The workspace has twelve crates. `engram-wire` depends on `engram-core`
+only; `engram-sync` on `engram-wire` only; `engramd` links both; `engram-server` links
+`engram-core` and `engram-wire` only, and `engram-cli` still links `engram-core`, `engram-intent`
+and `engram-rpc` only.
 
 The session adapters live in `engramd::adapters`, not `engram-intent` as this list implies:
 reading Cursor's state needs a SQLite driver and `engram-intent` is deliberately
@@ -1304,11 +1357,12 @@ work: the `engram-graph`, `engram-git` and `engram-store` labels name what each 
 
 ```mermaid
 graph TD
-    subgraph roles["process roles"]
+    subgraph roles["process roles on a laptop"]
         CLIBIN["engram CLI<br/>thin JSON-RPC client"]
         MCPBIN["engram mcp<br/>stdio MCP server,<br/>also a thin client"]
         DAEMON["engramd<br/>single writer"]
         VIEWS["engramd::views<br/>composition, on demand, derivation ledger"]
+        SYNCT["sync thread (client mode only)<br/>reads the outbox, builds the payload at push time"]
     end
 
     subgraph crates["library crates"]
@@ -1319,13 +1373,21 @@ graph TD
         WATCH["engram-watch<br/>notify, gitignore, BurstMachine"]
         INTENT["engram-intent<br/>MCP tools, approval, attribution"]
         RPC["engram-rpc<br/>wire types, UDS transport"]
+        WIRE["engram-wire<br/>sync wire types: metadata only,<br/>limits, the shared validator"]
+        SYNCC["engram-sync<br/>HTTPS transport (ureq + rustls),<br/>device login, backoff; linked only by engramd"]
     end
 
-    subgraph surfaces["external surfaces"]
+    subgraph surfaces["external surfaces on a laptop"]
         WT["working tree<br/>files only, never HEAD/index/stash"]
         ODB["git object store<br/>refs/engram/*"]
-        DB["SQLite (WAL)<br/>index + journal"]
+        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v6)"]
         UI["web UI<br/>127.0.0.1 only, token-authenticated"]
+    end
+
+    subgraph central["OPTIONAL server tier (install mode server; one per team, not on the laptop)"]
+        SERVER["engram-server<br/>tokio + axum; OIDC and GitHub sign-in,<br/>team UI, management console, audit log;<br/>links engram-core and engram-wire only"]
+        PG[("PostgreSQL 16<br/>users, devices, events, audit_log")]
+        SERVER --> PG
     end
 
     CLIBIN --> CORE
@@ -1344,6 +1406,9 @@ graph TD
     DAEMON --> INTENT
     DAEMON --> RPC
     DAEMON --> VIEWS
+    DAEMON --> WIRE
+    DAEMON --> SYNCC
+    DAEMON --> SYNCT
 
     VIEWS --> GRAPH
     VIEWS --> STORE
@@ -1357,12 +1422,19 @@ graph TD
     WATCH --> GIT
     INTENT --> CORE
     RPC --> CORE
+    WIRE --> CORE
+    SYNCC --> WIRE
+    SERVER --> WIRE
+    SERVER --> CORE
 
     GIT --> ODB
     GIT --> WT
     WATCH --> WT
     STORE --> DB
     DAEMON --> UI
+    DB -->|"pending outbox rows"| SYNCT
+    SYNCT ==>|"HTTPS push, METADATA ONLY: prompt text (unless excluded), repository-relative paths,<br/>timings, restore events. No file contents, no diffs, no snapshot objects.<br/>Opt-in per repository."| SERVER
+    SERVER -.->|"acks and retry hints only;<br/>no route reaches a working tree"| SYNCT
 ```
 
 Two edges in there look wrong and are not. **`engram-store` depends on `engram-git`** because the
@@ -1739,6 +1811,9 @@ npm, and no external requests. The surface is a list, a detail pane and a confir
 no graph to render, because blast radius is phase 3 — and a release staying at two binaries with
 nothing else to install is worth more than a component library. The npm supply chain is also a real
 consideration for a tool whose pitch is that code never leaves the laptop.
+*Since (2026-10-28):* the pitch is still true of code, diffs and snapshot objects in every mode.
+In `client` mode prompt text and paths do leave the laptop (§13c), so "nothing leaves the laptop"
+is true only of `local` mode.
 
 Revisit when the VS Code webview arrives and the surface genuinely grows. The decision is cheap to
 reverse: the HTTP API is the contract, and the page is replaceable without touching it.
@@ -2407,6 +2482,16 @@ users who share a team with them; a user in no team sees only their own; admins 
 constructs (#33). Console mutations write their audit row in the same transaction as the change;
 `UPDATE`, `DELETE` and `TRUNCATE` on `audit_log` fail through triggers (#35).
 
+*Added 2026-10-28, from re-reading the code against these paragraphs.* The visibility rule covers
+the full intent body, so a teammate in the same team reads the prompt text (`db/read.rs`,
+`intent_detail`), not only the admins. The audit actions are the ones in `db/audit.rs`: server
+start, login and logout, bootstrap admin, device approve, deny, revoke, lockout and token
+rejection, user approve, role, disable and enable, team and member changes, and repository enable
+and disable. The console routes that list activity, one user's activity and users have no audit
+action, so reads by an admin are not recorded. Nothing synced is deleted by any server code path:
+the `DELETE`s that exist touch login flows, sessions, device codes, rejection counters, teams and
+team members.
+
 ### Installer
 
 `engram install --mode local|client` plans a list of actions, prints it with `--dry-run`, and
@@ -2428,12 +2513,105 @@ the installer in client mode. The server load test over 1 000 000 events (databa
 through an SSH tunnel) answered the timeline at p95 42 ms, and a 200-event push at p95 4.8 s,
 which misses its 500 ms target there and is still to be measured with a local database. Release
 capture timing before and after is in README, "The centralized tier".
+*Added 2026-10-28:* the full run on `c787f5e` is 1 138 passed, 0 failed, 82 ignored (76 of the
+ignored are in `engram-server`: 75 need a real Postgres, plus the load test).
 
 ### What was not verified
 
 The Linux-only tests (other-uid socket rejection, the installer's root config rewrite), the
 systemd units on a real host, the real GitHub login, TLS mode on a network address, and push
 latency with a local database. README lists the open gaps of the tier.
+
+### Recorded decision: purpose reassessment (2026-10-28)
+
+**Context.** Between 2026-10-26 and 2026-10-28 the optional centralized tier was built (53 commits
+after `3a3ca44`, to `c787f5e`) and deployed once to a test host. The documents were then
+re-read for purpose. Statements such as "Engram is local-only today", "nothing syncs it" and
+"phase 5 not started" had become false or half false, and several sentences presented the
+whole repository as supporting recovery, which the tier does not. The `.agents` working folder
+that holds the full analysis is not committed, so its substance is recorded here.
+
+**Finding 1: there are two purposes, and they share the capture pipeline only.**
+
+- *Recovery* (`local` mode) serves the developer whose agent changed the files. Success is a
+  restore that works. The data stays on their machine. This is the original thesis: the painkiller
+  is restore, not the map.
+- *Team visibility* (`client` and `server` modes) serves a teammate or an admin, who is not the
+  person whose work is recorded. Success is that someone else can see it. The data (prompt
+  text, paths, timings, restore events) is copied to a server. This is oversight.
+- The tier adds no recovery feature. Restore, undo and capture are unchanged and the server has
+  no route that reaches a worktree. The one data link is that restore events with a file-level
+  blast-radius summary are synced, so a team can see that someone restored and what it stranded.
+- The tier is closer to governance than to recovery. A product that lets a manager read each
+  engineer's prompts and see their file activity is a different category from a tool that lets an
+  engineer undo an agent's mistake.
+
+**Finding 2: the tier does not test the thesis, and it was built before the thesis was tested.**
+It is a fourth surface built before step 7 (after the web UI, the three views and blast
+radius). The warning in `DESIGN.md` §9 that every surface built first makes the answer more
+expensive to act on applies to it more than to the others: it adds a service, a database, an
+identity integration, an installer and 53 commits. Maintenance went up: twelve crates, a second
+database, an HTTP and TLS stack on both sides, 215 crates in `engram-server`'s tree.
+
+**Finding 3: the evidence is for the software, not for the need.**
+
+| Level | What the record supports | What it does not |
+|---|---|---|
+| Built and tested | Local product, steps 1 to 6; 1 137 passed, 0 failed, 80 ignored at `c667c91` and 1 138, 0, 82 at `c787f5e`; 73 Postgres tests; an authorization matrix of 43 routes by 11 principals; 22 laptop sync tests; 129 browser assertions against a mock provider; design review round 3 approved; four per-phase reviews and the whole-branch security review approved with 4 low findings and 1 info open; capture timing within +5 % in all 12 medians | Capture cost of the work alone (the 5 % includes a fixed 1.2 s debounce; closest median +4.2 %, about 58 ms against about 177 ms of work; the daemon-side metric was never extracted) |
+| Verified on a real host | One Ubuntu 24.04 host, server and client on the same machine, one demo repository, two Dex users, one device; seven events from two test edits and a checkpoint reached Postgres and the console; a data-only `pg_dump` contained no text from the test file | Real GitHub login (skipped twice), a company provider, TLS on a network address, the two Linux-only tests, push latency with a local database (4 775 ms p95 through a tunnel against 500 ms), intent, restore, undo and redo events, console actions on the host, the launchd agent and systemd user unit |
+| Used for real work | Nothing. Step 7 is not done. The repositories used on the host are test repositories | Everything about whether anyone needs it |
+
+The session adapters for Claude Code and Cursor have run only against fixtures, and intent
+grouping, the main differentiator, depends on them or on an agent calling the MCP tools. A team
+timeline of bursts with no intents has no prompt text to show. No developer or team is on record
+asking for the tier; the request came from the project owner. That demand exists is an
+assumption.
+
+**Finding 4: obligations the tier adds that the earlier text states too softly or not at all.**
+
+1. The prompt default is `include` (`prompts TEXT NOT NULL DEFAULT 'include'` in
+   `schema/0006_sync.sql`). Decision #2's "Prompt bodies redacted by default" and the open
+   question in §15 read as if the privacy-preserving default had been chosen; it was decided
+   otherwise with the user (OQ-2), and the notes under the decisions table say so.
+2. Excluding prompts does not exclude paths, agent names or model names. Only titles, bodies and
+   checkpoint labels are withheld.
+3. Redaction is a list of literal token prefixes (14 capture patterns plus `engd_` and
+   `postgresql://`), not detection. It does not cover generic passwords, JWTs, other connection
+   strings, customer data or code pasted into a prompt, and it over-redacts words that start with a
+   prefix.
+4. Visibility is wider than admins: teammates in the same team read the full prompt text.
+5. Admin reads are not audited; the log records who changed things and who logged in.
+6. Nothing synced is ever deleted; there is no retention and no per-user or per-repository purge.
+7. Nothing in the software tells the people being observed. If an install is mandated by an
+   employer, the opt-in is the employer's decision.
+8. A committed `engram.toml` can only restrict sync, and the line-based reader can miss a root
+   `sync = {...}` after a multi-line value (SEC-F4, open).
+
+**Decision recorded: the documents are corrected, and the positioning is left open.**
+
+- README, `DESIGN.md` and the user guide now state both purposes, say the tier supports
+  oversight and not recovery, and say what is proven and what is not.
+- *Positioning (open, for the project owner):* is Engram a recovery tool with an optional team
+  view, or a team oversight tool with local recovery? Position A keeps "the painkiller is restore"
+  as the headline and needs step 7. Position B makes the tier the headline and needs step 7, a
+  pilot, a demand signal the record lacks, and employee notice, retention, deletion, read-audit
+  and legal review first. The documents present recovery first only because that is what is
+  tested. They do not choose.
+- *Also open:* whether the prompt default should be `exclude`; who may see prompt text (same
+  team, admins only, own only); whether console reads are audited; server retention and
+  deletion; and whether employees are told before the console is enabled for them.
+- *Next step is unchanged:* step 7, a week of real use. Proposed, as an assumption and not a
+  decision: if a week of heavy agent use shows no restore and no case where Engram beat git or the
+  agent's own checkpoint, do not roll the tier out.
+- *Before any rollout of the tier:* a pilot team in `client` mode with the prompt policy decided
+  first; real company sign-in and GitHub sign-in; TLS on a real host name; push latency against a
+  local database; the Linux-only tests run on Linux; the open low findings closed or accepted
+  (SEC-F1 to SEC-F4, M-10, SYNC-9 to SYNC-11, UI-7 to UI-9, R-3); server retention, deletion and a
+  backup and restore drill; a read-audit and visibility decision; a written employee notice; and
+  the legal and policy review that these documents cannot supply.
+
+**Not decided here, and not claimed:** compliance with any employee-monitoring, privacy or works
+council rule; that any team wants the tier; that the sync adds under 5 % to the capture work.
 
 ## 14. Recorded decisions
 
@@ -2495,7 +2673,9 @@ sink, so the table is the seam. The server is PostgreSQL, as the rationale of #2
 bodies are not "redacted by default" in the sense #2 wrote: they are synced with secret-shaped
 tokens redacted, and a repository can exclude prompt text entirely (`engram sync prompts exclude`,
 or `[sync] prompts = "exclude"` in a committed `engram.toml`). That was decided with the user for
-this work (OQ-2).
+this work (OQ-2). *Added 2026-10-28:* the stored default is `include`, so a repository that is
+opted in with no other flag sends prompt text; and excluding prompts withholds only titles,
+bodies and checkpoint labels, not paths, agent names or model names.
 
 ---
 
@@ -2515,6 +2695,13 @@ from outside an agent host.
 that way: ULID identity, a narrow publishable subset, bodies redacted by default. Publishing is
 decision #2's sink, opt-in per repo. Prompt text is the most privacy-sensitive data this tool
 holds and the default has to reflect that.
+
+*Superseded (2026-10-28), answered by the centralized tier (§13c).* Intent is pushed, opt-in per
+repository, from `client` installs. "Local-only in phase 1" was true then and is true of `local`
+mode now. "Bodies redacted by default" was not what was built: the default is `include`, with
+secret-shaped tokens redacted, and a repository can exclude prompts. The sentence "the default
+has to reflect that" was not honoured, by a decision made with the user (OQ-2); whether it should
+be changed is open (see the purpose reassessment in §13c).
 
 **Multi-repo / monorepo boundaries** — phase 1 scopes to the git worktree, with linked worktrees
 as sibling rows sharing an object database. Monorepo project boundaries matter for blast radius,
@@ -2561,6 +2748,17 @@ read as closed:
 | A large burst is over the latency budget | None available: cost is one blob plus its tree path per file, and packing needs a pack-index writer gitoxide does not have | **≈1.7 s for 500 files, against a sub-second target** (§13) |
 | The web UI was built before step 7 ran | It is a list with no graph, loopback-only, and the HTTP API is the contract so the page is replaceable | The CodeSee risk is deferred rather than retired — nobody has used the CLI for a week (§13a, §17) |
 | Restore semantics differ between two commands that look alike | `--before` is path-scoped, a bare snapshot restore is whole-worktree, `undo` is path-scoped from `restore_op`; plans are printed and large ones require confirmation | A user who reads one as the other. This cost a real file once (§6) |
+
+Added with the centralized tier and its reassessment (2026-10-28, §13c). None is closed:
+
+| Risk | Mitigation | Residual |
+|---|---|---|
+| Prompt text and paths are readable by teammates and admins, and the developer is the observed party | Sync is off until a repository is opted in; `local` mode sends nothing; `--no-prompts`, `engram sync prompts exclude` and a committed `[sync] prompts = "exclude"` withhold prompt text; a committed `engram.toml` can only restrict | The default is `include`; paths, agent and model names are sent even with prompts excluded; no employee notice exists; employee-monitoring rules in a given setting are unknown |
+| Nothing synced is deleted, and console reads are not audited | None built | No retention, no purge, no read-audit; any deletion request or data-protection duty has nothing to act on |
+| The server is a network-facing store of prompts and paths | Authorization matrix, CSRF and Origin/Host checks, TLS mode, hashed tokens, append-only audit log by trigger, two security reviews | The server host and its admin are trusted (A-3); the audit trigger can be dropped by the table owner; real GitHub login, TLS on a network address and production hosting are untested; SEC-F1 to SEC-F4 and M-10 are open |
+| The tier's value is unproven and it was built before the bet was tested | None; this row is the statement | No developer or team is on record asking for it; if step 7 fails the tier shows a team data that is not useful |
+| Recovery and oversight pull the product in different directions | Recovery code paths are unchanged and the server cannot reach a worktree | Positioning is open; a governance feature may lower developers' willingness to use the local half (an assumption, unmeasured) |
+| Redaction is a list of literal token prefixes | Runs on both ends; both ends use one pattern list | Does not detect code, passwords, JWTs or customer data in a prompt; over-redacts words that start with a prefix |
 
 Added with the views (§13b):
 
@@ -2683,3 +2881,6 @@ Added with the views (§13b):
   which is the cost of building out of order, recorded rather than argued away.
 
   *Correction:* three things are now built ahead of it. The three views (§13b) are the third.
+  *Correction (2026-10-28):* four. The optional centralized tier (§13c) is the fourth. It does not
+  test the restore bet and it adds a server and a privacy surface; the answer to step 7 now has
+  more to unwind if it is negative.
