@@ -281,6 +281,14 @@ fn the_end_budget_defaults_to_60_seconds_and_has_a_floor_of_one() {
     assert_eq!(parse_end_budget(Some("")), Duration::from_secs(60));
 }
 
+#[test]
+fn the_heartbeat_defaults_to_30_seconds_and_has_a_floor_of_one() {
+    assert_eq!(parse_heartbeat(None), Duration::from_secs(30));
+    assert_eq!(parse_heartbeat(Some("1")), Duration::from_secs(1));
+    assert_eq!(parse_heartbeat(Some("0")), Duration::from_secs(1));
+    assert_eq!(parse_heartbeat(Some("often")), Duration::from_secs(30));
+}
+
 // ---- the signal state machine ---------------------------------------------------------------------
 
 /// Hooks that count, and the numbers of the signals they were called with.

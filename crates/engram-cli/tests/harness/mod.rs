@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+pub mod claude;
 pub mod runs;
 pub mod stub_daemon;
 pub mod stub_server;
@@ -445,7 +446,7 @@ pub struct Spawned {
 }
 
 impl Spawned {
-    fn start(mut cmd: Command) -> Self {
+    pub fn start(mut cmd: Command) -> Self {
         use std::io::Read;
         use std::process::Stdio;
         let mut child = cmd

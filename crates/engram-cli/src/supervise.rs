@@ -63,7 +63,8 @@ const ARGS_BYTES: usize = 4096;
 const END_BUDGET_DEFAULT: Duration = Duration::from_secs(60);
 /// The longest a single `RunEnd` attempt waits for the daemon (the default is 300 s).
 const END_ATTEMPT: Duration = Duration::from_secs(30);
-/// How often a running supervisor tells the daemon it is alive.
+/// How often a running supervisor tells the daemon it is alive, unless
+/// `ENGRAM_RUN_HEARTBEAT_SECS` says otherwise.
 const HEARTBEAT: Duration = Duration::from_secs(30);
 
 /// Exit status when `engram run` could not supervise and did not run the command.
@@ -681,14 +682,25 @@ fn attempt_end(
 
 // ---- heartbeat --------------------------------------------------------------------------------------------
 
+/// The heartbeat period: 30 s, or `ENGRAM_RUN_HEARTBEAT_SECS` (a test knob in the style of
+/// `ENGRAM_RUN_END_TIMEOUT_SECS`, minimum 1), so a test that shortens the daemon's stale
+/// threshold can still keep a live supervisor's run alive.
+#[must_use]
+pub fn parse_heartbeat(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(HEARTBEAT, |s| Duration::from_secs(s.max(1)))
+}
+
 /// Tell the daemon every 30 s that the supervisor is alive. Dropping the returned sender stops
 /// the thread at once. It is never joined: a wedged daemon must not hold the exit.
 fn start_heartbeat(run_id: String) -> Option<Sender<()>> {
     let (stop, rx) = mpsc::channel::<()>();
+    let period = parse_heartbeat(std::env::var("ENGRAM_RUN_HEARTBEAT_SECS").ok().as_deref());
     std::thread::Builder::new()
         .name("engram-run-heartbeat".into())
         .spawn(move || {
-            while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(HEARTBEAT) {
+            while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(period) {
                 // `connect_existing`: a heartbeat must never start a daemon the user stopped.
                 if let Ok(Some(mut client)) = Client::connect_existing() {
                     let _ = client.set_read_timeout(Duration::from_secs(10));
