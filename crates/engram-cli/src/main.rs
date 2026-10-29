@@ -18,6 +18,7 @@ mod install;
 mod mcp_backend;
 mod private_fs;
 mod render;
+mod rewind;
 mod supervise;
 
 use clap::{Parser, Subcommand};
@@ -87,6 +88,8 @@ enum Command {
     },
 
     /// Put the working tree back. Never touches HEAD, branches or the index.
+    ///
+    /// See also: `engram rewind`, which goes back to just before one prompt of a session.
     Restore {
         id: String,
         /// Target the state before this intent began, rather than after it.
@@ -160,9 +163,70 @@ enum Command {
         command: Vec<std::ffi::OsString>,
     },
     /// Reverse the last restore. Itself snapshotted first, so undo composes.
+    ///
+    /// See also: `engram rewind`, which goes back to just before one prompt of a session.
     Undo,
     /// Re-apply the restore that the last undo reversed.
+    ///
+    /// See also: `engram rewind`, which goes back to just before one prompt of a session.
     Redo,
+    /// Go back to just before one prompt of an agent session, or just before an `engram run`.
+    ///
+    /// Without an action flag this lists: no `--session` lists the repository's sessions (agent
+    /// sessions and runs), newest first; with `--session` it lists that session's prompts,
+    /// newest first, with the files each changed and the snapshot taken before it. On a terminal
+    /// it asks you to pick a session, a prompt and an action. With `--json`, or when stdin is
+    /// not a terminal, it prints the list and exits 0.
+    ///
+    /// With `--code` the files come back: it is `engram restore --before <prompt>` over the
+    /// files of that prompt and of every later prompt of the same session, so a rewind undoes
+    /// the chosen prompt and everything after it. Files you changed that no prompt recorded are
+    /// left alone. The plan is shown and you are asked to confirm (always, unless `--yes`). The
+    /// state before a prompt is the newest snapshot at or before it, so it is approximate. A
+    /// snapshot of the working tree is taken first and `engram undo` reverses the rewind. A run
+    /// (`--session <run id>`, no `--to`) is rewound exactly as `engram restore --before <run id>`
+    /// does, contested files and all.
+    ///
+    /// `--conversation` and `--both` (a forked copy of a Claude Code transcript) are not
+    /// available in this build: they are refused and nothing is changed. When they are
+    /// available: best effort, validated against synthetic fixtures only, never against a real
+    /// Claude Code install.
+    ///
+    /// Engram restores files and forks a copy of the transcript; it cannot reconstruct the
+    /// model's context, tool state or anything Claude Code keeps outside the transcript.
+    ///
+    /// `--dry-run` prints the plan and changes no file (it takes one snapshot of the working
+    /// tree while planning, as `engram restore --dry-run` does). Prompt and run ids are the full
+    /// ids this command prints. Exit status: 0 done, cancelled, or listed; 1 refused or failed,
+    /// with nothing changed; 2 usage error; 3 reserved for a partial `--both`.
+    ///
+    /// See also: `engram restore --before`, `engram undo`.
+    Rewind {
+        /// The session to list or rewind: an agent session id, or the id of an `engram run`.
+        #[arg(long)]
+        session: Option<String>,
+        /// The prompt to go back to just before (its full id). Not needed for a run.
+        #[arg(long)]
+        to: Option<String>,
+        /// Restore the files.
+        #[arg(long, group = "action")]
+        code: bool,
+        /// Fork the conversation (Claude Code only). Not available in this build.
+        #[arg(long, group = "action")]
+        conversation: bool,
+        /// Fork the conversation and restore the files. Not available in this build.
+        #[arg(long, group = "action")]
+        both: bool,
+        /// Skip the confirmation.
+        #[arg(long, short)]
+        yes: bool,
+        /// Print the plan and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Most rows listed: sessions default 20, at most 100; prompts default 50, at most 200.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
     /// Keep a snapshot regardless of retention.
     Pin { id: String },
     /// Return a snapshot to the retention policy.
@@ -546,6 +610,36 @@ fn main() -> std::process::ExitCode {
             record_args: *record_args,
             quiet: *quiet,
             command: command.clone(),
+        });
+    }
+
+    // `engram rewind` has exit codes of its own (2 for usage, 1 for a refusal).
+    if let Command::Rewind {
+        session,
+        to,
+        code,
+        conversation,
+        both,
+        yes,
+        dry_run,
+        limit,
+    } = &cli.command
+    {
+        let action = match (*code, *conversation, *both) {
+            (true, _, _) => Some(rewind::Action::Code),
+            (_, true, _) => Some(rewind::Action::Conversation),
+            (_, _, true) => Some(rewind::Action::Both),
+            _ => None,
+        };
+        return rewind::run(&rewind::Options {
+            json: cli.json,
+            repo: cli.repo.clone(),
+            session: session.clone(),
+            to: to.clone(),
+            action,
+            yes: *yes,
+            dry_run: *dry_run,
+            limit: *limit,
         });
     }
 
@@ -1338,7 +1432,11 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                 }
             }
         }
-        Command::Stop | Command::Mcp | Command::Install { .. } | Command::Run { .. } => {
+        Command::Stop
+        | Command::Mcp
+        | Command::Install { .. }
+        | Command::Run { .. }
+        | Command::Rewind { .. } => {
             unreachable!("handled before connecting")
         }
     }
