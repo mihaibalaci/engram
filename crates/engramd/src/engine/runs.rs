@@ -225,7 +225,7 @@ mod scan_hook {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
     use std::sync::{Arc, Mutex};
@@ -266,9 +266,18 @@ mod tests {
     /// A registered repository with no watch thread, so every write is driven by hand and
     /// nothing races the assertions. Also what makes "no watcher event" literally true.
     fn fx(client: bool, opted_in: bool) -> Fx {
-        let dir = git_repo();
+        fx_in(
+            git_repo(),
+            Store::open_in_memory().unwrap(),
+            client,
+            opted_in,
+        )
+    }
+
+    /// [`fx`] over a repository and store the caller built.
+    fn fx_in(dir: tempfile::TempDir, store: Store, client: bool, opted_in: bool) -> Fx {
         let root = dir.path().canonicalize().unwrap();
-        let engine = Engine::new(Store::open_in_memory().unwrap());
+        let engine = Engine::new(store);
         engine.sync_gate.set_client(client);
         let worktree = Worktree::discover(root.to_str().unwrap()).unwrap();
         let git_dir = worktree.git_dir().to_path_buf();
@@ -959,6 +968,270 @@ mod tests {
         assert!(
             code.contains("capture_full"),
             "the tripwire is reading the right half"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The cost spike (design 11.1): the guard for the run overhead budget of 11.3
+    // -----------------------------------------------------------------------
+
+    /// Files in the corpus: the 20 000-file tree of `engram-cli/tests/perf.rs`.
+    const SPIKE_FILES: usize = 20_000;
+    /// Files touched by a restore or a commit in states (b), (c) and (d).
+    const SPIKE_TOUCHED: usize = 30;
+    const SPIKE_REPS: usize = 5;
+    /// Pre-registered before any number was seen (design 11.1, plan step 2). Not to be changed
+    /// after seeing numbers: `T`, the start plus end scan, may not exceed this many seconds, and
+    /// neither may one scan after a restore or a commit.
+    const SPIKE_BUDGET_SECS: f64 = 3.0;
+    /// A scan after a restore or a commit may cost at most this many times the warm clean scan.
+    const SPIKE_RELATIVE: f64 = 1.5;
+
+    fn corpus_path(i: usize) -> String {
+        let leaf = i / 40;
+        let top = leaf / 25;
+        format!("src/mod{top:04}/sub{leaf:05}/file{i:07}.rs")
+    }
+
+    fn build_corpus(root: &Path) {
+        for i in 0..SPIKE_FILES {
+            let p = root.join(corpus_path(i));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(
+                &p,
+                format!("// file {i}\npub fn f{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    /// Thirty files spread over the tree, so they sit in different directories.
+    fn touched() -> Vec<String> {
+        (0..SPIKE_TOUCHED)
+            .map(|k| corpus_path(k * (SPIKE_FILES / SPIKE_TOUCHED) + 7))
+            .collect()
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=spike",
+                "-c",
+                "user.email=spike@example.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", root)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write_touched(f: &Fx, body: &str) -> Vec<String> {
+        let paths = touched();
+        for p in &paths {
+            write(f, p, body);
+        }
+        paths
+    }
+
+    fn secs(d: Duration) -> f64 {
+        d.as_secs_f64()
+    }
+
+    fn median(values: &[f64]) -> f64 {
+        let mut v = values.to_vec();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+
+    fn shell(program: &str, args: &[&str]) -> String {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_else(|e| format!("unavailable: {e}"))
+    }
+
+    fn machine_load(when: &str) {
+        println!(
+            "load {when}: {} | cpus {}",
+            shell("sysctl", &["-n", "vm.loadavg"]),
+            shell("sysctl", &["-n", "hw.ncpu"]),
+        );
+    }
+
+    /// A restore of thirty files through the engine, which is what leaves `needs_rescan` set.
+    fn restore_thirty(f: &Fx, rep: usize) {
+        let before = write_touched(f, &format!("// state before, rep {rep}\n"));
+        let paths: Vec<&str> = before.iter().map(String::as_str).collect();
+        let target = f
+            .engine
+            .capture(
+                &f.w,
+                SnapshotKind::Checkpoint,
+                None,
+                None,
+                Some(&changed(&paths)),
+            )
+            .unwrap();
+        write_touched(f, &format!("// state after, rep {rep}\n"));
+        f.engine
+            .capture(
+                &f.w,
+                SnapshotKind::Checkpoint,
+                None,
+                None,
+                Some(&changed(&paths)),
+            )
+            .unwrap();
+        f.engine
+            .restore_apply(
+                Some(&root_str(f)),
+                &target.id.to_string(),
+                false,
+                &[],
+                false,
+                RestoreRequester::Cli,
+            )
+            .unwrap();
+        assert!(f.w.needs_rescan(), "a restore leaves needs_rescan set");
+    }
+
+    fn timed_boundary(f: &Fx, note: &str) -> (f64, engram_git::Snapshot) {
+        let started = std::time::Instant::now();
+        let snap = f
+            .engine
+            .capture_boundary(&f.w, SnapshotKind::Checkpoint, IntentId::new(), note)
+            .unwrap();
+        (secs(started.elapsed()), snap)
+    }
+
+    #[test]
+    #[ignore = "a spike: release build, 20 000 files, minutes. See design 11.1"]
+    fn boundary_scan_cost() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path().canonicalize().unwrap();
+        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        build_corpus(&repo);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "--quiet", "-m", "corpus"]);
+        // The state directory the daemon would use: a real on-disk database, not in memory.
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = Store::open_writer(state_dir.path().join("engram.db")).unwrap();
+        let f = fx_in(repo_dir, store, false, false);
+
+        machine_load("start");
+        let cold = std::time::Instant::now();
+        baseline(&f);
+        println!(
+            "cold full scan (attach equivalent, not part of the rule): {:.3} s",
+            secs(cold.elapsed())
+        );
+
+        // (a) warm and clean: one throwaway boundary scan, then measure.
+        timed_boundary(&f, "engram run: start");
+        let mut a = Vec::new();
+        for _ in 0..SPIKE_REPS {
+            let (t, snap) = timed_boundary(&f, "engram run: start");
+            assert_eq!(snap.cache_misses, 0, "state (a) is warm and clean");
+            a.push(t);
+        }
+
+        // (b) after a restore of thirty files: needs_rescan is set, thirty stat entries are stale.
+        let mut b = Vec::new();
+        let mut b_misses = Vec::new();
+        for rep in 0..SPIKE_REPS {
+            restore_thirty(&f, rep);
+            let (t, snap) = timed_boundary(&f, "engram run: end");
+            assert!(
+                f.w.needs_rescan(),
+                "the boundary scan leaves needs_rescan alone"
+            );
+            b.push(t);
+            b_misses.push(snap.cache_misses);
+        }
+
+        // (c) after a git commit of thirty changed files; the watcher would set needs_rescan.
+        let mut c = Vec::new();
+        let mut c_misses = Vec::new();
+        for rep in 0..SPIKE_REPS {
+            let paths = write_touched(&f, &format!("// committed, rep {rep}\n"));
+            let mut add = vec!["add", "--"];
+            add.extend(paths.iter().map(String::as_str));
+            git(&f.root, &add);
+            git(&f.root, &["commit", "--quiet", "-m", "thirty files"]);
+            f.w.mark_needs_rescan();
+            let (t, snap) = timed_boundary(&f, "engram run: end");
+            c.push(t);
+            c_misses.push(snap.cache_misses);
+        }
+
+        // (d) reference: the old behaviour in state (b), Engine::capture with needs_rescan, which
+        // is a full scan plus reset_scan_memory.
+        let mut d = Vec::new();
+        for rep in 0..SPIKE_REPS {
+            restore_thirty(&f, rep + SPIKE_REPS);
+            let started = std::time::Instant::now();
+            f.engine
+                .capture(&f.w, SnapshotKind::Checkpoint, None, None, None)
+                .unwrap();
+            d.push(secs(started.elapsed()));
+        }
+        machine_load("end");
+
+        let (ma, mb, mc, md) = (median(&a), median(&b), median(&c), median(&d));
+        let t = 2.0 * ma;
+        let fmt = |v: &[f64]| {
+            v.iter()
+                .map(|x| format!("{x:.3}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!("files: {SPIKE_FILES}, touched per state: {SPIKE_TOUCHED}, reps: {SPIKE_REPS}");
+        println!(
+            "(a) warm, clean            raw [{}] median {ma:.3} s",
+            fmt(&a)
+        );
+        println!(
+            "(b) after a 30-file restore raw [{}] median {mb:.3} s (cache misses {b_misses:?})",
+            fmt(&b)
+        );
+        println!(
+            "(c) after a 30-file commit  raw [{}] median {mc:.3} s (cache misses {c_misses:?})",
+            fmt(&c)
+        );
+        println!(
+            "(d) Engine::capture, rescan raw [{}] median {md:.3} s",
+            fmt(&d)
+        );
+        println!(
+            "T = 2 x (a) = {t:.3} s; (b)/(a) = {:.2}; (c)/(a) = {:.2}",
+            mb / ma,
+            mc / ma
+        );
+        let pass = t <= SPIKE_BUDGET_SECS
+            && mb <= SPIKE_RELATIVE * ma
+            && mb <= SPIKE_BUDGET_SECS
+            && mc <= SPIKE_RELATIVE * ma
+            && mc <= SPIKE_BUDGET_SECS;
+        println!("DECISION: {}", if pass { "PASS" } else { "STOP" });
+        assert!(
+            pass,
+            "scan-cost threshold failed: T = {t:.3} s (limit {SPIKE_BUDGET_SECS}), \
+             (b) {mb:.3} s, (c) {mc:.3} s, (a) {ma:.3} s (each <= {SPIKE_RELATIVE} x (a) and <= {SPIKE_BUDGET_SECS})"
         );
     }
 }
