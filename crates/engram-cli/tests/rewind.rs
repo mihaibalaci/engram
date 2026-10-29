@@ -370,6 +370,14 @@ fn a_run_is_listed_as_a_session_and_its_whole_run_row_is_the_oldest() {
     assert!(out.contains("whole run: FIXTURE build"), "{out}");
     assert!(out.contains("1 file(s): made.txt"), "{out}");
     assert!(
+        out.contains(&format!("engram rewind --session {run} --code")),
+        "{out}"
+    );
+    assert!(
+        !out.contains("--to <prompt id>"),
+        "a run needs no --to: {out}"
+    );
+    assert!(
         out.contains("conversation not available: a run has no conversation"),
         "{out}"
     );

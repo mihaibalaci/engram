@@ -286,10 +286,14 @@ fn list_prompts(c: &mut Client, o: &Options, session: &str, interactive: bool) -
     }
     if !interactive || view.prompts.is_empty() {
         say!();
-        say!("Rewind the files:  engram rewind --session {session} --to <prompt id> --code");
-        say!(
-            "Sidechain and queued mid-turn prompts cannot be told apart in Engram's records, so the list may show them."
-        );
+        if view.session.kind == "run" {
+            say!("Rewind the whole run:  engram rewind --session {session} --code");
+        } else {
+            say!("Rewind the files:  engram rewind --session {session} --to <prompt id> --code");
+            say!(
+                "Sidechain and queued mid-turn prompts cannot be told apart in Engram's records, so the list may show them."
+            );
+        }
         say!("{LIMITS}");
         return Ok(0);
     }
