@@ -1708,3 +1708,47 @@ fn iso_formats_known_instants() {
     assert_eq!(iso(951_782_400), "2000-02-29T00:00:00Z");
     assert_eq!(iso(1_735_689_599), "2024-12-31T23:59:59Z");
 }
+
+#[test]
+fn a_relative_repo_flag_and_a_working_directory_outside_the_repository_are_handled() {
+    // The daemon resolves paths against its own working directory, so the CLI sends an absolute
+    // one. The command's directory is left alone: here it is outside the repository.
+    let h = attached();
+    let parent = h.path().parent().unwrap().to_path_buf();
+    let name = h.path().file_name().unwrap().to_string_lossy().into_owned();
+    let target = h.path().join("a.txt");
+    let mut cmd = h.engram_command(&[
+        "--repo",
+        &name,
+        "run",
+        "--quiet",
+        "--",
+        "sh",
+        "-c",
+        &format!("echo changed > '{}'", target.display()),
+    ]);
+    cmd.current_dir(&parent);
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        harness::shell_code(out.status),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = h.json(&["list"])["intents"]["intents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run = show(&h, &id)["run"].clone();
+    assert_eq!(
+        run["cwd_rel"],
+        Value::Null,
+        "the command ran outside the repository: {run}"
+    );
+    assert_eq!(run["changed_paths"], 1);
+    let text = h.ok(&["show", &id]);
+    assert!(
+        text.contains("a directory outside the repository"),
+        "{text}"
+    );
+}

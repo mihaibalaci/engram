@@ -792,7 +792,9 @@ fn supervise(
     let label = redacted(&opts.label.clone().unwrap_or_else(|| basename(argv0)));
     let agent = redacted(&opts.agent.clone().unwrap_or_else(|| default_agent(argv0)));
     let cwd = std::env::current_dir().map_or_else(|_| String::from("."), |p| lossy(p.as_os_str()));
-    let path = opts.repo.clone().unwrap_or_else(|| cwd.clone());
+    // The daemon resolves the path against its own working directory, not ours: a relative
+    // `--repo` must be made absolute here.
+    let path = absolute(opts.repo.as_deref().unwrap_or(&cwd));
     let started = Instant::now();
 
     // ---- Setup: the daemon, the repository, the start snapshot ----
@@ -922,6 +924,13 @@ fn supervise(
     };
     end_run(&run.run_id, exited_at, exit, Some(&facts));
     ExitCode::from(code)
+}
+
+/// `path` as an absolute path, relative to this process's working directory. Text only; nothing
+/// is read from the file system, so a path that does not exist is passed on for the daemon to
+/// refuse.
+fn absolute(path: &str) -> String {
+    std::path::absolute(path).map_or_else(|_| path.to_owned(), |p| lossy(p.as_os_str()))
 }
 
 /// A refusal before the command ran: say so, and take the exit status of a signal that arrived

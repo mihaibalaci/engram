@@ -272,6 +272,14 @@ fn the_default_agent_is_the_lowercased_basename_of_the_command() {
 }
 
 #[test]
+fn a_relative_repo_is_made_absolute_before_it_reaches_the_daemon() {
+    let here = lossy(std::env::current_dir().unwrap().as_os_str());
+    assert_eq!(absolute("."), here);
+    assert_eq!(absolute("sub/dir"), format!("{here}/sub/dir"));
+    assert_eq!(absolute("/already/absolute"), "/already/absolute");
+}
+
+#[test]
 fn the_end_budget_defaults_to_60_seconds_and_has_a_floor_of_one() {
     assert_eq!(parse_end_budget(None), Duration::from_secs(60));
     assert_eq!(parse_end_budget(Some("3")), Duration::from_secs(3));
