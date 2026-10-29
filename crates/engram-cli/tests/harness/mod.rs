@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+pub mod runs;
 pub mod stub_daemon;
 pub mod stub_server;
 
