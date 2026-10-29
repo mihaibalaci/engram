@@ -3,6 +3,7 @@
 //! Every command auto-starts the daemon. A tool that says "run `engramd` first" has added a
 //! step for no reason — the user asked for a restore point, not for process management.
 
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,14 @@ pub enum ClientError {
 
     #[error("{}", .0.message)]
     Rpc(RpcError),
+
+    /// A new call (`engram run`, `engram rewind`) got a closed connection. A daemon that does not
+    /// know the call drops the connection instead of answering it.
+    #[error(
+        "the running daemon closed the connection on a call that is new in this `engram`. It is \
+         probably older than this `engram` (or it stopped): run `engram stop` and retry."
+    )]
+    OlderDaemon,
 
     #[error("could not start the engram daemon: {0}")]
     Spawn(String),
@@ -105,6 +114,29 @@ impl Client {
         }
     }
 
+    /// Replace the read timeout for later calls (the default is 300 s).
+    ///
+    /// For a caller that must not wait that long: the supervisor closing a run after its child
+    /// has already exited.
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<(), ClientError> {
+        self.conn.set_read_timeout(timeout)?;
+        Ok(())
+    }
+
+    /// [`Client::call`] for a call that older daemons do not know.
+    ///
+    /// A daemon built before the call existed cannot parse it and closes the connection without
+    /// a reply, which the plain `call` reports as "connection closed by peer". Here that becomes
+    /// [`ClientError::OlderDaemon`], which says what to do about it.
+    pub fn call_new(&mut self, call: Call) -> Result<Response, ClientError> {
+        match self.call(call) {
+            Err(ClientError::Transport(engram_rpc::TransportError::Closed)) => {
+                Err(ClientError::OlderDaemon)
+            }
+            other => other,
+        }
+    }
+
     pub fn call(&mut self, call: Call) -> Result<Response, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
@@ -160,7 +192,11 @@ fn spawn_daemon(state: &Path, exe: &Path) -> Result<(), ClientError> {
         );
     }
 
+    // `process_group` is std and safe. Its own group keeps a `^C` or `^Z` aimed at a long-lived
+    // `engram run` in this terminal from shutting down or stopping the daemon, which handles
+    // SIGINT as a stop request and would take every other client with it (design §4.9).
     std::process::Command::new(exe)
+        .process_group(0)
         // Passed explicitly so a test harness pointing at a scratch state directory is honoured.
         .env("ENGRAM_STATE_DIR", state.as_os_str())
         .stdin(std::process::Stdio::null())

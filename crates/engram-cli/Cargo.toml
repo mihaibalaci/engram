@@ -19,8 +19,13 @@ engram-rpc.workspace = true
 clap = { version = "4.5.51", features = ["derive"] }
 directories = "6.0.0"
 # `geteuid` for the state-directory ownership check, without `unsafe`. Design §1.2, §2.2.
-nix = { version = "0.31", default-features = false, features = ["user"] }
+# `signal` and `term` add `kill`, `getpgrp` and `tcgetpgrp` for `engram run`'s signal forwarding.
+nix = { version = "0.31", default-features = false, features = ["user", "signal", "term"] }
+# The fork's line index derives `Deserialize` for a partial-field struct (round 4).
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
+# `engram run` forwards four signals from flags and a self-pipe; the line `engramd` already has.
+signal-hook = { version = "0.4", default-features = false }
 thiserror = "2.0.17"
 
 [dev-dependencies]

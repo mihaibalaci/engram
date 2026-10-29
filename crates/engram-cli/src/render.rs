@@ -2105,3 +2105,169 @@ mod path_tests {
         assert_eq!(short_path("héllo/wörld.rs"), "héllo/wörld.rs");
     }
 }
+
+// ---- `engram run` ------------------------------------------------------------------------------
+
+/// What the supervisor knows about a run when it prints the end block.
+pub struct RunFacts<'a> {
+    pub run_id: &'a str,
+    /// Already redacted.
+    pub label: &'a str,
+    pub agent: &'a str,
+    pub start_snapshot: &'a str,
+    pub exit: engram_rpc::RunExit,
+    pub duration: std::time::Duration,
+    pub quiet: bool,
+    pub json: bool,
+}
+
+/// The conventional short name of a signal number.
+fn signal_name(signal: i32) -> String {
+    match signal {
+        1 => "HUP".into(),
+        2 => "INT".into(),
+        3 => "QUIT".into(),
+        6 => "ABRT".into(),
+        9 => "KILL".into(),
+        11 => "SEGV".into(),
+        13 => "PIPE".into(),
+        14 => "ALRM".into(),
+        15 => "TERM".into(),
+        n => n.to_string(),
+    }
+}
+
+fn run_duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let whole = d.as_secs();
+        format!("{}m {:02}s", whole / 60, whole % 60)
+    }
+}
+
+/// How the command ended, in a few words.
+fn run_outcome(exit: engram_rpc::RunExit) -> String {
+    match exit {
+        engram_rpc::RunExit::Exited { code } => format!("finished (exit {code})"),
+        engram_rpc::RunExit::Signaled { signal } => {
+            format!("killed by signal {signal} (SIG{})", signal_name(signal))
+        }
+        engram_rpc::RunExit::NotStarted => "did not start".into(),
+    }
+}
+
+/// The block `engram run` prints on stderr after the command ends (design 4.11), or the same
+/// facts as one JSON object under `--json`. Never contains an argument: the label is the
+/// redacted one and the command is not named at all.
+#[must_use]
+pub fn run_end(f: &RunFacts<'_>, e: &engram_rpc::RunEnded) -> String {
+    if f.json {
+        return run_end_json(f, e);
+    }
+    let mut out = format!(
+        "engram run: {} in {}\n",
+        run_outcome(f.exit),
+        run_duration(f.duration)
+    );
+    out.push_str(&format!(
+        "  run       {}   label \"{}\"   agent {}\n",
+        f.run_id, f.label, f.agent
+    ));
+    out.push_str(&format!(
+        "  snapshots start {}  end {}\n",
+        f.start_snapshot,
+        e.end_snapshot.as_deref().unwrap_or("none")
+    ));
+    if e.end_snapshot.is_some() {
+        if let Some(err) = &e.diff_error {
+            out.push_str(&format!(
+                "  changed   could not be summarised ({err}); `engram show {}` retries\n",
+                f.run_id
+            ));
+        } else if e.overlap_pending.is_empty() {
+            out.push_str(&format!(
+                "  changed   {} path(s) between the two snapshots; {} would be restored \
+                 automatically, {} contested\n",
+                e.changed_paths, e.auto_paths, e.contested_paths
+            ));
+        } else {
+            out.push_str(&format!(
+                "  changed   {} path(s) between the two snapshots; contested paths unknown \
+                 until run {} finishes\n",
+                e.changed_paths,
+                e.overlap_pending.join(", ")
+            ));
+        }
+        for c in &e.contested_sample {
+            out.push_str(&format!("  contested {} ({})\n", c.path, c.reason));
+        }
+        let shown = e.contested_sample.len() as u32;
+        if e.contested_paths > shown {
+            out.push_str(&format!(
+                "            and {} more (see `engram show {}`)\n",
+                e.contested_paths - shown,
+                f.run_id
+            ));
+        }
+    }
+    if e.head_moved {
+        out.push_str(
+            "  note      HEAD moved during this run: files git rewrote are in the changed set.\n",
+        );
+    }
+    if e.end_snapshot.is_some() && e.changed_paths > 0 {
+        out.push_str(&format!(
+            "  undo      engram restore --before {} --dry-run\n",
+            f.run_id
+        ));
+    }
+    if matches!(
+        f.agent.to_lowercase().as_str(),
+        "claude" | "claude-code" | "claude_code"
+    ) {
+        out.push_str(
+            "  prompts   prompts the agent's session adapter has not ingested yet are not linked \
+             to this run; `engram adapters` pulls them in now.\n",
+        );
+    }
+    out.push_str(
+        "  limits    attribution is by time window: Engram cannot tell which process wrote a \
+         file, so\n            your own edits during the run are included; ignored files and \
+         files the secret scan\n            refused are not captured; contested paths are \
+         never restored automatically.",
+    );
+    out
+}
+
+fn run_end_json(f: &RunFacts<'_>, e: &engram_rpc::RunEnded) -> String {
+    let (code, signal) = match f.exit {
+        engram_rpc::RunExit::Exited { code } => (Some(code), None),
+        engram_rpc::RunExit::Signaled { signal } => (None, Some(signal)),
+        engram_rpc::RunExit::NotStarted => (None, None),
+    };
+    serde_json::json!({
+        "run": {
+            "id": f.run_id,
+            "label": f.label,
+            "agent": f.agent,
+            "exit_code": code,
+            "exit_signal": signal,
+            "duration_ms": u64::try_from(f.duration.as_millis()).unwrap_or(u64::MAX),
+            "start_snapshot": f.start_snapshot,
+            "result": e,
+        }
+    })
+    .to_string()
+}
+
+/// What to say when the run closed without an end snapshot (design 4.10 F9, F10).
+#[must_use]
+pub fn run_end_failure(end_error: &str) -> String {
+    format!(
+        "engram run: the run is closed, but the 'after' snapshot failed: {end_error}. \
+         `restore --before` is unavailable for this run (it needs both snapshots); use `engram \
+         snapshots` and `engram restore <snapshot> --paths …`."
+    )
+}

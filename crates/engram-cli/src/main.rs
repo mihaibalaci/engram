@@ -18,6 +18,7 @@ mod install;
 mod mcp_backend;
 mod private_fs;
 mod render;
+mod supervise;
 
 use clap::{Parser, Subcommand};
 use engram_rpc::{Call, Response};
@@ -97,6 +98,60 @@ enum Command {
         /// Proceed even mid-merge or mid-rebase.
         #[arg(long)]
         force: bool,
+    },
+    /// Run a command as a supervised child and record it as one intent: `engram run -- <command>`.
+    ///
+    /// Works for any program (an agent, a script, a build), with or without a session adapter.
+    /// Engram takes a snapshot when the command starts and another when it ends, and records the
+    /// command's working directory, agent name, label and exit status. `engram restore --before
+    /// <run id>` then puts back what the run changed.
+    ///
+    /// The command's stdin, stdout and stderr are inherited untouched: there is no pty and no
+    /// output capture, so interactive programs behave as they do without `engram`. The
+    /// environment is passed on unchanged and nothing is added to it. Terminal signals reach the
+    /// command; `engram run` forwards SIGINT, SIGQUIT, SIGHUP and SIGTERM sent to it and never
+    /// escalates.
+    ///
+    /// Exit status: the command's own; 128+N when signal N ended it; 125 when `engram run` could
+    /// not supervise (the command was NOT run); 126 when it cannot be executed; 127 when it was
+    /// not found. A command that itself exits with 125, 126 or 127 is indistinguishable.
+    ///
+    /// Arguments are never stored or synced: only `argv[0]` (after the secret scanner) and the
+    /// number of arguments are recorded. `--record-args` additionally stores the arguments
+    /// locally, never synced, after the secret scanner and a mask for the value of flags named
+    /// like a key, token, secret, password, auth or credential. The scanner knows token
+    /// prefixes only: a secret in a positional argument or after a short flag such as `-p` is
+    /// stored as typed.
+    ///
+    /// Cost: a run scans the repository twice (before and after); a large repository adds
+    /// seconds at each end, and the first run in a repository attaches it first.
+    ///
+    /// Limits: attribution is by time window, so Engram cannot tell which process wrote a file
+    /// and your own edits during the run are included. Files changed by another run that
+    /// overlapped this one are listed as contested and never restored automatically. A signal
+    /// handler replaces an inherited "ignore", so `nohup engram run -- job &` is not shielded
+    /// from the hangup; use `engram run -- nohup job`.
+    Run {
+        /// Agent name to record. Default: the command name in lowercase. `claude` links the
+        /// run to Claude Code sessions.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Name of the intent. Default: the command name. This is text you type: the secret
+        /// scanner only knows token prefixes, so do not put a secret in it.
+        #[arg(long)]
+        label: Option<String>,
+        /// Also store the command's arguments, in this machine's database only. They pass the
+        /// secret scanner and a flag-name mask first, which reduce the exposure and do not
+        /// close it.
+        #[arg(long)]
+        record_args: bool,
+        /// Do not print the summary after the command ends. Refusals and failures are still
+        /// printed.
+        #[arg(long, short)]
+        quiet: bool,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<std::ffi::OsString>,
     },
     /// Reverse the last restore. Itself snapshotted first, so undo composes.
     Undo,
@@ -464,6 +519,28 @@ fn main() -> std::process::ExitCode {
     // is handled before the ordinary client path.
     if matches!(cli.command, Command::Mcp) {
         return run_mcp();
+    }
+
+    // `engram run` returns the supervised command's exit status and writes only to stderr, so it
+    // cannot go through the generic path below (which prints `{"error": …}` to stdout under
+    // `--json` and always exits 1).
+    if let Command::Run {
+        agent,
+        label,
+        record_args,
+        quiet,
+        command,
+    } = &cli.command
+    {
+        return supervise::run(supervise::Options {
+            json: cli.json,
+            repo: cli.repo.clone(),
+            agent: agent.clone(),
+            label: label.clone(),
+            record_args: *record_args,
+            quiet: *quiet,
+            command: command.clone(),
+        });
     }
 
     match run(&cli) {
@@ -1247,7 +1324,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                 }
             }
         }
-        Command::Stop | Command::Mcp | Command::Install { .. } => {
+        Command::Stop | Command::Mcp | Command::Install { .. } | Command::Run { .. } => {
             unreachable!("handled before connecting")
         }
     }

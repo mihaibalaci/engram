@@ -150,3 +150,27 @@ fn a_second_daemon_refuses_to_start_while_the_first_holds_the_lock() {
         "and the first daemon must be unaffected"
     );
 }
+
+#[test]
+fn the_daemon_started_by_the_cli_is_in_a_different_process_group_from_the_caller() {
+    // A daemon forked from a long-lived `engram run` used to share its caller's job. The
+    // terminal's `^C` then reached the daemon, which handles SIGINT as a stop request, and `^Z`
+    // stopped it, taking every other client down with it (design 4.9, S6).
+    let h = Harness::new();
+    h.write("a.rs", "fn main() {}\n");
+    h.ok(&["init"]);
+
+    let daemon = h.daemon_pid().expect("daemon running");
+    let ours = harness::process_group_of(std::process::id()).expect("our own group");
+    let theirs = harness::process_group_of(daemon).expect("the daemon's group");
+
+    assert_ne!(
+        theirs, ours,
+        "the daemon (pid {daemon}) shares process group {ours} with the caller"
+    );
+    assert_eq!(
+        i64::from(theirs),
+        i64::from(daemon),
+        "the daemon should lead a group of its own"
+    );
+}

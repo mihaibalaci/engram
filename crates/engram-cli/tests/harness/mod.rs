@@ -5,10 +5,14 @@
 
 #![allow(dead_code)]
 
+pub mod stub_daemon;
 pub mod stub_server;
 
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct Harness {
     pub repo: tempfile::TempDir,
@@ -58,6 +62,14 @@ impl Harness {
             key.to_owned(),
             value.as_ref().to_string_lossy().into_owned(),
         ));
+        self
+    }
+
+    /// Set an environment variable (any text) for the CLI and the daemon it spawns, for example
+    /// `ENGRAM_RUN_STALE_SECS`.
+    #[must_use]
+    pub fn with_daemon_env(mut self, key: &str, value: &str) -> Self {
+        self.extra_env.push((key.to_owned(), value.to_owned()));
         self
     }
 
@@ -123,6 +135,76 @@ impl Harness {
             String::from_utf8_lossy(&out.stderr).into_owned(),
             out.status.success(),
         )
+    }
+
+    /// `engram` as a command, with this harness's state directory, repository and environment,
+    /// ready to run. Nothing is spawned yet.
+    pub fn engram_command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(cli_binary());
+        cmd.current_dir(&self.repo_path)
+            .args(args)
+            .env("ENGRAM_STATE_DIR", self.state())
+            .env("ENGRAM_LOG", "warn")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    target_dir().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+        if let Some(secs) = self.idle_timeout_secs {
+            cmd.env("ENGRAM_IDLE_TIMEOUT_SECS", secs.to_string());
+        }
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    /// Run `engram`, returning (stdout, stderr, exit code). A process that was killed by a signal
+    /// reports `128 + signal`, the way a shell would.
+    pub fn engram_code(&self, args: &[&str]) -> (String, String, Option<i32>) {
+        let out = self.engram_command(args).output().expect("run engram");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            shell_code(out.status),
+        )
+    }
+
+    /// Start `engram` in its **own process group** and return at once.
+    ///
+    /// Always a group of its own (design V25): a signal test must not depend on whether `cargo
+    /// test` was started from a terminal, because the supervisor's behaviour differs when its
+    /// group is the terminal's foreground group. Output is collected by background threads.
+    pub fn spawn_engram(&self, args: &[&str]) -> Spawned {
+        Spawned::start(self.engram_command(args))
+    }
+
+    /// Every file under the state directory (the SQLite file, `-wal`, `-shm`, the log and the
+    /// rest) that contains `needle`. Empty means the bytes are nowhere in the state.
+    pub fn state_dir_contains(&self, needle: &[u8]) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![self.state().to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() && std::fs::read(&path).is_ok_and(|b| contains(&b, needle))
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found
     }
 
     pub fn ok(&self, args: &[&str]) -> String {
@@ -322,6 +404,146 @@ impl Drop for McpSession {
         // Closing stdin ends the server's read loop; kill in case it does not.
         drop(self.child.stdin.take());
         let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The exit code a shell would report: the code, or `128 + signal` for a process a signal ended.
+pub fn shell_code(status: std::process::ExitStatus) -> Option<i32> {
+    status.code().or_else(|| status.signal().map(|s| 128 + s))
+}
+
+/// Does `haystack` contain `needle`?
+pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Send `signal` to `pid`.
+pub fn send_signal(pid: u32, signal: nix::sys::signal::Signal) {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid fits"));
+    nix::sys::signal::kill(pid, signal).expect("send signal");
+}
+
+/// The process group of `pid`, from `ps`, or `None` when the process is gone.
+pub fn process_group_of(pid: u32) -> Option<i32> {
+    let out = Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// A running `engram` with its output being collected. See [`Harness::spawn_engram`].
+pub struct Spawned {
+    child: std::process::Child,
+    out: Arc<Mutex<Vec<u8>>>,
+    err: Arc<Mutex<Vec<u8>>>,
+    /// Set once the exit status was collected: the pid may be reused after that, so the group
+    /// is no longer ours to signal.
+    reaped: bool,
+}
+
+impl Spawned {
+    fn start(mut cmd: Command) -> Self {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut child = cmd
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn engram");
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let err = Arc::new(Mutex::new(Vec::new()));
+        let pump = |mut r: Box<dyn Read + Send>, sink: Arc<Mutex<Vec<u8>>>| {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        };
+        pump(Box::new(child.stdout.take().unwrap()), out.clone());
+        pump(Box::new(child.stderr.take().unwrap()), err.clone());
+        Self {
+            child,
+            out,
+            err,
+            reaped: false,
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn signal(&self, signal: nix::sys::signal::Signal) {
+        send_signal(self.pid(), signal);
+    }
+
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
+    }
+
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.err.lock().unwrap()).into_owned()
+    }
+
+    /// Wait until stderr contains `needle`.
+    pub fn wait_stderr_contains(&self, needle: &str, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            if self.stderr_text().contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Wait for the process to exit. `None` when it is still running after `budget`.
+    pub fn wait_exit(&mut self, budget: Duration) -> Option<Option<i32>> {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                self.reaped = true;
+                // Let the pump threads drain the last bytes.
+                std::thread::sleep(Duration::from_millis(50));
+                return Some(shell_code(status));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// Wait for the exit and return (stdout, stderr, code). Panics if it does not exit.
+    pub fn finish(mut self, budget: Duration) -> (String, String, Option<i32>) {
+        let code = self.wait_exit(budget).unwrap_or_else(|| {
+            panic!(
+                "engram did not exit within {budget:?}:\n{}",
+                self.stderr_text()
+            )
+        });
+        (self.stdout_text(), self.stderr_text(), code)
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        // The supervisor leads a group of its own, and so does anything it ran without a group
+        // of its own: end the lot, so a failed test leaves no `sleep` behind.
+        if !self.reaped
+            && let Ok(pid) = i32::try_from(self.child.id())
+        {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
         let _ = self.child.wait();
     }
 }
