@@ -11,7 +11,9 @@ mod harness;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use harness::runs::{attached_with, commit_base, markers, path_of, show, wait_file, wait_snippet};
+use harness::runs::{
+    attached_with, commit_base, markers, path_of, show, wait_file, wait_responsively, wait_snippet,
+};
 use harness::stub_daemon::{Step, StubDaemon, run_ended, standard};
 use harness::{Harness, Spawned};
 use nix::sys::signal::Signal;
@@ -21,13 +23,13 @@ use nix::sys::signal::Signal;
 fn counting_child(dir: &Path) -> String {
     let m = |n: &str| dir.join(n).display().to_string();
     format!(
-        "trap 'echo INT >> {log}' INT; trap 'echo TERM >> {log}' TERM; \
-         trap 'echo HUP >> {log}' HUP; trap 'echo QUIT >> {log}' QUIT; \
+        "trap 'echo INT >> {log}; sleep 0.3' INT; trap 'echo TERM >> {log}; sleep 0.3' TERM; \
+         trap 'echo HUP >> {log}; sleep 0.3' HUP; trap 'echo QUIT >> {log}; sleep 0.3' QUIT; \
          echo $$ > {pid}; touch {ready}; {wait}",
         log = m("log"),
         pid = m("pid"),
         ready = m("ready"),
-        wait = wait_snippet(&dir.join("done")),
+        wait = wait_responsively(&dir.join("done")),
     )
 }
 

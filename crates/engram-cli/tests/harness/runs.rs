@@ -122,6 +122,16 @@ pub fn wait_snippet(marker: &Path) -> String {
     )
 }
 
+/// Like [`wait_snippet`], but the shell is in `wait` (not in a foreground `sleep`) whenever it is
+/// idle, so a trapped signal is handled the moment it arrives. A second signal that reaches the
+/// shell while its trap runs is then run again instead of being merged with the first.
+pub fn wait_responsively(marker: &Path) -> String {
+    format!(
+        "i=0; while [ ! -e '{m}' ] && [ $i -lt 300 ]; do sleep 0.1 & wait $!; i=$((i+1)); done",
+        m = marker.display()
+    )
+}
+
 /// The parts of a repository an `engram run` must never change (design C-3, C-4).
 #[derive(Debug, PartialEq, Eq)]
 pub struct GitState {

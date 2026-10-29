@@ -37,10 +37,10 @@ m = lambda name: os.path.join(markers, name)
 # The command the supervised program runs: count INT, WINCH and CONT, then wait for `done`.
 with open(m("child.sh"), "w") as f:
     f.write(
-        "trap 'echo INT >> %(log)s' INT; trap 'echo WINCH >> %(log)s' WINCH\n"
+        "trap 'echo INT >> %(log)s; sleep 0.4' INT; trap 'echo WINCH >> %(log)s; sleep 0.4' WINCH\n"
         "trap 'echo CONT >> %(log)s' CONT\n"
         "echo $PPID > %(pid)s; touch %(ready)s\n"
-        "i=0; while [ ! -e %(done)s ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n"
+        "i=0; while [ ! -e %(done)s ] && [ $i -lt 300 ]; do sleep 0.1 & wait $!; i=$((i+1)); done\n"
         % {"log": m("log"), "pid": m("engram_pid"), "ready": m("ready"), "done": m("done")}
     )
 
