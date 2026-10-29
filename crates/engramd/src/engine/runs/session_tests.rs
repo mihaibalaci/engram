@@ -709,6 +709,33 @@ fn a_killed_runs_session_is_reconciled_on_read() {
 }
 
 #[test]
+fn a_killed_run_is_reconciled_by_reading_the_prompts_of_a_session_it_contains() {
+    // The prompt read of an ordinary Claude Code session reconciles too, and does it on its own:
+    // nothing else on that path (no `run_scope`) would abandon the run.
+    let f = fx(false, false);
+    baseline(&f);
+    let _stale = test_stale::install(f.w.repo_id, Micros(50_000));
+    let r = begin_as(&f, "claude");
+    tick();
+    claude(&f, "s", "FIXTURE inside a run that dies", Micros::now().0);
+    tick();
+    f.engine.run_heartbeat(&r.run_id).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let v = view(&f, "s");
+    assert_eq!(v.prompts[0].in_run.as_deref(), Some(r.run_id.as_str()));
+    assert_eq!(
+        count(
+            &f.engine,
+            &format!(
+                "SELECT COUNT(*) FROM run WHERE intent_id = '{}' AND state = 'abandoned'",
+                r.run_id
+            )
+        ),
+        1
+    );
+}
+
+#[test]
 fn a_killed_run_is_reconciled_by_the_session_list_too() {
     let f = fx(false, false);
     baseline(&f);
