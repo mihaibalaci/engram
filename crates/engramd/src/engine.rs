@@ -38,6 +38,7 @@ use crate::repo::{RepoThread, Watched};
 use crate::sync_gate::{self, Decision, SyncGate};
 
 mod runs;
+use runs::{RunBeginArgs, empty_run_restore, enrich_intents, run_restore_refusal};
 
 pub type RpcResult<T> = Result<T, RpcError>;
 
@@ -591,6 +592,40 @@ impl Engine {
                 crate::sync::rpc::dead_letters(self).map(Response::SyncDeadLetters)
             }
             Call::SyncClearDead => crate::sync::rpc::clear_dead(self).map(Response::SyncCleared),
+            Call::RunBegin {
+                path,
+                cwd,
+                label,
+                agent,
+                argv0,
+                argc,
+                args,
+                pid,
+            } => self
+                .run_begin(RunBeginArgs {
+                    path,
+                    cwd,
+                    label,
+                    agent,
+                    argv0,
+                    argc,
+                    args,
+                    pid,
+                })
+                .map(Response::RunStarted),
+            Call::RunHeartbeat { run_id } => self.run_heartbeat(&run_id).map(|()| Response::Done),
+            Call::RunEnd {
+                run_id,
+                exited_at,
+                exit,
+            } => self
+                .run_end(&run_id, exited_at, exit)
+                .map(Response::RunEnded),
+            Call::RunArgs { id } => self.run_args(&id).map(Response::RunArgs),
+            // The session reads arrive with `engram rewind`.
+            Call::SessionList { .. } | Call::SessionPrompts { .. } => {
+                Err(internal("session calls are not implemented in this build"))
+            }
             Call::Shutdown => {
                 self.shutdown.store(true, Ordering::SeqCst);
                 Ok(Response::Done)
@@ -1207,6 +1242,9 @@ impl Engine {
             .map_err(|_| invalid("malformed intent id"))?;
         let outcome: engram_core::IntentOutcome =
             outcome.parse().map_err(|_| invalid("unknown outcome"))?;
+        if self.is_run(id)? {
+            return Err(refused("a run is closed by its supervisor"));
+        }
         let now = Micros::now();
         // The gate needs the intent's repository, and the `repos` lock is never held while the
         // store lock is taken: read the id, then find its `Watched`, then write (design §4.1).
@@ -1300,8 +1338,10 @@ impl Engine {
             let page =
                 engram_store::queries::intent_timeline(s.conn(), w.repo_id, cursor, Some(limit))
                     .map_err(internal)?;
+            let mut intents: Vec<IntentSummary> = page.items.iter().map(summary_from).collect();
+            enrich_intents(s.conn(), w.repo_id, &mut intents).map_err(internal)?;
             Ok(IntentPage {
-                intents: page.items.iter().map(summary_from).collect(),
+                intents,
                 next_cursor: page.next.map(|c| format!("{}:{}", c.started_at.0, c.id)),
             })
         })
@@ -1309,7 +1349,12 @@ impl Engine {
 
     fn intent_get(&self, id: &str) -> RpcResult<IntentDetail> {
         let intent: IntentId = id.parse().map_err(|_| invalid("malformed intent id"))?;
-        self.with_store(|s| {
+        // A run whose supervisor vanished is abandoned before it is read, so `show` agrees with
+        // `restore`.
+        if let Some(run) = self.run_row(intent)? {
+            self.reconcile_quietly(Some(run.repo));
+        }
+        let mut detail = self.with_store(|s| {
             let c = s.conn();
             let (summary, body) = c
                 .query_row(
@@ -1337,6 +1382,9 @@ impl Engine {
                                 bursts: r.get(10)?,
                                 files: r.get(11)?,
                                 latest_snapshot: r.get(12)?,
+                                kind: None,
+                                in_run: None,
+                                run_candidates: Vec::new(),
                             },
                             r.get::<_, Option<String>>(9)?,
                         ))
@@ -1368,8 +1416,11 @@ impl Engine {
                 summary,
                 body,
                 paths,
+                run: None,
             })
-        })
+        })?;
+        self.add_run_info(&mut detail, intent)?;
+        Ok(detail)
     }
 
     // -----------------------------------------------------------------------
@@ -1677,6 +1728,10 @@ impl Engine {
     }
 
     fn intent_latest_snapshot(&self, intent: IntentId) -> RpcResult<Option<String>> {
+        // A run's "after" is its end snapshot; it has no bursts to ask.
+        if let Some(end) = self.run_end_snapshot(intent)? {
+            return Ok(Some(end));
+        }
         self.with_store(|s| {
             Ok(s.conn()
                 .query_row(
@@ -1883,6 +1938,7 @@ impl Engine {
     /// to, named in full because short ids are refused.
     fn effective_filter(
         &self,
+        w: &Arc<Watched>,
         id: &str,
         paths: &[String],
         target: &SnapshotId,
@@ -1893,6 +1949,18 @@ impl Engine {
         if let Ok(intent) = id.parse::<IntentId>()
             && self.intent_exists(intent)?
         {
+            // A run owns no bursts: its scope is the difference between its start and end
+            // snapshots, minus what something else may have caused (design 5.3).
+            if self.run_row(intent)?.is_some() {
+                let scope = self.run_scope(w, intent)?;
+                if let Some(refusal) = run_restore_refusal(id, &scope) {
+                    return Err(refusal);
+                }
+                if scope.auto.is_empty() {
+                    return Err(empty_run_restore(id, &scope));
+                }
+                return path_filter(&scope.auto);
+            }
             let touched = self.intent_touched_paths(intent)?;
             if touched.is_empty() {
                 return Err(empty_intent_restore(id, target));
@@ -1910,10 +1978,12 @@ impl Engine {
         paths: &[String],
     ) -> RpcResult<PlanResult> {
         let w = self.resolve(repo)?;
+        // Before the target is resolved: a killed run's end snapshot appears here.
+        self.reconcile_quietly(Some(w.repo_id));
         let (target_id, target) = self.resolve_tree(&w, id, before)?;
         let worktree = w.open_worktree()?;
         // Before the capture, so a refused plan writes no pre-restore snapshot.
-        let filter = self.effective_filter(id, paths, &target_id)?;
+        let filter = self.effective_filter(&w, id, paths, &target_id)?;
 
         // The current state, captured as a real snapshot: it is both the diff base and the
         // pre-image the restore would be undone from.
@@ -1941,6 +2011,7 @@ impl Engine {
         }
 
         let omissions = self.omissions_for(&target_id)?;
+        let (contested, notes) = self.run_plan_extras(&w, id, paths)?;
         Ok(PlanResult {
             target_snapshot: target_id.to_string(),
             pre_image_tree: pre.tree.to_string(),
@@ -1950,6 +2021,8 @@ impl Engine {
             filtered_out: u32::try_from(plan.filtered_out).unwrap_or(u32::MAX),
             omissions,
             needs_confirmation: plan.needs_confirmation(),
+            contested,
+            notes,
             coupled,
         })
     }
@@ -2195,6 +2268,10 @@ impl Engine {
         if let Ok(intent) = id.parse::<IntentId>()
             && self.intent_exists(intent)?
         {
+            // A run owns no bursts; its files are its automatic scope.
+            if self.run_row(intent)?.is_some() {
+                return Ok(self.run_scope(w, intent)?.auto);
+            }
             return self.intent_touched_paths(intent);
         }
 
@@ -2233,10 +2310,11 @@ impl Engine {
         requester: RestoreRequester,
     ) -> RpcResult<RestoreResult> {
         let w = self.resolve(repo)?;
+        self.reconcile_quietly(Some(w.repo_id));
         let (target_id, target) = self.resolve_tree(&w, id, before)?;
         // The same scoping rule the plan used. Applying something wider than what was previewed
         // would make `--dry-run` a lie.
-        let filter = self.effective_filter(id, paths, &target_id)?;
+        let filter = self.effective_filter(&w, id, paths, &target_id)?;
         // What the restore was, for the synced event (design §6.5). The same existence check
         // `resolve_tree` used: an id is an intent only if such a row exists.
         let intent = match id.parse::<IntentId>() {
@@ -3416,6 +3494,9 @@ fn summary_from(i: &engram_store::queries::IntentSummary) -> IntentSummary {
         bursts: i.burst_count,
         before_snapshot: i.before_snapshot_id.map(|s| s.to_string()),
         latest_snapshot: None,
+        kind: None,
+        in_run: None,
+        run_candidates: Vec::new(),
     }
 }
 

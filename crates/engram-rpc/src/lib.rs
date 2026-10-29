@@ -257,6 +257,59 @@ pub enum Call {
     /// Delete dead-lettered outbox rows (only those; no event row, history or worktree).
     SyncClearDead,
 
+    // ---- supervised runs and sessions (`engram run`, `engram rewind`) -------------------
+    //
+    // None of these writes the working tree, so none is mutating or destructive. None has a
+    // route in `engramd/src/http.rs` and none is an MCP tool.
+    /// Start a supervised run: take the start snapshot and record the run. The arguments of
+    /// the command never travel here except as [`RedactedArgs`], and only when the user
+    /// passed `--record-args`.
+    RunBegin {
+        /// A repository, or a path inside one. `None` resolves like every other call.
+        path: Option<String>,
+        /// The child's working directory.
+        cwd: String,
+        /// Already redacted by the CLI; the daemon redacts again.
+        label: String,
+        agent: String,
+        /// The command name as typed, redacted.
+        argv0: String,
+        /// Number of arguments including `argv[0]`.
+        argc: u32,
+        args: Option<RedactedArgs>,
+        pid: u32,
+    },
+    /// "The supervisor is alive." Sent every 30 s on a connection of its own.
+    RunHeartbeat {
+        run_id: String,
+    },
+    /// The child is gone: take the end snapshot and close the run. Idempotent.
+    RunEnd {
+        run_id: String,
+        /// When the supervisor reaped the child (microseconds since the epoch).
+        exited_at: i64,
+        exit: RunExit,
+    },
+    /// The recorded arguments of a run (empty unless `--record-args` was used).
+    RunArgs {
+        id: String,
+    },
+    /// Sessions (Claude Code, Cursor, runs) of a repository, newest activity first.
+    SessionList {
+        path: Option<String>,
+        limit: Option<u32>,
+    },
+    /// The prompts of one session, newest first, with their changed files.
+    SessionPrompts {
+        path: Option<String>,
+        session: String,
+        limit: Option<u32>,
+        /// Most files listed per prompt (default 200, at most 5 000).
+        files_cap: Option<u32>,
+        /// Return only this prompt and newer ones.
+        from: Option<String>,
+    },
+
     /// Shut the daemon down. Used by tests and `engram daemon --stop`.
     Shutdown,
 }
@@ -303,6 +356,12 @@ impl Call {
             Self::SyncStatus => "sync.status",
             Self::SyncDeadLetters => "sync.dead_letters",
             Self::SyncClearDead => "sync.clear_dead",
+            Self::RunBegin { .. } => "run.begin",
+            Self::RunHeartbeat { .. } => "run.heartbeat",
+            Self::RunEnd { .. } => "run.end",
+            Self::RunArgs { .. } => "run.args",
+            Self::SessionList { .. } => "session.list",
+            Self::SessionPrompts { .. } => "session.prompts",
             Self::Shutdown => "shutdown",
         }
     }
@@ -349,6 +408,12 @@ impl Call {
             | Self::SyncStatus
             | Self::SyncDeadLetters
             | Self::SyncClearDead
+            | Self::RunBegin { .. }
+            | Self::RunHeartbeat { .. }
+            | Self::RunEnd { .. }
+            | Self::RunArgs { .. }
+            | Self::SessionList { .. }
+            | Self::SessionPrompts { .. }
             | Self::Shutdown => false,
         }
     }
@@ -361,7 +426,18 @@ impl Call {
     /// irreversibly, so it cannot be treated as a read either. Two questions, two answers.
     #[must_use]
     pub fn is_destructive(&self) -> bool {
-        matches!(self, Self::GcRun { dry_run: false, .. })
+        match self {
+            Self::GcRun { dry_run, .. } => !dry_run,
+            // The run and session calls are listed so a new call has to be classified here
+            // too. A run writes a snapshot and two rows; it removes nothing.
+            Self::RunBegin { .. }
+            | Self::RunHeartbeat { .. }
+            | Self::RunEnd { .. }
+            | Self::RunArgs { .. }
+            | Self::SessionList { .. }
+            | Self::SessionPrompts { .. } => false,
+            _ => false,
+        }
     }
 }
 
@@ -446,6 +522,11 @@ pub enum Response {
     SyncRepo(SyncRepoInfo),
     SyncDeadLetters(Vec<DeadLetterInfo>),
     SyncCleared(SyncCleared),
+    RunStarted(RunStarted),
+    RunEnded(RunEnded),
+    RunArgs(Vec<String>),
+    Sessions(Vec<SessionSummary>),
+    SessionView(SessionView),
     Done,
 }
 
@@ -783,6 +864,16 @@ pub struct IntentSummary {
     /// What `restore --before` targets. `None` means the operation cannot be offered.
     pub before_snapshot: Option<String>,
     pub latest_snapshot: Option<String>,
+    /// `"run"` for a supervised run. Absent for every other intent, so their JSON is
+    /// byte-identical to what older daemons wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// For an adapter prompt: the full id of the one run that contains it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_run: Option<String>,
+    /// For an adapter prompt inside two or more runs: all their ids. Linked to none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_candidates: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -790,6 +881,10 @@ pub struct IntentDetail {
     pub summary: IntentSummary,
     pub body: Option<String>,
     pub paths: Vec<PathChange>,
+    /// Set for a supervised run only. Boxed so `IntentDetail`, and with it every
+    /// [`Response`], stays the size it was; `Box` is transparent to serde.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<Box<RunInfo>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -851,12 +946,195 @@ pub struct PlanResult {
     pub filtered_out: u32,
     pub omissions: Vec<String>,
     pub needs_confirmation: bool,
+    /// Paths a run restore leaves out because another run, an MCP-declared intent or an
+    /// Engram restore also touched them during the run. Listed, never silently dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contested: Vec<ContestedPath>,
+    /// Plain-language caveats about the scope (an approximate end, a moved HEAD, a path
+    /// changed again later).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Files this restore will **not** touch that historically moved with the ones it will.
     ///
     /// Only populated for a path-scoped restore, which is the only case where it means
     /// anything: a whole-worktree restore has no outside. These are the paths most likely to
     /// be left disagreeing with what was just reverted.
     pub coupled: Vec<Coupled>,
+}
+
+/// The arguments of a supervised command, after the secret scanner and the sensitive-flag
+/// mask. A newtype so that `{:?}` on a `Call` (which the daemon logs on failure) prints a
+/// count and never the arguments.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct RedactedArgs(Vec<String>);
+
+impl RedactedArgs {
+    #[must_use]
+    pub fn new(args: Vec<String>) -> Self {
+        Self(args)
+    }
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+    #[must_use]
+    pub fn into_inner(self) -> Vec<String> {
+        self.0
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for RedactedArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RedactedArgs({})", self.0.len())
+    }
+}
+
+/// How the supervised child ended.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunExit {
+    Exited {
+        code: i32,
+    },
+    Signaled {
+        signal: i32,
+    },
+    /// The supervisor never started the child (a signal arrived during setup).
+    NotStarted,
+}
+
+/// Reply to [`Call::RunBegin`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunStarted {
+    pub run_id: String,
+    pub repo_root: String,
+    pub before_snapshot: String,
+    pub started_at: i64,
+    /// True when this call attached the repository.
+    pub attached_now: bool,
+    pub snapshot_ms: u64,
+}
+
+/// A path a run restore leaves out, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContestedPath {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Reply to [`Call::RunEnd`]: what the run changed, and what is ambiguous about it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunEnded {
+    pub run_id: String,
+    /// `exited`, `signaled` or `not_started`.
+    pub state: String,
+    pub end_snapshot: Option<String>,
+    /// Why there is no end snapshot, when there is none. The run is closed regardless.
+    pub end_error: Option<String>,
+    /// Paths that differ between the start and end snapshot.
+    pub changed_paths: u32,
+    /// Paths a restore of this run would revert on its own.
+    pub auto_paths: u32,
+    pub contested_paths: u32,
+    /// At most 10.
+    pub contested_sample: Vec<ContestedPath>,
+    /// Overlapping runs that are still running. While any exist the contested set is not
+    /// final, and the counts above leave it out.
+    pub overlap_pending: Vec<String>,
+    pub head_moved: bool,
+    pub snapshot_ms: u64,
+    pub diff_ms: u64,
+    /// Why the change summary is missing, when it is. The run is closed regardless.
+    pub diff_error: Option<String>,
+}
+
+/// What `show` knows about a run beyond the intent row. Never the arguments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunInfo {
+    /// `running`, `exited`, `signaled`, `not_started` or `abandoned`.
+    pub state: String,
+    pub argv0: String,
+    pub argc: u32,
+    pub cwd_rel: Option<String>,
+    pub exit_code: Option<i32>,
+    pub exit_signal: Option<i32>,
+    pub end_snapshot: Option<String>,
+    /// False when the end snapshot is only the nearest earlier one.
+    pub end_exact: bool,
+    pub changed_paths: Option<u32>,
+    pub auto_paths: u32,
+    /// At most 50.
+    pub contested: Vec<ContestedPath>,
+    pub contested_total: u32,
+    pub editor_excluded_total: u32,
+    pub overlap_pending: Vec<String>,
+    pub notes: Vec<String>,
+    pub head_moved: bool,
+    /// Ids of the adapter prompts inside this run.
+    pub linked_prompts: Vec<String>,
+    /// `burst`-kind snapshots taken between the start and end snapshot.
+    pub snapshots_in_window: u32,
+    /// True when `--record-args` stored arguments (read with [`Call::RunArgs`]).
+    pub args_recorded: bool,
+}
+
+/// Whether a session's conversation can be forked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationSupport {
+    pub supported: bool,
+    pub reason: Option<String>,
+    /// The repository's Cursor store paths, for a Cursor session.
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    /// `claude_code`, `cursor` or `run`.
+    pub kind: String,
+    pub agent: Option<String>,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub prompts: u32,
+    /// For a run session: the run's id.
+    pub run: Option<String>,
+    pub conversation: ConversationSupport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptRow {
+    pub id: String,
+    pub title: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub source_ref: Option<String>,
+    pub before_snapshot: Option<String>,
+    /// True for adapter prompts: their "before" is the nearest earlier snapshot.
+    pub before_approximate: bool,
+    pub files: Vec<String>,
+    pub files_total: u32,
+    pub editor_excluded: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_candidates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionView {
+    pub session: SessionSummary,
+    pub prompts: Vec<PromptRow>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2730,5 +3008,308 @@ mod tests {
             "a view result type gained a serde default; an absent number must stay absent: \
              {offenders:?}"
         );
+    }
+
+    // ---- supervised runs and sessions ------------------------------------------------
+
+    fn run_calls() -> Vec<Call> {
+        vec![
+            Call::RunBegin {
+                path: Some("/w".into()),
+                cwd: "/w/sub".into(),
+                label: "tests".into(),
+                agent: "aider".into(),
+                argv0: "aider".into(),
+                argc: 3,
+                args: Some(RedactedArgs::new(vec!["--yes".into(), "x".into()])),
+                pid: 4242,
+            },
+            Call::RunHeartbeat {
+                run_id: "01JRUN".into(),
+            },
+            Call::RunEnd {
+                run_id: "01JRUN".into(),
+                exited_at: 1_700_000_000_000_000,
+                exit: RunExit::Exited { code: 7 },
+            },
+            Call::RunEnd {
+                run_id: "01JRUN".into(),
+                exited_at: 1,
+                exit: RunExit::Signaled { signal: 15 },
+            },
+            Call::RunEnd {
+                run_id: "01JRUN".into(),
+                exited_at: 1,
+                exit: RunExit::NotStarted,
+            },
+            Call::RunArgs {
+                id: "01JRUN".into(),
+            },
+            Call::SessionList {
+                path: None,
+                limit: Some(20),
+            },
+            Call::SessionPrompts {
+                path: None,
+                session: "s".into(),
+                limit: Some(50),
+                files_cap: Some(200),
+                from: Some("01JP".into()),
+            },
+        ]
+    }
+
+    #[test]
+    fn run_and_session_calls_are_neither_mutating_nor_destructive() {
+        for c in run_calls() {
+            assert!(!c.is_mutating(), "{} must not be mutating", c.method());
+            assert!(
+                !c.is_destructive(),
+                "{} must not be destructive",
+                c.method()
+            );
+        }
+    }
+
+    #[test]
+    fn run_and_session_calls_have_their_documented_method_names_and_stay_unique() {
+        let names: Vec<&str> = run_calls().iter().map(Call::method).collect();
+        for want in [
+            "run.begin",
+            "run.heartbeat",
+            "run.end",
+            "run.args",
+            "session.list",
+            "session.prompts",
+        ] {
+            assert!(names.contains(&want), "missing {want}: {names:?}");
+        }
+        let existing = [
+            "restore.plan",
+            "restore.apply",
+            "intent.begin",
+            "intent.end",
+            "snapshot.checkpoint",
+        ];
+        for n in &names {
+            assert!(
+                !existing.contains(n),
+                "{n} collides with an existing method"
+            );
+        }
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            6,
+            "run.end appears three times in the sample, the rest once"
+        );
+    }
+
+    #[test]
+    fn every_run_and_session_call_round_trips_through_the_envelope() {
+        for (i, c) in run_calls().into_iter().enumerate() {
+            let json = serde_json::to_string(&Envelope {
+                id: i as u64,
+                call: c.clone(),
+            })
+            .unwrap();
+            let back: Envelope = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.id, i as u64);
+            assert_eq!(back.call.method(), c.method());
+            // Same JSON after the round trip.
+            assert_eq!(
+                serde_json::to_string(&Envelope {
+                    id: i as u64,
+                    call: back.call
+                })
+                .unwrap(),
+                json
+            );
+        }
+    }
+
+    #[test]
+    fn redacted_args_debug_prints_a_count_and_never_the_arguments() {
+        let args = RedactedArgs::new(vec!["--password".into(), "hunter2CANARY".into()]);
+        assert_eq!(format!("{args:?}"), "RedactedArgs(2)");
+        let call = Call::RunBegin {
+            path: None,
+            cwd: "/w".into(),
+            label: "l".into(),
+            agent: "a".into(),
+            argv0: "tool".into(),
+            argc: 3,
+            args: Some(args),
+            pid: 1,
+        };
+        let shown = format!("{call:?}");
+        assert!(shown.contains("RedactedArgs(2)"), "{shown}");
+        assert!(!shown.contains("hunter2CANARY"), "{shown}");
+        assert!(!shown.contains("--password"), "{shown}");
+    }
+
+    #[test]
+    fn redacted_args_serialise_as_a_plain_array() {
+        let json = serde_json::to_string(&RedactedArgs::new(vec!["a".into(), "b".into()])).unwrap();
+        assert_eq!(json, r#"["a","b"]"#);
+        let back: RedactedArgs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.as_slice(), ["a", "b"]);
+    }
+
+    fn summary() -> IntentSummary {
+        IntentSummary {
+            id: "01J".into(),
+            title: "t".into(),
+            source: "adapter".into(),
+            agent: Some("claude-code".into()),
+            status: "closed".into(),
+            confidence: 80,
+            started_at: 10,
+            ended_at: Some(20),
+            files: 2,
+            bursts: 1,
+            before_snapshot: Some("01B".into()),
+            latest_snapshot: None,
+            kind: None,
+            in_run: None,
+            run_candidates: vec![],
+        }
+    }
+
+    const TODAYS_SUMMARY: &str = r#"{"id":"01J","title":"t","source":"adapter","agent":"claude-code","status":"closed","confidence":80,"started_at":10,"ended_at":20,"files":2,"bursts":1,"before_snapshot":"01B","latest_snapshot":null}"#;
+
+    #[test]
+    fn an_intent_summary_without_the_new_fields_is_byte_identical_to_todays() {
+        assert_eq!(serde_json::to_string(&summary()).unwrap(), TODAYS_SUMMARY);
+    }
+
+    #[test]
+    fn an_intent_detail_without_a_run_is_byte_identical_to_todays() {
+        let d = IntentDetail {
+            summary: summary(),
+            body: None,
+            paths: vec![PathChange {
+                path: "a.rs".into(),
+                change: "modify".into(),
+                origin: "fs_write".into(),
+            }],
+            run: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&d).unwrap(),
+            format!(
+                r#"{{"summary":{TODAYS_SUMMARY},"body":null,"paths":[{{"path":"a.rs","change":"modify","origin":"fs_write"}}]}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_plan_result_without_contested_or_notes_is_byte_identical_to_todays() {
+        let p = PlanResult {
+            target_snapshot: "01T".into(),
+            pre_image_tree: "tree".into(),
+            ops: 1,
+            summary: "1 write".into(),
+            paths: vec!["a.rs".into()],
+            filtered_out: 0,
+            omissions: vec![],
+            needs_confirmation: false,
+            contested: vec![],
+            notes: vec![],
+            coupled: vec![],
+        };
+        assert_eq!(
+            serde_json::to_string(&p).unwrap(),
+            r#"{"target_snapshot":"01T","pre_image_tree":"tree","ops":1,"summary":"1 write","paths":["a.rs"],"filtered_out":0,"omissions":[],"needs_confirmation":false,"coupled":[]}"#
+        );
+    }
+
+    #[test]
+    fn replies_from_an_older_daemon_without_the_new_fields_still_parse() {
+        let s: IntentSummary = serde_json::from_str(TODAYS_SUMMARY).unwrap();
+        assert_eq!((s.kind, s.in_run, s.run_candidates), (None, None, vec![]));
+        let d: IntentDetail = serde_json::from_str(&format!(
+            r#"{{"summary":{TODAYS_SUMMARY},"body":null,"paths":[]}}"#
+        ))
+        .unwrap();
+        assert!(d.run.is_none());
+        let p: PlanResult = serde_json::from_str(
+            r#"{"target_snapshot":"t","pre_image_tree":"p","ops":0,"summary":"","paths":[],"filtered_out":0,"omissions":[],"needs_confirmation":false,"coupled":[]}"#,
+        )
+        .unwrap();
+        assert!(p.contested.is_empty() && p.notes.is_empty());
+    }
+
+    #[test]
+    fn the_new_fields_appear_only_when_set_and_survive_a_round_trip() {
+        let mut s = summary();
+        s.kind = Some("run".into());
+        s.in_run = Some("01RUN".into());
+        s.run_candidates = vec!["01A".into(), "01B".into()];
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""kind":"run""#), "{json}");
+        assert!(json.contains(r#""in_run":"01RUN""#), "{json}");
+        assert!(json.contains(r#""run_candidates":["01A","01B"]"#), "{json}");
+        let back: IntentSummary = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.run_candidates, ["01A", "01B"]);
+    }
+
+    #[test]
+    fn run_replies_round_trip() {
+        let ended = Response::RunEnded(RunEnded {
+            run_id: "01R".into(),
+            state: "exited".into(),
+            end_snapshot: Some("01S".into()),
+            end_error: None,
+            changed_paths: 3,
+            auto_paths: 1,
+            contested_paths: 2,
+            contested_sample: vec![ContestedPath {
+                path: "shared.txt".into(),
+                reason: "also changed during run 01X".into(),
+            }],
+            overlap_pending: vec![],
+            head_moved: false,
+            snapshot_ms: 12,
+            diff_ms: 3,
+            diff_error: None,
+        });
+        let json = serde_json::to_string(&Reply {
+            id: 1,
+            outcome: Outcome::ok(ended),
+        })
+        .unwrap();
+        let back: Reply = serde_json::from_str(&json).unwrap();
+        match back.outcome {
+            Outcome::Ok(r) => match *r {
+                Response::RunEnded(e) => {
+                    assert_eq!(e.contested_sample[0].path, "shared.txt");
+                    assert_eq!(e.changed_paths, 3);
+                }
+                other => panic!("{other:?}"),
+            },
+            Outcome::Err(e) => panic!("{e:?}"),
+        }
+        let sessions = Response::Sessions(vec![SessionSummary {
+            id: "s".into(),
+            kind: "claude_code".into(),
+            agent: None,
+            first_at: 1,
+            last_at: 2,
+            prompts: 3,
+            run: None,
+            conversation: ConversationSupport {
+                supported: true,
+                reason: None,
+                sources: vec![],
+            },
+        }]);
+        let json = serde_json::to_string(&sessions).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Response>(&json).unwrap(),
+            Response::Sessions(v) if v[0].prompts == 3
+        ));
     }
 }

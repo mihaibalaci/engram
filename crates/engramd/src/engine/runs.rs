@@ -25,6 +25,12 @@ use engram_git::{MemoryCache, Snapshot, Worktree};
 use super::{Engine, RpcResult, internal};
 use crate::repo::Watched;
 
+mod lifecycle;
+mod scope;
+
+pub(super) use lifecycle::RunBeginArgs;
+pub(super) use scope::{empty_run_restore, enrich_intents, run_restore_refusal};
+
 /// How often a boundary scan re-checks for a restore in flight.
 const RESTORE_POLL: Duration = Duration::from_millis(50);
 /// The longest a boundary scan waits for a restore in flight before giving up.
@@ -45,7 +51,6 @@ impl Engine {
     /// re-scanned for secrets. Waits (at most [`RESTORE_WAIT`]) while a restore is rewriting
     /// files, so it never records a half-restored tree. `note` is fixed text chosen by the
     /// caller; it becomes the synced `label`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn capture_boundary(
         &self,
         w: &Arc<Watched>,
@@ -242,7 +247,7 @@ mod tests {
     use super::{RESTORE_IN_PROGRESS, scan_hook};
     use crate::repo::Watched;
 
-    fn git_repo() -> tempfile::TempDir {
+    pub(super) fn git_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let out = std::process::Command::new("git")
             .current_dir(dir.path())
@@ -256,16 +261,16 @@ mod tests {
         dir
     }
 
-    struct Fx {
-        _dir: tempfile::TempDir,
-        engine: Arc<Engine>,
-        w: Arc<Watched>,
-        root: PathBuf,
+    pub(super) struct Fx {
+        pub(super) _dir: tempfile::TempDir,
+        pub(super) engine: Arc<Engine>,
+        pub(super) w: Arc<Watched>,
+        pub(super) root: PathBuf,
     }
 
     /// A registered repository with no watch thread, so every write is driven by hand and
     /// nothing races the assertions. Also what makes "no watcher event" literally true.
-    fn fx(client: bool, opted_in: bool) -> Fx {
+    pub(super) fn fx(client: bool, opted_in: bool) -> Fx {
         fx_in(
             git_repo(),
             Store::open_in_memory().unwrap(),
@@ -275,7 +280,7 @@ mod tests {
     }
 
     /// [`fx`] over a repository and store the caller built.
-    fn fx_in(dir: tempfile::TempDir, store: Store, client: bool, opted_in: bool) -> Fx {
+    pub(super) fn fx_in(dir: tempfile::TempDir, store: Store, client: bool, opted_in: bool) -> Fx {
         let root = dir.path().canonicalize().unwrap();
         let engine = Engine::new(store);
         engine.sync_gate.set_client(client);
@@ -314,17 +319,17 @@ mod tests {
     }
 
     /// What attach does: a first full snapshot, which also gives the incremental chain its base.
-    fn baseline(f: &Fx) -> engram_git::Snapshot {
+    pub(super) fn baseline(f: &Fx) -> engram_git::Snapshot {
         f.engine
             .capture(&f.w, SnapshotKind::Boundary, None, None, None)
             .unwrap()
     }
 
-    fn root_str(f: &Fx) -> String {
+    pub(super) fn root_str(f: &Fx) -> String {
         f.root.display().to_string()
     }
 
-    fn write(f: &Fx, rel: &str, body: &str) {
+    pub(super) fn write(f: &Fx, rel: &str, body: &str) {
         let p = f.root.join(rel);
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir).unwrap();
@@ -343,13 +348,13 @@ mod tests {
         Some(read_blob(&wt, oid).unwrap())
     }
 
-    fn count(engine: &Engine, query: &str) -> i64 {
+    pub(super) fn count(engine: &Engine, query: &str) -> i64 {
         engine
             .with_store(|s| Ok(s.conn().query_row(query, [], |r| r.get(0)).unwrap()))
             .unwrap()
     }
 
-    fn snapshot_rows(engine: &Engine) -> i64 {
+    pub(super) fn snapshot_rows(engine: &Engine) -> i64 {
         count(engine, "SELECT COUNT(*) FROM snapshot")
     }
 
@@ -367,7 +372,7 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    fn changed(paths: &[&str]) -> BTreeSet<RelPath> {
+    pub(super) fn changed(paths: &[&str]) -> BTreeSet<RelPath> {
         paths.iter().map(|p| RelPath::new(*p).unwrap()).collect()
     }
 
@@ -1235,3 +1240,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod run_tests;

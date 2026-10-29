@@ -608,6 +608,17 @@ async function planRestore(id, before, title) {
     body.push(banner("danger",
       plan.omissions.length + " path(s) were never captured and cannot be restored: " + plan.omissions.join(", ")));
   }
+  // A run restore leaves out what another run, an MCP-declared intent or an Engram restore also
+  // touched. Said here, because the user may want one of those paths anyway.
+  if (plan.contested && plan.contested.length) {
+    body.push(banner("warn",
+      plan.contested.length + " path(s) changed while another run or agent was active and will NOT be restored. " +
+      "Use `engram restore --before " + id + " --paths ...` to include one."));
+    body.push(el("div", { class: "plan" }, plan.contested.map((c) => c.path + " (" + c.reason + ")").join("\n")));
+  }
+  for (const n of plan.notes || []) {
+    body.push(el("p", { class: "note" }, n));
+  }
   // What this restore leaves behind. On the dialog rather than after it, because it can change
   // the answer: a user who sees three tightly coupled files being stranded may widen the
   // restore or decline it.

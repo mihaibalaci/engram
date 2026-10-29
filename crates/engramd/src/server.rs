@@ -87,6 +87,11 @@ pub fn run(store: Store, socket: &Path, lock: &Path, state_dir: &Path) -> Result
         Err(e) => tracing::warn!(%e, "web ui unavailable"),
     }
 
+    // A run whose supervisor died while no daemon was listening is found here, not on the next
+    // `engram run`. Best effort, on the main thread, before the accept loop.
+    if let Err(e) = engine.reconcile_stale_runs(None) {
+        tracing::warn!(error = %e.message, "could not reconcile stale runs at start");
+    }
     // Re-attach what was being watched before this start, on its own thread so the socket is
     // already answering while a large repository takes its boundary snapshot (R-FX-1.2).
     let reattach = {

@@ -59,6 +59,14 @@ impl Connection {
         })
     }
 
+    /// Replace the read timeout (300 s by default). A caller that must not wait that long,
+    /// such as the supervisor closing a run after its child has already exited, sets a
+    /// shorter one; a timed-out `recv` surfaces as [`TransportError::Io`].
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<(), TransportError> {
+        self.reader.get_ref().set_read_timeout(Some(timeout))?;
+        Ok(())
+    }
+
     pub fn send<T: Serialize>(&mut self, value: &T) -> Result<(), TransportError> {
         let line = serde_json::to_string(value)?;
         debug_assert!(!line.contains('\n'), "framing assumes no raw newlines");
@@ -153,5 +161,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = Connection::connect(dir.path().join("nope.sock")).unwrap_err();
         assert!(matches!(err, TransportError::Io(_)));
+    }
+
+    #[test]
+    fn a_shorter_read_timeout_turns_a_silent_peer_into_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Say nothing, and keep the connection open until the client has given up.
+            std::thread::sleep(Duration::from_millis(600));
+            drop(stream);
+        });
+        let mut conn = Connection::connect(&path).unwrap();
+        conn.set_read_timeout(Duration::from_millis(100)).unwrap();
+        let started = std::time::Instant::now();
+        let err = conn.recv::<Msg>().unwrap_err();
+        assert!(matches!(err, TransportError::Io(_)), "{err:?}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        server.join().unwrap();
     }
 }
