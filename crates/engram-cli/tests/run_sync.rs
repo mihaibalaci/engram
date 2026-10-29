@@ -365,7 +365,7 @@ fn the_server_gets_the_run_as_redacted_intent_metadata_and_two_snapshots() {
         .iter()
         .filter(|(k, id, _)| k == "intent" && *id == run_id)
         .map(|(_, _, e)| e.clone())
-        .last()
+        .next_back()
         .expect("the run's intent");
     assert_eq!(intent["data"]["adapter"], "other", "{intent}");
     assert_eq!(intent["data"]["source"], "manual", "{intent}");

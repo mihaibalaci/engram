@@ -710,3 +710,115 @@ fn a_late_attempt_never_waits_longer_than_what_is_left() {
         [Duration::from_secs(30), Duration::from_secs(14)]
     );
 }
+
+// ---- the end block ----------------------------------------------------------------------------------------------
+
+fn facts<'a>(exit: RunExit, json: bool) -> render::RunFacts<'a> {
+    render::RunFacts {
+        run_id: "01RUNID",
+        label: "demo",
+        agent: "claude",
+        start_snapshot: "01START",
+        exit,
+        duration: Duration::from_millis(12_400),
+        quiet: false,
+        json,
+    }
+}
+
+#[test]
+fn the_end_block_names_the_run_the_snapshots_the_undo_command_and_the_limits() {
+    let mut e = ended();
+    e.changed_paths = 4;
+    e.auto_paths = 3;
+    e.contested_paths = 1;
+    e.contested_sample = vec![engram_rpc::ContestedPath {
+        path: "shared.txt".into(),
+        reason: "also changed during run 01OTHER".into(),
+    }];
+    let text = render::run_end(&facts(RunExit::Exited { code: 3 }, false), &e);
+    for needle in [
+        "engram run: finished (exit 3) in 12.4s",
+        "run       01RUNID   label \"demo\"   agent claude",
+        "snapshots start 01START  end S",
+        "4 path(s) between the two snapshots; 3 would be restored automatically, 1 contested",
+        "contested shared.txt (also changed during run 01OTHER)",
+        "undo      engram restore --before 01RUNID --dry-run",
+        "engram adapters",
+        "attribution is by time window",
+    ] {
+        assert!(text.contains(needle), "{needle}:\n{text}");
+    }
+}
+
+#[test]
+fn the_end_block_says_so_when_contested_paths_are_not_known_yet() {
+    let mut e = ended();
+    e.changed_paths = 2;
+    e.overlap_pending = vec!["01OTHER".into()];
+    let text = render::run_end(&facts(RunExit::Exited { code: 0 }, false), &e);
+    assert!(
+        text.contains("contested paths unknown until run 01OTHER finishes"),
+        "{text}"
+    );
+    assert!(!text.contains("would be restored automatically"), "{text}");
+}
+
+#[test]
+fn the_end_block_describes_a_signal_and_a_missing_end_snapshot() {
+    let mut e = ended();
+    e.end_snapshot = None;
+    let text = render::run_end(&facts(RunExit::Signaled { signal: 15 }, false), &e);
+    assert!(text.contains("killed by signal 15 (SIGTERM)"), "{text}");
+    assert!(text.contains("end none"), "{text}");
+    assert!(
+        !text.contains("undo      engram restore"),
+        "no undo without an end snapshot: {text}"
+    );
+    let failure = render::run_end_failure("disk full");
+    assert!(
+        failure.contains("disk full") && failure.contains("restore --before"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn the_json_form_is_one_object_with_the_exit_status_and_the_daemons_summary() {
+    let text = render::run_end(&facts(RunExit::Exited { code: 3 }, true), &ended());
+    assert_eq!(text.lines().count(), 1);
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["run"]["id"], "01RUNID");
+    assert_eq!(v["run"]["exit_code"], 3);
+    assert_eq!(v["run"]["duration_ms"], 12_400);
+    assert_eq!(v["run"]["result"]["state"], "exited");
+}
+
+#[test]
+fn the_supervisors_production_code_has_no_debug_formatting_unwrap_expect_or_print_macros() {
+    // `{:?}` on a `Command` or an argument vector prints every argument; a panic from `unwrap` or
+    // `expect` with a formatted message can too; `eprintln!` panics when stderr is closed and
+    // `println!` would write to stdout, which `engram run` keeps empty. The production half of
+    // this file (before its test module) contains none of them; comment lines are skipped.
+    let source = include_str!("../supervise.rs");
+    let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+    for (n, line) in production.lines().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        for banned in [
+            ":?}",
+            ".unwrap()",
+            ".expect(",
+            "eprintln!",
+            "println!",
+            "dbg!",
+        ] {
+            assert!(
+                !code.contains(banned),
+                "supervise.rs:{} uses {banned}: {code}",
+                n + 1
+            );
+        }
+    }
+}
