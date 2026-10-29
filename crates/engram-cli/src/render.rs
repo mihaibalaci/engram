@@ -72,6 +72,8 @@ pub fn intents(page: &IntentPage) {
         let status = match i.status.as_str() {
             "open" => " [open]",
             "abandoned" => " [abandoned]",
+            // A run whose supervisor stopped reporting; `engram show` reconciles it.
+            "abandoned?" => " [abandoned?]",
             _ => "",
         };
         println!("{}  {}{}", short(&i.id), i.title, status);
@@ -88,6 +90,19 @@ pub fn intents(page: &IntentPage) {
         }
         if i.before_snapshot.is_none() {
             facts.push("no restore point".into());
+        }
+        if i.kind.as_deref() == Some("run") {
+            facts.push("run".into());
+        }
+        // Linked, never merged: a prompt inside one run says so; inside two or more it says it
+        // cannot tell which (design 6.2).
+        if let Some(run) = &i.in_run {
+            facts.push(format!("in run {run}"));
+        } else if !i.run_candidates.is_empty() {
+            facts.push(format!(
+                "ambiguous: in runs {}",
+                i.run_candidates.join(", ")
+            ));
         }
         println!("          {}", facts.join("  ·  "));
     }
@@ -130,14 +145,24 @@ pub fn intent_detail(d: &IntentDetail) {
             println!("  | {line}");
         }
     }
+    if let Some(run) = &d.run {
+        run_block(&i.id, i.before_snapshot.as_deref(), run);
+    }
     if !d.paths.is_empty() {
         println!();
         println!("  {} file(s):", d.paths.len());
+        let contested: std::collections::BTreeSet<&str> = d
+            .run
+            .as_ref()
+            .map(|r| r.contested.iter().map(|c| c.path.as_str()).collect())
+            .unwrap_or_default();
         for p in d.paths.iter().take(50) {
             // The one signal distinguishing a human edit from an agent's, shown because a
             // developer looking at a mixed session wants to know which files were theirs.
             let by = if p.origin == "editor_save" {
                 " (your edit)"
+            } else if contested.contains(p.path.as_str()) {
+                " (contested)"
             } else {
                 ""
             };
@@ -583,8 +608,15 @@ pub fn notices(n: &NoticeList) {
 }
 
 pub fn plan(p: &PlanResult) {
+    plan_for(p, None);
+}
+
+/// [`plan`] for a restore of `id`; `before` says whether it is `--before`. The id lets the
+/// contested-paths block print the exact command that would include one of them anyway.
+pub fn plan_for(p: &PlanResult, restore: Option<(&str, bool)>) {
     if p.ops == 0 {
         println!("Nothing to restore: the working tree already matches that snapshot.");
+        contested_block(p, restore);
         return;
     }
     println!(
@@ -607,10 +639,47 @@ pub fn plan(p: &PlanResult) {
             p.filtered_out
         );
     }
+    contested_block(p, restore);
     warn_omissions(&p.omissions);
     warn_coupled(&p.coupled);
     println!();
     println!("Your branch, HEAD and staged changes are not touched. This is undoable.");
+}
+
+/// Paths a run restore leaves out, and the notes about its scope (design 5.6).
+fn contested_block(p: &PlanResult, restore: Option<(&str, bool)>) {
+    if !p.contested.is_empty() {
+        println!();
+        println!(
+            "{} path(s) changed during this run are contested and will NOT be restored:",
+            p.contested.len()
+        );
+        let width = p
+            .contested
+            .iter()
+            .take(50)
+            .map(|c| c.path.len())
+            .max()
+            .unwrap_or(0);
+        for c in p.contested.iter().take(50) {
+            println!("  {:<width$}  {}", c.path, c.reason);
+        }
+        if p.contested.len() > 50 {
+            println!("  ... and {} more", p.contested.len() - 50);
+        }
+        if let Some((id, before)) = restore {
+            let flag = if before { " --before" } else { "" };
+            println!(
+                "To include one anyway:  engram restore{flag} {id} --paths {}",
+                shell_arg(&p.contested[0].path)
+            );
+        }
+        println!("Attribution is by time window. Engram cannot tell which process wrote a file.");
+    }
+    for note in &p.notes {
+        println!();
+        println!("Note: {note}");
+    }
 }
 
 pub fn restored(r: &RestoreResult) {
@@ -2270,4 +2339,124 @@ pub fn run_end_failure(end_error: &str) -> String {
          `restore --before` is unavailable for this run (it needs both snapshots); use `engram \
          snapshots` and `engram restore <snapshot> --paths …`."
     )
+}
+
+/// The run part of `engram show <run>` (design 5.7).
+fn run_block(id: &str, start: Option<&str>, run: &engram_rpc::RunInfo) {
+    println!();
+    let how = match (run.exit_code, run.exit_signal) {
+        (Some(code), _) => format!("{} (exit {code})", run.state),
+        (_, Some(sig)) => format!("{} (signal {sig}, SIG{})", run.state, signal_name(sig)),
+        _ => run.state.clone(),
+    };
+    println!("  run         {how}");
+    println!(
+        "  command     {} ({} word(s) including the command name; arguments are not stored{})",
+        run.argv0,
+        run.argc,
+        if run.args_recorded {
+            " unless recorded: `engram show <id> --args`"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "  started in  {}",
+        match run.cwd_rel.as_deref() {
+            Some("") => "the repository root".to_owned(),
+            Some(sub) => sub.to_owned(),
+            None => "a directory outside the repository".to_owned(),
+        }
+    );
+    println!(
+        "  start       {}",
+        start.map_or_else(
+            || "no 'before' snapshot".to_owned(),
+            |s| format!("snapshot {s}")
+        )
+    );
+    println!(
+        "  end         {}",
+        match (&run.end_snapshot, run.end_exact) {
+            (Some(s), true) => format!("snapshot {s}"),
+            (Some(s), false) => format!(
+                "snapshot {s} (approximate: the run's supervisor stopped reporting, so this is \
+                 the nearest earlier snapshot)"
+            ),
+            (None, _) => "no 'after' snapshot, so `restore --before` is unavailable".to_owned(),
+        }
+    );
+    if let Some(changed) = run.changed_paths {
+        println!(
+            "  changed     {changed} path(s); {} restorable automatically, {} contested, {} edited \
+             in an editor",
+            run.auto_paths, run.contested_total, run.editor_excluded_total
+        );
+    }
+    if !run.overlap_pending.is_empty() {
+        println!(
+            "  pending     contested paths are unknown until run {} finishes",
+            run.overlap_pending.join(", ")
+        );
+    }
+    for c in run.contested.iter().take(50) {
+        println!("  contested   {}  {}", c.path, c.reason);
+    }
+    if run.contested_total as usize > run.contested.len() {
+        println!(
+            "              ... and {} more",
+            run.contested_total as usize - run.contested.len()
+        );
+    }
+    for note in &run.notes {
+        println!("  note        {note}");
+    }
+    if run.head_moved {
+        println!(
+            "  note        HEAD moved during this run: files git rewrote are in the changed set."
+        );
+    }
+    if !run.linked_prompts.is_empty() {
+        println!(
+            "  prompts     {} linked by time window and agent family: {}",
+            run.linked_prompts.len(),
+            run.linked_prompts
+                .iter()
+                .map(|p| short(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if run.state == "running" {
+            println!("              (provisional: the run has not finished)");
+        }
+    }
+    println!(
+        "  snapshots   {} burst snapshot(s) taken between the two",
+        run.snapshots_in_window
+    );
+    println!("  undo        engram restore --before {id} --dry-run");
+    println!(
+        "  limits      attribution is by time window; Engram cannot tell which process wrote a file."
+    );
+}
+
+/// `engram show <run> --args`: the arguments stored with `--record-args`.
+pub fn run_args(args: &[String]) {
+    if args.is_empty() {
+        println!("No arguments were recorded for this run.");
+        println!("They are stored only when the run was started with `engram run --record-args`.");
+        return;
+    }
+    println!(
+        "{} recorded argument(s), after the secret scanner and the flag mask:",
+        args.len()
+    );
+    for a in args {
+        println!("  {a}");
+    }
+    println!();
+    println!("Stored on this machine only; never synced. The scanner knows token prefixes, so a");
+    println!(
+        "secret in a positional argument or after a short flag such as -p is stored as typed."
+    );
 }

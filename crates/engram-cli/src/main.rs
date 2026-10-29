@@ -63,7 +63,13 @@ enum Command {
         cursor: Option<String>,
     },
     /// One intent in detail.
-    Show { id: String },
+    Show {
+        id: String,
+        /// For a run started with `--record-args`: print the stored arguments (after the
+        /// secret scanner and the flag mask). Local only; never synced.
+        #[arg(long)]
+        args: bool,
+    },
     /// Snapshots, newest first.
     Snapshots {
         #[arg(long)]
@@ -715,7 +721,15 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
                 }
             });
         }
-        Command::Show { id } => {
+        Command::Show { id, args: true } => {
+            let r = c.call(Call::RunArgs { id: id.clone() })?;
+            emit(cli, &r, |r| {
+                if let Response::RunArgs(args) = r {
+                    render::run_args(args);
+                }
+            });
+        }
+        Command::Show { id, args: false } => {
             let r = c.call(Call::IntentGet { id: id.clone() })?;
             emit(cli, &r, |r| {
                 if let Response::Intent(d) = r {
@@ -769,7 +783,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
             if *dry_run {
                 emit(cli, &plan, |r| {
                     if let Response::Plan(p) = r {
-                        render::plan(p);
+                        render::plan_for(p, Some((id, *before)));
                     }
                 });
                 return Ok(());
@@ -787,7 +801,7 @@ fn run(cli: &Cli) -> Result<(), ClientError> {
             // 4000-file change the user did not expect is indistinguishable from data loss in
             // the moment.
             if !yes && p.needs_confirmation && !cli.json {
-                render::plan(p);
+                render::plan_for(p, Some((id, *before)));
                 println!();
                 if !confirm(&format!("Restore {} file(s)?", p.ops))? {
                     println!("Nothing changed.");
