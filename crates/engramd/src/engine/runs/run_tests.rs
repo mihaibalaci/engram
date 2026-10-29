@@ -1815,3 +1815,179 @@ fn the_dispatch_arms_reach_the_run_calls() {
     };
     assert_eq!(e.state, "exited");
 }
+
+// ---- sync -------------------------------------------------------------------------------------
+
+fn outbox_rows(f: &Fx) -> Vec<(String, String, i64)> {
+    f.engine
+        .with_store(|s| {
+            let mut stmt = s
+                .conn()
+                .prepare("SELECT kind, subject_id, touch FROM sync_outbox ORDER BY seq")
+                .map_err(crate::engine::internal)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(crate::engine::internal)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(crate::engine::internal)?;
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_run_of_an_opted_in_repository_enqueues_its_intent_and_both_snapshots() {
+    let f = fx(true, true);
+    let r = begin_as(&f, "ghp_LABELCANARY0123456789abcdef", "aider");
+    let after_begin = outbox_rows(&f);
+    assert!(
+        after_begin.contains(&("intent".to_owned(), r.run_id.clone(), 0)),
+        "the intent reference is written with the intent row: {after_begin:?}"
+    );
+    assert!(
+        after_begin
+            .iter()
+            .any(|(k, s, _)| k == "snapshot" && *s == r.before_snapshot)
+    );
+    let e = end(&f, &r.run_id);
+    let after_end = outbox_rows(&f);
+    assert!(
+        after_end.contains(&("intent".to_owned(), r.run_id.clone(), 1)),
+        "the end folds into the pending reference: {after_end:?}"
+    );
+    assert!(
+        after_end
+            .iter()
+            .any(|(k, s, _)| k == "snapshot" && Some(s) == e.end_snapshot.as_ref())
+    );
+    // Only intents and snapshots: nothing else is queued for a run, and no `run` kind exists.
+    assert!(
+        after_end
+            .iter()
+            .all(|(k, _, _)| k == "intent" || k == "snapshot"),
+        "{after_end:?}"
+    );
+    assert_eq!(
+        f.engine.sync_gate.outbox_len(),
+        u64::try_from(count(
+            &f.engine,
+            "SELECT COUNT(*) FROM sync_outbox WHERE state = 'pending'"
+        ))
+        .unwrap()
+    );
+}
+
+#[test]
+fn a_run_of_a_repository_that_is_not_opted_in_enqueues_nothing() {
+    for (client, opted_in) in [(true, false), (false, false), (false, true)] {
+        let f = fx(client, opted_in);
+        let r = begin(&f);
+        end(&f, &r.run_id);
+        assert!(
+            outbox_rows(&f).is_empty(),
+            "client={client} opted_in={opted_in}"
+        );
+    }
+}
+
+/// What the payload builder (`sync/build.rs`, `event_for`) makes of a run's `intent` row. That
+/// builder is private to the `sync` tree, which this change may not touch, so this mirrors its
+/// field mapping and runs it on the row the builder reads (`sync_rows::intent`, the only reader on
+/// the path). The same body, on the wire, with the server's validator, is checked end to end by the
+/// CLI tests against a stub server.
+#[test]
+fn the_synced_form_of_a_run_is_redacted_metadata_with_no_argv_cwd_or_exit_status() {
+    use engram_wire::{AdapterName, IntentData};
+    let f = fx(true, true);
+    let mut a = begin_args(&f);
+    a.label = "ghp_LABELCANARY0123456789abcdef".to_owned();
+    a.agent = "aider".to_owned();
+    a.argv0 = "/home/someone/bin/tool-sk-ant-ARGVCANARY1234567890".to_owned();
+    a.args = Some(RedactedArgs::new(vec![
+        "--password".to_owned(),
+        "hunter2CANARY".to_owned(),
+    ]));
+    let r = f.engine.run_begin(a).unwrap();
+    write(&f, "x.txt", "x\n");
+    f.engine
+        .run_end(&r.run_id, Micros::now().0, RunExit::Exited { code: 23 })
+        .unwrap();
+
+    let i = f
+        .engine
+        .with_store(|s| {
+            engram_store::sync_rows::intent(s.conn(), run_id(&r.run_id))
+                .map_err(crate::engine::internal)
+        })
+        .unwrap()
+        .unwrap();
+    let payload = IntentData {
+        title: Some(engram_core::secrets::redact(&i.title).into_owned()),
+        body: i.body.clone(),
+        body_truncated: false,
+        prompt_withheld: false,
+        source: i.source,
+        status: i.status,
+        outcome: i.outcome,
+        confidence: i.confidence,
+        adapter: i.adapter.as_deref().map(AdapterName::from_local),
+        agent: i.agent.clone(),
+        model: i.model.clone(),
+        started_at: i.started_at.0,
+        ended_at: i.ended_at.map(|t| t.0),
+        updated_at: i.updated_at.0,
+        before_snapshot_id: i.before_snapshot.map(|s| s.to_string()),
+    };
+    let json = serde_json::to_value(&payload).unwrap();
+    assert_eq!(json["source"], "manual");
+    assert_eq!(json["adapter"], "other");
+    assert_eq!(json["body"], serde_json::Value::Null);
+    assert_eq!(json["confidence"], 50);
+    assert_eq!(json["status"], "closed");
+    assert_eq!(json["outcome"], "failure");
+    // Exactly the keys of the wire type: nothing run-specific can ride along.
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "adapter",
+            "agent",
+            "before_snapshot_id",
+            "body",
+            "body_truncated",
+            "confidence",
+            "ended_at",
+            "model",
+            "outcome",
+            "prompt_withheld",
+            "source",
+            "started_at",
+            "status",
+            "title",
+            "updated_at"
+        ]
+    );
+    let all = json.to_string();
+    for forbidden in [
+        "CANARY",
+        "hunter2",
+        "/home/someone",
+        "argv",
+        "argc",
+        "cwd",
+        "exit_code",
+        "signal",
+        "4242",
+    ] {
+        assert!(
+            !all.contains(forbidden),
+            "{forbidden} reached the synced form: {all}"
+        );
+    }
+}
