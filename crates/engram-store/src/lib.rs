@@ -21,6 +21,7 @@ pub mod outbox;
 pub mod queries;
 pub mod restores;
 pub mod retention;
+pub mod runs;
 pub mod sync_config;
 pub mod sync_rows;
 
