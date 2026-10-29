@@ -21,19 +21,25 @@ pub struct Ran {
 impl Ran {
     /// The run's id, from the end block or from the `--json` summary.
     pub fn run_id(&self) -> String {
-        for line in self.stderr.lines() {
-            if let Some(rest) = line.strip_prefix("  run       ") {
-                return rest.split_whitespace().next().unwrap_or("").to_owned();
-            }
-            if line.starts_with('{')
-                && let Ok(v) = serde_json::from_str::<Value>(line)
-                && let Some(id) = v["run"]["id"].as_str()
-            {
-                return id.to_owned();
-            }
-        }
-        panic!("no run id in the output of engram run:\n{}", self.stderr)
+        run_id_in(&self.stderr)
     }
+}
+
+/// The run id in the stderr of an `engram run`: the end block's `run` line, or the `--json`
+/// summary.
+pub fn run_id_in(stderr: &str) -> String {
+    for line in stderr.lines() {
+        if let Some(rest) = line.strip_prefix("  run       ") {
+            return rest.split_whitespace().next().unwrap_or("").to_owned();
+        }
+        if line.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<Value>(line)
+            && let Some(id) = v["run"]["id"].as_str()
+        {
+            return id.to_owned();
+        }
+    }
+    panic!("no run id in the output of engram run:\n{stderr}")
 }
 
 /// `engram run [flags] -- command…` in the repository.
@@ -81,6 +87,19 @@ pub fn commit_base(h: &Harness) {
     h.write("a.txt", "base\n");
     h.git(&["add", "-A"]);
     h.git(&["commit", "--quiet", "-m", "base"]);
+}
+
+/// After a daemon restart: wait until the repository is being watched again. A restarted daemon
+/// re-attaches in the background, and a read that races it sees "no repository attached".
+pub fn wait_watching(h: &Harness) {
+    assert!(
+        h.poll(|h| {
+            let (out, _, ok) = h.engram(&["--json", "status"]);
+            ok && serde_json::from_str::<Value>(&out)
+                .is_ok_and(|v| v["status"][0]["watching"] == true)
+        }),
+        "the restarted daemon did not re-attach the repository"
+    );
 }
 
 /// Wait for a file to exist.

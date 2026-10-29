@@ -10,11 +10,12 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use harness::Harness;
+use harness::claude::{SESSION, TranscriptBuilder, iso, now_iso};
 use harness::runs::{
-    attached, commit_base, count, engram_run, engram_run_in, git_state, markers, path_of, show,
-    status_porcelain, wait_file, wait_snippet,
+    attached, attached_with, commit_base, count, db, engram_run, engram_run_in, git_state, markers,
+    path_of, run_id_in, show, status_porcelain, wait_file, wait_snippet, wait_watching,
 };
+use harness::{Harness, Spawned};
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------------------------
@@ -993,4 +994,717 @@ fn count_helper_sees_the_run_table() {
     let ran = engram_run(&h, &["--quiet"], &["true"]);
     assert_eq!(ran.code, Some(0));
     assert_eq!(count(&h, "SELECT COUNT(*) FROM run"), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attribution
+// ---------------------------------------------------------------------------------------------
+
+fn release(m: &tempfile::TempDir, name: &str) {
+    std::fs::write(path_of(m, name), b"").unwrap();
+}
+
+fn spawn_run(h: &Harness, flags: &[&str], script: &str) -> Spawned {
+    let mut args = vec!["run"];
+    args.extend_from_slice(flags);
+    args.extend_from_slice(&["--", "sh", "-c", script]);
+    h.spawn_engram(&args)
+}
+
+fn contested_names(detail: &Value) -> Vec<String> {
+    let mut v: Vec<String> = detail["run"]["contested"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap().to_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn two_overlapping_runs_contest_what_they_share_and_the_plan_says_so() {
+    // The R-F1.12 scenario with real timing. A writes a.txt and, last, shared.txt. B starts
+    // while A is running and writes b.txt and shared.txt. A ends first, B ends later with exit 3.
+    let h = attached();
+    let m = markers();
+    let p = |n: &str| path_of(&m, n);
+
+    let a_script = format!(
+        "echo A > a.txt; touch '{}'; {}; echo A > shared.txt; exit 0",
+        p("a_started").display(),
+        wait_snippet(&p("go_a"))
+    );
+    let mut a = spawn_run(&h, &["--label", "A"], &a_script);
+    assert!(wait_file(&p("a_started"), 30), "{}", a.stderr_text());
+
+    let b_script = format!(
+        "echo B > b.txt; echo B > shared.txt; touch '{}'; {}; exit 3",
+        p("b_started").display(),
+        wait_snippet(&p("go_b"))
+    );
+    let mut b = spawn_run(&h, &["--label", "B"], &b_script);
+    assert!(wait_file(&p("b_started"), 30), "{}", b.stderr_text());
+
+    // A ends first, while B is still running.
+    release(&m, "go_a");
+    assert_eq!(
+        a.wait_exit(Duration::from_secs(60)),
+        Some(Some(0)),
+        "{}",
+        a.stderr_text()
+    );
+    let a_stderr = a.stderr_text();
+    let a_id = run_id_in(&a_stderr);
+    assert!(
+        a_stderr.contains("contested paths unknown until run"),
+        "ambiguity is stated, not guessed: {a_stderr}"
+    );
+    assert!(
+        a_stderr.contains("3 path(s) between the two snapshots"),
+        "{a_stderr}"
+    );
+
+    // While B runs, A cannot say which of its paths are its own: the restore refuses.
+    let (_, stderr, code) = h.engram_code(&["restore", "--before", &a_id, "--dry-run"]);
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("has not finished"), "{stderr}");
+
+    release(&m, "go_b");
+    assert_eq!(
+        b.wait_exit(Duration::from_secs(60)),
+        Some(Some(3)),
+        "exit codes are independent"
+    );
+    let b_stderr = b.stderr_text();
+    let b_id = run_id_in(&b_stderr);
+    assert!(b_stderr.contains("finished (exit 3)"), "{b_stderr}");
+    assert!(
+        b_stderr.contains(
+            "2 path(s) between the two snapshots; 0 would be restored automatically, 2 contested"
+        ),
+        "{b_stderr}"
+    );
+
+    // A: a.txt is its own; b.txt and shared.txt are contested.
+    let detail = show(&h, &a_id);
+    assert_eq!(
+        contested_names(&detail),
+        ["b.txt", "shared.txt"],
+        "{detail}"
+    );
+    assert_eq!(detail["run"]["auto_paths"], 1);
+    let (plan, stderr, code) = h.engram_code(&["restore", "--before", &a_id, "--dry-run"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (restored, contested) = plan
+        .split_once("contested and will NOT be restored")
+        .unwrap_or_else(|| panic!("the plan lists the contested paths:\n{plan}"));
+    assert!(restored.contains("a.txt"), "{plan}");
+    assert!(
+        !restored.contains("b.txt") && !restored.contains("shared.txt"),
+        "{plan}"
+    );
+    assert!(
+        restored.contains("2 path(s) changed during this run are"),
+        "{plan}"
+    );
+    for path in ["b.txt", "shared.txt"] {
+        assert!(contested.contains(path), "{plan}");
+    }
+    assert!(
+        contested.contains(&format!("also changed during run {b_id}")),
+        "{plan}"
+    );
+    assert!(
+        contested.contains(&format!(
+            "To include one anyway:  engram restore --before {a_id} --paths"
+        )),
+        "{plan}"
+    );
+    assert!(plan.contains("Attribution is by time window"), "{plan}");
+
+    // `--paths` includes a contested path, because the user chose it.
+    let (plan, _, code) = h.engram_code(&[
+        "restore",
+        "--before",
+        &a_id,
+        "--paths",
+        "shared.txt",
+        "--dry-run",
+    ]);
+    assert_eq!(code, Some(0));
+    assert!(plan.contains("shared.txt"), "{plan}");
+
+    // B has nothing of its own: refused, both paths named.
+    let (_, stderr, code) = h.engram_code(&["restore", "--before", &b_id, "--dry-run"]);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("b.txt") && stderr.contains("shared.txt"),
+        "the refusal names both contested paths: {stderr}"
+    );
+    // Nothing was touched by any of the dry runs.
+    assert_eq!(h.read("a.txt"), "A\n");
+    assert_eq!(h.read("b.txt"), "B\n");
+}
+
+#[test]
+fn back_to_back_runs_on_one_file_are_not_contested_and_the_earlier_plan_warns() {
+    let h = attached();
+    let first = engram_run(&h, &["--quiet"], &["sh", "-c", "echo one > f.txt"]);
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let first_id = h.json(&["list"])["intents"]["intents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Later than the 3 s margin that keeps a run's own late-closing burst from counting.
+    std::thread::sleep(Duration::from_millis(4500));
+    let second = engram_run(&h, &["--quiet"], &["sh", "-c", "echo two > f.txt"]);
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert!(
+        h.poll(|h| count(h, "SELECT COUNT(*) FROM file_change WHERE path = 'f.txt'") >= 2),
+        "the watcher recorded both writes"
+    );
+
+    let (plan, stderr, code) = h.engram_code(&["restore", "--before", &first_id, "--dry-run"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(plan.contains("f.txt"), "{plan}");
+    assert!(plan.contains("changed again after this run"), "{plan}");
+    assert!(
+        !plan.contains("contested"),
+        "sequential runs do not contest each other: {plan}"
+    );
+}
+
+#[test]
+fn a_file_saved_in_an_editor_during_the_run_is_left_out_of_a_run_restore() {
+    // The watcher in this build never labels a write `editor_save` (only tests and the engine's
+    // own bookkeeping do), so the row is written into a stopped daemon's index, then read back
+    // through the real CLI.
+    let h = attached();
+    let ran = engram_run(
+        &h,
+        &["--quiet"],
+        &["sh", "-c", "echo A > a.txt; echo B > b.txt"],
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    let id = h.json(&["list"])["intents"]["intents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pid = h.daemon_pid().unwrap();
+    h.ok(&["stop"]);
+    assert!(
+        h.poll(|_| !harness::process_alive(pid)),
+        "the daemon stopped"
+    );
+    let conn = rusqlite::Connection::open(h.state().join("engram.db")).unwrap();
+    let (repo, started): (String, i64) = conn
+        .query_row("SELECT repo_id, started_at FROM run", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    conn.execute(
+        "INSERT INTO burst(id, repo_id, intent_id, attribution, opened_at, closed_at)
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', ?1, NULL, 'none', ?2, ?2)",
+        rusqlite::params![repo, started + 1000],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO file_change(burst_id, path, repo_id, at, change_kind, origin)
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', 'a.txt', ?1, ?2, 'modify', 'editor_save')",
+        rusqlite::params![repo, started + 1000],
+    )
+    .unwrap();
+    drop(conn);
+    wait_watching(&h);
+
+    assert_eq!(show(&h, &id)["run"]["editor_excluded_total"], 1);
+    let (plan, stderr, code) = h.engram_code(&["restore", "--before", &id, "--dry-run"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(plan.contains("b.txt"), "{plan}");
+    assert!(
+        !plan.contains("a.txt"),
+        "the human's save is never part of a run restore: {plan}"
+    );
+}
+
+#[test]
+fn a_path_an_mcp_agent_declared_during_the_run_stays_the_declared_intents() {
+    let h = attached();
+    let m = markers();
+    let p = |n: &str| path_of(&m, n);
+    let script = format!(
+        "echo own > own.txt; touch '{}'; {}; exit 0",
+        p("started").display(),
+        wait_snippet(&p("go"))
+    );
+    let mut run = spawn_run(&h, &["--label", "R"], &script);
+    assert!(wait_file(&p("started"), 30), "{}", run.stderr_text());
+    // Let the run's own burst settle before the agent declares anything.
+    assert!(h.poll(|h| count(h, "SELECT COUNT(*) FROM file_change WHERE path = 'own.txt'") >= 1));
+
+    let declared = h.mcp_intent_begin("declared work");
+    let declared_id = declared["result"]["structuredContent"]["intent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.write("mcp.txt", "from the agent\n");
+    assert!(h.poll(|h| count(h, "SELECT COUNT(*) FROM file_change WHERE path = 'mcp.txt'") >= 1));
+    h.mcp_intent_end(&declared_id);
+
+    release(&m, "go");
+    assert_eq!(
+        run.wait_exit(Duration::from_secs(60)),
+        Some(Some(0)),
+        "{}",
+        run.stderr_text()
+    );
+    let run_id = run_id_in(&run.stderr_text());
+
+    let detail = show(&h, &run_id);
+    let contested = detail["run"]["contested"].as_array().unwrap().clone();
+    assert!(
+        contested.iter().any(|c| c["path"] == "mcp.txt"
+            && c["reason"]
+                .as_str()
+                .unwrap()
+                .contains("declared by MCP intent")),
+        "{detail}"
+    );
+    let (plan, stderr, code) = h.engram_code(&["restore", "--before", &run_id, "--dry-run"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let restored = plan.split("contested and will NOT").next().unwrap();
+    assert!(
+        restored.contains("own.txt") && !restored.contains("mcp.txt"),
+        "{plan}"
+    );
+
+    // And the declared intent keeps its paths: its own restore is unchanged.
+    let (plan, stderr, code) = h.engram_code(&["restore", "--before", &declared_id, "--dry-run"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(plan.contains("mcp.txt"), "{plan}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adapter link (Claude Code fixtures; every fixture string starts with FIXTURE)
+// ---------------------------------------------------------------------------------------------
+
+fn claude_harness(claude: &tempfile::TempDir) -> Harness {
+    attached_with(Harness::new().with_env("CLAUDE_CONFIG_DIR", claude.path()))
+}
+
+fn intents_of(h: &Harness) -> Vec<Value> {
+    h.json(&["list", "--limit", "200"])["intents"]["intents"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn prompts_of(h: &Harness) -> Vec<Value> {
+    intents_of(h)
+        .into_iter()
+        .filter(|i| i["source"] == "adapter")
+        .collect()
+}
+
+fn adapters_twice(h: &Harness) {
+    h.ok(&["adapters"]);
+    h.ok(&["adapters"]);
+}
+
+/// A run of `agent` that stays open until `go`, started and with its supervisor's heartbeat alive.
+fn open_run(h: &Harness, m: &tempfile::TempDir, agent: &str, tag: &str) -> Spawned {
+    let started = path_of(m, &format!("{tag}_started"));
+    let go = path_of(m, &format!("{tag}_go"));
+    let script = format!("touch '{}'; {}", started.display(), wait_snippet(&go));
+    let run = spawn_run(h, &["--agent", agent, "--label", tag], &script);
+    assert!(wait_file(&started, 30), "{}", run.stderr_text());
+    run
+}
+
+/// Wait long enough that a timestamp truncated to whole seconds is still after the run started.
+fn after_the_start() {
+    std::thread::sleep(Duration::from_millis(1300));
+}
+
+fn finish(run: &mut Spawned, m: &tempfile::TempDir, tag: &str) -> String {
+    release(m, &format!("{tag}_go"));
+    assert_eq!(
+        run.wait_exit(Duration::from_secs(60)),
+        Some(Some(0)),
+        "{}",
+        run.stderr_text()
+    );
+    run_id_in(&run.stderr_text())
+}
+
+/// The standard flow: a Claude run with three prompts appended while it runs.
+struct Flow {
+    h: Harness,
+    claude: tempfile::TempDir,
+    run_id: String,
+    during: Vec<Value>,
+}
+
+fn three_prompts() -> Flow {
+    let claude = tempfile::tempdir().unwrap();
+    let h = claude_harness(&claude);
+    let m = markers();
+    let mut run = open_run(&h, &m, "claude", "run");
+    after_the_start();
+
+    let mut t = TranscriptBuilder::new(claude.path(), h.path(), SESSION);
+    for (i, text) in ["FIXTURE one", "FIXTURE two", "FIXTURE three"]
+        .iter()
+        .enumerate()
+    {
+        t.user(&format!("FIXTURE-u{i}"), &now_iso(0), text);
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    adapters_twice(&h);
+    let during = intents_of(&h);
+
+    let run_id = finish(&mut run, &m, "run");
+    Flow {
+        h,
+        claude,
+        run_id,
+        during,
+    }
+}
+
+#[test]
+fn three_prompts_under_one_run_make_one_run_and_three_prompts() {
+    let f = three_prompts();
+    adapters_twice(&f.h);
+    let all = intents_of(&f.h);
+    assert_eq!(
+        all.len(),
+        4,
+        "one run and three prompts, no duplicates: {all:?}"
+    );
+    assert_eq!(all.iter().filter(|i| i["kind"] == "run").count(), 1);
+    let prompts = prompts_of(&f.h);
+    assert_eq!(prompts.len(), 3);
+    for p in &prompts {
+        assert_eq!(
+            p["in_run"],
+            f.run_id.as_str(),
+            "each prompt is in the run: {p}"
+        );
+        assert!(p.get("run_candidates").is_none());
+    }
+    let detail = show(&f.h, &f.run_id);
+    assert_eq!(
+        detail["run"]["linked_prompts"].as_array().unwrap().len(),
+        3,
+        "{detail}"
+    );
+    let text = f.h.ok(&["list", "--limit", "50"]);
+    assert_eq!(
+        text.matches(&format!("in run {}", f.run_id)).count(),
+        3,
+        "{text}"
+    );
+    drop(f.claude);
+}
+
+#[test]
+fn adapter_sync_before_the_run_ends_then_after() {
+    let f = three_prompts();
+    // During the run: three prompts, each linked to the open run (provisionally).
+    let run_during = f.during.iter().filter(|i| i["kind"] == "run").count();
+    let prompts_during: Vec<&Value> = f
+        .during
+        .iter()
+        .filter(|i| i["source"] == "adapter")
+        .collect();
+    assert_eq!(run_during, 1);
+    assert_eq!(prompts_during.len(), 3);
+    assert!(
+        prompts_during
+            .iter()
+            .all(|p| p["in_run"] == f.run_id.as_str()),
+        "{:?}",
+        f.during
+    );
+
+    adapters_twice(&f.h);
+    let after = intents_of(&f.h);
+    let ids = |v: &[Value]| {
+        let mut ids: Vec<String> = v
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        ids(&f.during),
+        ids(&after),
+        "the same intents before and after the run ended"
+    );
+    assert!(
+        after
+            .iter()
+            .filter(|i| i["source"] == "adapter")
+            .all(|p| p["in_run"] == f.run_id.as_str())
+    );
+    drop(f.claude);
+}
+
+#[test]
+fn provisional_links_say_so_while_the_run_is_open() {
+    let claude = tempfile::tempdir().unwrap();
+    let h = claude_harness(&claude);
+    let m = markers();
+    let mut run = open_run(&h, &m, "claude", "run");
+    after_the_start();
+    let mut t = TranscriptBuilder::new(claude.path(), h.path(), SESSION);
+    t.user("FIXTURE-u0", &now_iso(0), "FIXTURE one");
+    adapters_twice(&h);
+
+    let id = intents_of(&h).iter().find(|i| i["kind"] == "run").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let text = h.ok(&["show", &id]);
+    assert!(text.contains("provisional"), "{text}");
+    finish(&mut run, &m, "run");
+    let text = h.ok(&["show", &id]);
+    assert!(!text.contains("provisional"), "{text}");
+}
+
+#[test]
+fn re_ingest_from_offset_zero_changes_nothing() {
+    let f = three_prompts();
+    adapters_twice(&f.h);
+    let snapshot = |h: &Harness| -> Vec<(String, Option<String>, i64)> {
+        let conn = db(h);
+        let mut stmt = conn
+            .prepare("SELECT id, session_id, started_at FROM intent ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let before = snapshot(&f.h);
+    assert_eq!(before.len(), 4);
+
+    // Forget how far the transcript was read, as if the file had been rewritten.
+    let pid = f.h.daemon_pid().unwrap();
+    f.h.ok(&["stop"]);
+    assert!(f.h.poll(|_| !harness::process_alive(pid)));
+    rusqlite::Connection::open(f.h.state().join("engram.db"))
+        .unwrap()
+        .execute("DELETE FROM adapter_cursor", [])
+        .unwrap();
+    wait_watching(&f.h);
+    adapters_twice(&f.h);
+
+    assert_eq!(
+        snapshot(&f.h),
+        before,
+        "a full re-read creates, moves and renames nothing"
+    );
+    assert!(
+        prompts_of(&f.h)
+            .iter()
+            .all(|p| p["in_run"] == f.run_id.as_str())
+    );
+    drop(f.claude);
+}
+
+#[test]
+fn a_prompt_before_the_run_is_not_linked() {
+    let claude = tempfile::tempdir().unwrap();
+    let h = claude_harness(&claude);
+    let mut t = TranscriptBuilder::new(claude.path(), h.path(), SESSION);
+    t.user(
+        "FIXTURE-early",
+        &now_iso(-120),
+        "FIXTURE earlier session work",
+    );
+
+    let m = markers();
+    let mut run = open_run(&h, &m, "claude", "run");
+    after_the_start();
+    t.user("FIXTURE-inside", &now_iso(0), "FIXTURE inside the run");
+    adapters_twice(&h);
+    let run_id = finish(&mut run, &m, "run");
+
+    let prompts = prompts_of(&h);
+    assert_eq!(prompts.len(), 2);
+    let early = prompts
+        .iter()
+        .find(|p| p["title"].as_str().unwrap().contains("earlier"))
+        .unwrap();
+    let inside = prompts
+        .iter()
+        .find(|p| p["title"].as_str().unwrap().contains("inside"))
+        .unwrap();
+    assert!(
+        early.get("in_run").is_none() && early.get("run_candidates").is_none(),
+        "{early}"
+    );
+    assert_eq!(inside["in_run"], run_id.as_str());
+}
+
+#[test]
+fn a_prompt_in_two_overlapping_claude_runs_is_ambiguous_and_unlinked() {
+    let claude = tempfile::tempdir().unwrap();
+    let h = claude_harness(&claude);
+    let m = markers();
+    let mut one = open_run(&h, &m, "claude", "one");
+    let mut two = open_run(&h, &m, "claude", "two");
+    after_the_start();
+    let mut t = TranscriptBuilder::new(claude.path(), h.path(), SESSION);
+    t.user("FIXTURE-both", &now_iso(0), "FIXTURE inside two runs");
+    adapters_twice(&h);
+    let id_one = finish(&mut one, &m, "one");
+    let id_two = finish(&mut two, &m, "two");
+    adapters_twice(&h);
+
+    let prompts = prompts_of(&h);
+    assert_eq!(prompts.len(), 1, "the prompt exists once: {prompts:?}");
+    let p = &prompts[0];
+    assert!(p.get("in_run").is_none(), "linked to neither: {p}");
+    let mut candidates: Vec<String> = p["run_candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("ambiguity is reported: {p}"))
+        .iter()
+        .map(|c| c.as_str().unwrap().to_owned())
+        .collect();
+    candidates.sort();
+    let mut expected = vec![id_one.clone(), id_two.clone()];
+    expected.sort();
+    assert_eq!(candidates, expected);
+    let text = h.ok(&["list", "--limit", "50"]);
+    assert!(text.contains("ambiguous: in runs"), "{text}");
+    for id in [id_one, id_two] {
+        assert!(
+            show(&h, &id)["run"]["linked_prompts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn an_aider_run_does_not_link_claude_prompts() {
+    let claude = tempfile::tempdir().unwrap();
+    let h = claude_harness(&claude);
+    let m = markers();
+    let mut run = open_run(&h, &m, "aider", "run");
+    after_the_start();
+    let mut t = TranscriptBuilder::new(claude.path(), h.path(), SESSION);
+    t.user("FIXTURE-u0", &now_iso(0), "FIXTURE claude work");
+    adapters_twice(&h);
+    finish(&mut run, &m, "run");
+
+    let prompts = prompts_of(&h);
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].get("in_run").is_none() && prompts[0].get("run_candidates").is_none());
+}
+
+#[test]
+fn restore_before_a_prompt_inside_a_run_is_unchanged_and_a_run_restore_leaves_prompts_and_bursts_alone()
+ {
+    let claude = tempfile::tempdir().unwrap();
+    let h = claude_harness(&claude);
+    let m = markers();
+    let script = format!(
+        "touch '{s}'; {w1}; echo p > prompt_file.txt; touch '{d1}'; {w2}",
+        s = path_of(&m, "started").display(),
+        w1 = wait_snippet(&path_of(&m, "go1")),
+        d1 = path_of(&m, "wrote").display(),
+        w2 = wait_snippet(&path_of(&m, "go2")),
+    );
+    let mut run = spawn_run(&h, &["--agent", "claude", "--label", "R"], &script);
+    assert!(wait_file(&path_of(&m, "started"), 30));
+    after_the_start();
+    let mut t = TranscriptBuilder::new(claude.path(), h.path(), SESSION);
+    t.user("FIXTURE-u0", &now_iso(0), "FIXTURE write the file");
+    release(&m, "go1");
+    assert!(wait_file(&path_of(&m, "wrote"), 30));
+    assert!(h.poll(|h| count(
+        h,
+        "SELECT COUNT(*) FROM file_change WHERE path = 'prompt_file.txt'"
+    ) >= 1));
+    adapters_twice(&h);
+    let run_id = finish(&mut run, &m, "go2");
+    adapters_twice(&h);
+
+    let prompt = prompts_of(&h).into_iter().next().expect("the prompt");
+    let prompt_id = prompt["id"].as_str().unwrap().to_owned();
+    assert_eq!(prompt["in_run"], run_id.as_str());
+
+    // The prompt restores exactly what its own burst touched: the run changed nothing about that.
+    let (plan, stderr, code) = h.engram_code(&["restore", "--before", &prompt_id, "--dry-run"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(plan.contains("prompt_file.txt"), "{plan}");
+    assert!(
+        !plan.contains("contested"),
+        "a prompt restore knows nothing of runs: {plan}"
+    );
+
+    // Restoring the run does not touch prompts or the bursts they adopted.
+    let rows = |h: &Harness| -> Vec<(String, Option<String>)> {
+        let conn = db(h);
+        let mut stmt = conn
+            .prepare("SELECT id, intent_id FROM burst ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let prompts_before = prompts_of(&h);
+    let bursts_before = rows(&h);
+    assert!(!bursts_before.is_empty());
+    h.ok(&["restore", "--before", &run_id, "--yes"]);
+    h.ok(&["undo"]);
+    assert_eq!(
+        rows(&h),
+        bursts_before,
+        "burst.intent_id is untouched by a run restore and its undo"
+    );
+    assert_eq!(prompts_of(&h).len(), prompts_before.len());
+}
+
+#[test]
+fn every_fixture_string_must_start_with_fixture() {
+    let claude = tempfile::tempdir().unwrap();
+    let h = Harness::new();
+    let mut t = TranscriptBuilder::new(claude.path(), h.path(), SESSION);
+    t.user("FIXTURE-ok", &now_iso(0), "FIXTURE fine");
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        TranscriptBuilder::new(claude.path(), h.path(), SESSION).user(
+            "FIXTURE-bad",
+            &now_iso(0),
+            "real-looking text",
+        );
+    }));
+    assert!(
+        refused.is_err(),
+        "the builder refuses text that is not marked as a fixture"
+    );
+    let written = std::fs::read_to_string(t.path()).unwrap();
+    assert_eq!(
+        written.lines().count(),
+        1,
+        "the refused line was not written"
+    );
+    assert!(written.contains("FIXTURE fine"));
+}
+
+#[test]
+fn iso_formats_known_instants() {
+    assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+    assert_eq!(iso(951_782_400), "2000-02-29T00:00:00Z");
+    assert_eq!(iso(1_735_689_599), "2024-12-31T23:59:59Z");
 }
