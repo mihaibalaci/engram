@@ -11,7 +11,7 @@ mod harness;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use harness::runs::{attached_with, markers, path_of, show, wait_file, wait_snippet};
+use harness::runs::{attached_with, commit_base, markers, path_of, show, wait_file, wait_snippet};
 use harness::stub_daemon::{Step, StubDaemon, run_ended, standard};
 use harness::{Harness, Spawned};
 use nix::sys::signal::Signal;
@@ -498,4 +498,52 @@ fn a_live_supervisors_heartbeat_keeps_a_long_run_from_being_abandoned() {
     std::fs::write(path_of(&m, "done"), b"").unwrap();
     assert_eq!(run.wait_exit(Duration::from_secs(30)), Some(Some(0)));
     assert_eq!(show(&h, &id)["run"]["state"], "exited");
+}
+
+#[test]
+fn a_signal_to_the_supervisors_whole_group_does_not_stop_the_daemon_it_started() {
+    // A `^C` in the terminal reaches every process of the job. The daemon this run started is not
+    // part of the job: it was started in a group of its own (design 4.9, S6).
+    let h = Harness::new();
+    commit_base(&h);
+    assert!(
+        h.daemon_pid().is_none(),
+        "the run below is what starts the daemon"
+    );
+    let m = markers();
+    let script = format!(
+        "touch '{}'; {}",
+        path_of(&m, "ready").display(),
+        wait_snippet(&path_of(&m, "done"))
+    );
+    let mut run = h.spawn_engram(&["run", "--quiet", "--", "sh", "-c", &script]);
+    assert!(
+        wait_file(&path_of(&m, "ready"), 60),
+        "{}",
+        run.stderr_text()
+    );
+    let daemon = h.daemon_pid().expect("the supervisor started the daemon");
+
+    nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(i32::try_from(run.pid()).unwrap()),
+        Signal::SIGINT,
+    )
+    .unwrap();
+    let code = run.wait_exit(Duration::from_secs(30));
+    assert_eq!(
+        code,
+        Some(Some(130)),
+        "the command died of the INT: {}",
+        run.stderr_text()
+    );
+
+    assert!(
+        harness::process_alive(daemon),
+        "the daemon survived the group's SIGINT"
+    );
+    let status = h.json(&["status"]);
+    assert_eq!(
+        status["status"][0]["watching"], true,
+        "and it still answers: {status}"
+    );
 }
