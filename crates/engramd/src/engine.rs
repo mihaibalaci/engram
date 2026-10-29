@@ -622,10 +622,18 @@ impl Engine {
                 .run_end(&run_id, exited_at, exit)
                 .map(Response::RunEnded),
             Call::RunArgs { id } => self.run_args(&id).map(Response::RunArgs),
-            // The session reads arrive with `engram rewind`.
-            Call::SessionList { .. } | Call::SessionPrompts { .. } => {
-                Err(internal("session calls are not implemented in this build"))
-            }
+            Call::SessionList { path, limit } => self
+                .session_list(path.as_deref(), limit)
+                .map(Response::Sessions),
+            Call::SessionPrompts {
+                path,
+                session,
+                limit,
+                files_cap,
+                from,
+            } => self
+                .session_prompts(path.as_deref(), &session, limit, files_cap, from.as_deref())
+                .map(Response::SessionView),
             Call::Shutdown => {
                 self.shutdown.store(true, Ordering::SeqCst);
                 Ok(Response::Done)

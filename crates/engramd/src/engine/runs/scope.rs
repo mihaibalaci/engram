@@ -35,6 +35,8 @@ const LATER_CHECKED: usize = 500;
 const LATER_NOTES: usize = 20;
 /// At most this many contested paths are listed by `show`.
 const SHOW_CONTESTED: usize = 50;
+/// A run's linked prompts are read at most this many at a time.
+pub(in crate::engine) const LINKED_CAP: i64 = 200;
 
 /// One path of `D(R)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,32 +624,11 @@ impl Engine {
                 }
                 _ => 0,
             };
-            let mut linked = Vec::new();
-            if row.agent_family.as_deref() == Some("claude_code") {
-                let end = row.link_end(now, stale).unwrap_or(now);
-                let mut stmt = c
-                    .prepare_cached(
-                        "SELECT id, started_at FROM intent
-                          WHERE repo_id = ?1 AND source = 'adapter' AND adapter = 'claude_code'
-                            AND started_at BETWEEN ?2 AND ?3
-                          ORDER BY started_at, id LIMIT 200",
-                    )
-                    .map_err(internal)?;
-                let prompts = stmt
-                    .query_map(rusqlite::params![row.repo, row.started_at, end], |r| {
-                        Ok((r.get::<_, IntentId>(0)?, r.get::<_, Micros>(1)?))
-                    })
-                    .map_err(internal)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(internal)?;
-                for (pid, at) in prompts {
-                    let cands = runs::runs_containing(c, row.repo, at, "claude_code", now, stale)
-                        .map_err(internal)?;
-                    if runs::link(cands) == PromptLink::In(id) {
-                        linked.push(pid.to_string());
-                    }
-                }
-            }
+            let linked = linked_prompt_ids(c, &row, now, stale)
+                .map_err(internal)?
+                .into_iter()
+                .map(|p| p.to_string())
+                .collect();
             Ok((u32::try_from(in_window).unwrap_or(u32::MAX), linked))
         })?;
         info.snapshots_in_window = in_window;
@@ -736,6 +717,41 @@ impl Engine {
     pub(in crate::engine) fn run_row(&self, id: IntentId) -> RpcResult<Option<RunRow>> {
         self.with_store(|s| runs::get(s.conn(), id).map_err(internal))
     }
+}
+
+/// The adapter prompts that belong to a run, oldest first, at most [`LINKED_CAP`] (design 6.2):
+/// Claude Code prompts of the same repository inside the run's link window whose only candidate
+/// run is this one. Empty for a run of any other agent family.
+pub(in crate::engine) fn linked_prompt_ids(
+    conn: &rusqlite::Connection,
+    row: &RunRow,
+    now: Micros,
+    stale: Micros,
+) -> engram_store::Result<Vec<IntentId>> {
+    if row.agent_family.as_deref() != Some("claude_code") {
+        return Ok(Vec::new());
+    }
+    let end = row.link_end(now, stale).unwrap_or(now);
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, started_at FROM intent
+          WHERE repo_id = ?1 AND source = 'adapter' AND adapter = 'claude_code'
+            AND started_at BETWEEN ?2 AND ?3
+          ORDER BY started_at, id LIMIT ?4",
+    )?;
+    let prompts = stmt
+        .query_map(
+            rusqlite::params![row.repo, row.started_at, end, LINKED_CAP],
+            |r| Ok((r.get::<_, IntentId>(0)?, r.get::<_, Micros>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut linked = Vec::new();
+    for (pid, at) in prompts {
+        let cands = runs::runs_containing(conn, row.repo, at, "claude_code", now, stale)?;
+        if runs::link(cands) == PromptLink::In(row.id) {
+            linked.push(pid);
+        }
+    }
+    Ok(linked)
 }
 
 fn plus(a: Micros, b: Micros) -> Micros {

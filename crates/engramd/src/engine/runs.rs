@@ -27,6 +27,7 @@ use crate::repo::Watched;
 
 mod lifecycle;
 mod scope;
+mod sessions;
 
 pub(super) use lifecycle::RunBeginArgs;
 pub(super) use scope::{empty_run_restore, enrich_intents, run_restore_refusal};
@@ -1243,3 +1244,5 @@ mod tests {
 
 #[cfg(test)]
 mod run_tests;
+#[cfg(test)]
+mod session_tests;
