@@ -84,7 +84,7 @@ fn a_v5_database_comes_out_with_detached_repos_detached_and_the_rest_active() {
     }
 
     let s = Store::open_writer(&path).unwrap();
-    assert_eq!(engram_store::applied_version(s.conn()).unwrap(), 6);
+    assert_eq!(engram_store::applied_version(s.conn()).unwrap(), 7);
 
     let state_of = |id: RepoId| -> (String, Option<String>) {
         s.conn()

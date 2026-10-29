@@ -187,6 +187,7 @@ fn every_enum_matches_its_check_constraint() {
     assert_enum_matches_schema!(c, OutboxState, "sync_outbox", "state");
     assert_enum_matches_schema!(c, RestoreOp, "restore", "op");
     assert_enum_matches_schema!(c, RestoreScope, "restore", "scope");
+    assert_enum_matches_schema!(c, RunState, "run", "state");
 }
 
 #[test]
@@ -370,9 +371,9 @@ fn a_database_at_version_four_upgrades_in_place_and_back_fills_the_scanner() {
     }
 
     let s = Store::open_writer(&path).unwrap();
-    // Through every later migration too: 0006 (attachments) was added after this fixture.
-    assert_eq!(engram_store::applied_version(s.conn()).unwrap(), 6);
-    assert_eq!(engram_store::SCHEMA_VERSION, 6);
+    // Through every later migration too: 0006 (attachments) and 0007 (runs) were added after this fixture.
+    assert_eq!(engram_store::applied_version(s.conn()).unwrap(), 7);
+    assert_eq!(engram_store::SCHEMA_VERSION, 7);
 
     let (scanner, seq, blob): (u32, i64, String) = s
         .conn()

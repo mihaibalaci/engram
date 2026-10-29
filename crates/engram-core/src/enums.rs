@@ -557,6 +557,20 @@ sql_enum! {
 }
 
 sql_enum! {
+    /// `run.state`: where a supervised `engram run` stands.
+    RunState as "run.state" {
+        Running => "running",
+        /// The child exited with a status code.
+        Exited => "exited",
+        /// The child was killed by a signal.
+        Signaled => "signaled",
+        /// The supervisor never started the child (a signal arrived first).
+        NotStarted => "not_started",
+        /// The supervisor vanished; the end of the run is only approximate.
+        Abandoned => "abandoned",
+    }
+}
+sql_enum! {
     /// `sync_config.last_error_class`: how the last failed push was classified.
     SyncErrorClass as "sync_config.last_error_class" {
         /// Network, timeout, 5xx, 429: retried with backoff.
@@ -626,6 +640,7 @@ mod tests {
             OutboxState,
             RestoreOp,
             RestoreScope,
+            RunState,
             SyncErrorClass,
         );
     }

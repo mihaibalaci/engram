@@ -48,10 +48,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "sync",
         sql: include_str!("../../../schema/0006_sync.sql"),
     },
+    Migration {
+        version: 7,
+        name: "run",
+        sql: include_str!("../../../schema/0007_run.sql"),
+    },
 ];
 
 /// Schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Version recorded in the database, or 0 if the schema has never been applied.
 pub fn applied_version(conn: &Connection) -> Result<u32> {
