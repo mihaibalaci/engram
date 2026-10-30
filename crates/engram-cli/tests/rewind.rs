@@ -962,6 +962,94 @@ fn rewinding_a_run_is_exactly_restore_before_the_run() {
     assert_eq!(tree(&h), before, "undo restores byte for byte");
 }
 
+#[test]
+fn a_run_that_is_still_running_is_listed_as_such_and_cannot_be_rewound_yet() {
+    let h = attached();
+    let m = harness::runs::markers();
+    let script = format!(
+        "echo during > a.txt; touch '{started}'; {wait}",
+        started = harness::runs::path_of(&m, "started").display(),
+        wait = harness::runs::wait_snippet(&harness::runs::path_of(&m, "go")),
+    );
+    let live = h.spawn_engram(&[
+        "run",
+        "--quiet",
+        "--label",
+        "FIXTURE live",
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ]);
+    assert!(
+        harness::runs::wait_file(&harness::runs::path_of(&m, "started"), 30),
+        "{}",
+        live.stderr_text()
+    );
+    let run = h.json(&["list"])["intents"]["intents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The list says why there is no file list, and does not invite a rewind that is refused.
+    let (out, _, code) = rewind(&h, &["--session", &run]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("whole run: FIXTURE live"), "{out}");
+    assert!(
+        out.contains("still running, cannot be rewound until it ends"),
+        "{out}"
+    );
+    assert!(!out.contains("no file changes recorded"), "{out}");
+    assert!(!out.contains("Rewind the whole run"), "{out}");
+    assert!(out.contains("This run is still running."), "{out}");
+    let tree_before = tree(&h);
+    let restores = restore_rows(&h).len();
+    let pre = pre_restore_snapshots(&h);
+    let git_before = git_state(&h);
+    for args in [
+        &["--session", run.as_str(), "--code", "--yes"][..],
+        &["--session", run.as_str(), "--code", "--dry-run"][..],
+        &[
+            "--session",
+            run.as_str(),
+            "--to",
+            run.as_str(),
+            "--code",
+            "--yes",
+        ][..],
+    ] {
+        let (out, err, code) = rewind(&h, args);
+        assert_eq!(code, Some(1), "{args:?}\n{out}\n{err}");
+        assert!(err.contains("is still running"), "{err}");
+        assert!(
+            err.contains(&format!("engram restore --before {run} --paths <files>")),
+            "the advice names options that exist: {err}"
+        );
+        assert!(err.contains("No files were changed"), "{err}");
+        assert!(
+            !err.contains("or restore explicit paths with `--paths`"),
+            "the daemon's restore wording is not shown to a rewind user: {err}"
+        );
+        assert_eq!(tree(&h), tree_before, "{args:?}");
+        assert_eq!(restore_rows(&h).len(), restores, "{args:?}");
+        assert_eq!(
+            pre_restore_snapshots(&h),
+            pre,
+            "no snapshot is taken: {args:?}"
+        );
+        assert_eq!(git_state(&h), git_before);
+    }
+    // Once it ends, the same command works.
+    std::fs::write(harness::runs::path_of(&m, "go"), b"").unwrap();
+    let (_, err, code) = live.finish(std::time::Duration::from_secs(60));
+    assert_eq!(code, Some(0), "{err}");
+    let (out, _, code) = rewind(&h, &["--session", &run]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("1 file(s): a.txt"), "{out}");
+    assert!(!out.contains("still running"), "{out}");
+    let (out, err, code) = rewind(&h, &["--session", &run, "--code", "--yes"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert_eq!(h.read("a.txt"), "base\n");
+}
 // ---- nothing else moved -------------------------------------------------------------------------------
 
 #[test]
