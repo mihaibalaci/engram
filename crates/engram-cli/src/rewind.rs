@@ -286,7 +286,12 @@ fn list_prompts(c: &mut Client, o: &Options, session: &str, interactive: bool) -
     }
     if !interactive || view.prompts.is_empty() {
         say!();
-        if view.session.kind == "run" {
+        let running = view.prompts.iter().any(|p| is_running_run(&view, p));
+        if running {
+            say!(
+                "This run is still running. Once it ends:  engram rewind --session {session} --code"
+            );
+        } else if view.session.kind == "run" {
             say!("Rewind the whole run:  engram rewind --session {session} --code");
         } else {
             say!("Rewind the files:  engram rewind --session {session} --to <prompt id> --code");
@@ -433,6 +438,17 @@ fn print_sessions(sessions: &[SessionSummary]) {
     say!();
 }
 
+/// The whole-run row of a run that has not ended. Its changes cannot be listed or rewound yet.
+fn is_running_run(view: &SessionView, p: &PromptRow) -> bool {
+    view.session.kind == "run" && p.id == view.session.id && p.ended_at.is_none()
+}
+fn running_run_refusal(run: &str) -> Failure {
+    refused(format!(
+        "run {run} is still running, so its changes cannot be listed or rewound yet. Wait for it to \
+         finish or interrupt it, then run `engram rewind --session {run} --code` again; or restore \
+         explicit files now with `engram restore --before {run} --paths <files>`. No files were changed"
+    ))
+}
 fn files_line(p: &PromptRow) -> String {
     if p.files_total == 0 && p.editor_excluded == 0 {
         return "no file changes recorded".to_owned();
@@ -509,10 +525,15 @@ fn print_prompts(view: &SessionView) {
             tidy(&p.title, TITLE_SHOWN)
         };
         say!("{:>3}  {}  {}", i + 1, when(p.started_at), title);
+        let files = if is_running_run(view, p) {
+            "still running, cannot be rewound until it ends".to_owned()
+        } else {
+            files_line(p)
+        };
         say!(
             "     id {}  ·  {}  ·  {}{}",
             p.id,
-            files_line(p),
+            files,
             before_line(p),
             link_line(p)
         );
@@ -551,6 +572,9 @@ fn act(c: &mut Client, o: &Options, session: &str, to: Option<&str>, action: Act
         refuse_conversation(&view, action)?;
     }
 
+    if is_running_run(&view, chosen) {
+        return Err(running_run_refusal(&chosen_id));
+    }
     let (paths, later) = if whole_run {
         // Exactly `restore --before <run>`: the daemon computes the run's own scope.
         (Vec::new(), 0)
