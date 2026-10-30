@@ -67,7 +67,12 @@ fn seed(h: &Harness, s: &Seed<'_>) -> String {
     let id = engram_core::IntentId::new().to_string();
     let started = now_micros() - s.age_secs * 1_000_000;
     let mut conn = writer(h);
-    let tx = conn.transaction().unwrap();
+    // `BEGIN IMMEDIATE` takes the write lock under the busy timeout. A deferred transaction can be
+    // refused at once when the daemon holds the lock at that instant, which made this helper flaky
+    // under a loaded full-workspace run.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
     tx.execute(
         "INSERT INTO intent(id, repo_id, title, source, adapter, source_ref, agent, session_id,
                             status, confidence, before_snapshot_id, started_at, ended_at, updated_at)
@@ -125,7 +130,8 @@ struct Timeline {
 
 fn timeline() -> Timeline {
     let claude = tempfile::tempdir().unwrap();
-    let h = harness::runs::attached_with(Harness::new().with_env("CLAUDE_CONFIG_DIR", claude.path()));
+    let h =
+        harness::runs::attached_with(Harness::new().with_env("CLAUDE_CONFIG_DIR", claude.path()));
     let s0 = checkpoint(&h, "FIXTURE base");
     h.write("a.txt", "p1 edit\n");
     h.write("p1.txt", "p1 file\n");
@@ -860,7 +866,10 @@ fn a_prompt_with_no_transcript_is_refused_for_conversation_and_both_and_changes_
             !err.contains("not available in this build"),
             "the interim refusal is gone: {err}"
         );
-        assert!(err.contains("--code"), "points at the action that works: {err}");
+        assert!(
+            err.contains("--code"),
+            "points at the action that works: {err}"
+        );
         assert_eq!(tree(h), before, "{flag} changed a file");
         assert_eq!(pre_restore_snapshots(h), snaps, "{flag} planned something");
         assert!(restore_rows(h).is_empty());
