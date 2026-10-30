@@ -113,6 +113,9 @@ fn seed(h: &Harness, s: &Seed<'_>) -> String {
 /// - P3 creates `c.txt`; the snapshot before it is S2.
 struct Timeline {
     h: Harness,
+    /// `CLAUDE_CONFIG_DIR` of the CLI and the daemon: an empty scratch directory, so the tests
+    /// never look at a real `~/.claude`.
+    _claude: tempfile::TempDir,
     s0: String,
     s2: String,
     p1: String,
@@ -121,7 +124,8 @@ struct Timeline {
 }
 
 fn timeline() -> Timeline {
-    let h = attached();
+    let claude = tempfile::tempdir().unwrap();
+    let h = harness::runs::attached_with(Harness::new().with_env("CLAUDE_CONFIG_DIR", claude.path()));
     let s0 = checkpoint(&h, "FIXTURE base");
     h.write("a.txt", "p1 edit\n");
     h.write("p1.txt", "p1 file\n");
@@ -167,6 +171,7 @@ fn timeline() -> Timeline {
     );
     Timeline {
         h,
+        _claude: claude,
         s0,
         s2,
         p1,
@@ -833,10 +838,12 @@ fn a_file_already_back_to_its_old_state_means_nothing_to_restore() {
     assert_eq!(restore_rows(h).len(), rows, "no second restore row");
 }
 
-// ---- conversation actions are refused in this build ----------------------------------------------
+// ---- conversation actions: what is refused, and that a refusal changes nothing ----------------------
 
 #[test]
-fn the_conversation_actions_are_refused_plainly_and_change_nothing() {
+fn a_prompt_with_no_transcript_is_refused_for_conversation_and_both_and_changes_nothing() {
+    // The prompts are in the index but no transcript exists for them (the scratch Claude directory
+    // is empty): the fork is refused before anything is planned or written.
     let t = timeline();
     let h = &t.h;
     let before = tree(h);
@@ -845,24 +852,15 @@ fn the_conversation_actions_are_refused_plainly_and_change_nothing() {
         let (out, err, code) = rewind(h, &["--session", SESSION, "--to", &t.p2, flag, "--yes"]);
         assert_eq!(code, Some(1), "{flag}: {out}\n{err}");
         assert!(
-            err.contains("engram rewind: the conversation fork is not available in this build"),
+            err.contains("no Claude Code transcript for this repository"),
             "{flag}: {err}"
         );
         assert!(err.contains("Nothing was changed"), "{err}");
         assert!(
-            err.contains("cannot reconstruct the model's context"),
-            "{err}"
+            !err.contains("not available in this build"),
+            "the interim refusal is gone: {err}"
         );
-        assert!(
-            err.contains("Validated against synthetic fixtures only"),
-            "{err}"
-        );
-        if flag == "--both" {
-            assert!(
-                err.contains("--code"),
-                "points at the action that works: {err}"
-            );
-        }
+        assert!(err.contains("--code"), "points at the action that works: {err}");
         assert_eq!(tree(h), before, "{flag} changed a file");
         assert_eq!(pre_restore_snapshots(h), snaps, "{flag} planned something");
         assert!(restore_rows(h).is_empty());
@@ -891,10 +889,6 @@ fn a_cursor_session_cannot_be_forked_but_its_files_can_be_rewound() {
         assert!(
             err.contains("Cursor keeps its state in a SQLite store Engram does not write"),
             "{err}"
-        );
-        assert!(
-            !err.contains("not available in this build"),
-            "the reason, not the interim text: {err}"
         );
     }
     assert!(restore_rows(h).is_empty());
@@ -1225,6 +1219,9 @@ mod scripted {
         all.extend_from_slice(args);
         let mut cmd = h.engram_command(&all);
         cmd.env("ENGRAM_STATE_DIR", stub.state());
+        // An empty scratch directory: nothing here reads a real `~/.claude`.
+        let claude = tempfile::tempdir().unwrap();
+        cmd.env("CLAUDE_CONFIG_DIR", claude.path());
         let out = cmd.output().unwrap();
         (
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1305,7 +1302,9 @@ mod scripted {
     }
 
     #[test]
-    fn the_interim_refusal_asks_the_daemon_for_nothing_to_restore() {
+    fn a_conversation_refusal_asks_the_daemon_for_nothing_to_restore() {
+        // No transcript is listed in `sources`, so the fork is refused. It is planned first, so
+        // `--both` takes no pre-restore snapshot either.
         let stub = stub(true);
         for flag in ["--conversation", "--both"] {
             let (_, err, code) = run(
@@ -1313,7 +1312,8 @@ mod scripted {
                 &["--session", SESSION, "--to", CHOSEN, flag, "--yes"],
             );
             assert_eq!(code, Some(1), "{flag}");
-            assert!(err.contains("not available in this build"), "{err}");
+            assert!(err.contains("no Claude Code transcript"), "{err}");
+            assert!(err.contains("Nothing was changed"), "{err}");
         }
         let methods = stub.methods();
         assert!(
@@ -1321,7 +1321,6 @@ mod scripted {
             "{methods:?}"
         );
     }
-
     #[test]
     fn an_older_daemon_that_closes_the_connection_gets_the_stop_advice() {
         let stub = StubDaemon::start(|method, _| match method {

@@ -2,15 +2,16 @@
 //!
 //! List mode shows sessions, then the prompts of one session, newest first, with the files each
 //! changed and the snapshot taken before it. An action mode applies one of three actions to a
-//! chosen prompt. This build has the **code** action: it is `restore --before` over the files of
-//! the chosen prompt and every later prompt of the same session, with the planned paths pinned,
-//! the plan shown and a confirmation required unless `--yes`. Nothing in the restore is weakened:
-//! the daemon still captures the `pre_restore` snapshot, `engram undo` still reverses it, and the
-//! MCP approval gate is not involved (`requested_by` stays unset, so it is recorded as `cli`).
+//! chosen prompt. The **code** action is `restore --before` over the files of the chosen prompt
+//! and every later prompt of the same session, with the planned paths pinned, the plan shown and
+//! a confirmation required unless `--yes`. Nothing in the restore is weakened: the daemon still
+//! captures the `pre_restore` snapshot, `engram undo` still reverses it, and the MCP approval
+//! gate is not involved (`requested_by` stays unset, so it is recorded as `cli`).
 //!
-//! `--conversation` and `--both` are refused in this build with a plain message,
-//! [`CONVERSATION_UNAVAILABLE`]. That message and the call to [`refuse_conversation`] in
-//! [`act`] are the only transitional code; the conversation fork replaces them.
+//! The **conversation** action forks a Claude Code transcript (`crate::fork`): a new file, the
+//! original never modified. `--both` forks first, then restores the files; a fork that fails
+//! leaves the files alone (exit 1), a restore that fails after the fork leaves an unused fork
+//! file (exit 3).
 //!
 //! Every time shown is `<relative> (<UTC>)`. The CLI has no time zone database.
 use std::collections::BTreeSet;
@@ -30,9 +31,6 @@ reconstruct the model's context, tool state or anything Claude Code keeps outsid
 
 /// What the conversation fork is, wherever it is offered.
 pub const FORK_LABEL: &str = "Best effort. Validated against synthetic fixtures only, never against a real Claude Code install.";
-
-/// The interim refusal of `--conversation` and `--both`.
-pub const CONVERSATION_UNAVAILABLE: &str = "the conversation fork is not available in this build";
 
 /// Sessions listed: default and largest `--limit`.
 const SESSIONS_DEFAULT: u32 = 20;
@@ -580,73 +578,72 @@ fn act(c: &mut Client, o: &Options, session: &str, to: Option<&str>, action: Act
         )));
     };
 
-    if matches!(action, Action::Conversation | Action::Both) {
-        refuse_conversation(&view, action)?;
+    match action {
+        Action::Code => code_only(c, o, &view, chosen, whole_run),
+        Action::Conversation | Action::Both => {
+            // A session whose conversation can never be forked (Cursor, a run) is refused with
+            // its reason before anything else is looked at.
+            check_conversation_supported(&view, action)?;
+            if action == Action::Conversation {
+                conversation_only(c, o, &view, chosen)
+            } else {
+                both(c, o, &view, chosen)
+            }
+        }
     }
+}
 
-    if is_running_run(&view, chosen) {
-        return Err(running_run_refusal(&chosen_id));
+/// What a code restore will do: the plan the daemon made and the paths it is pinned to.
+struct CodePrep {
+    chosen_id: String,
+    plan: PlanResult,
+    pinned: Vec<String>,
+    later: usize,
+    whole_run: bool,
+}
+
+/// Plan the code side. `None` means there is nothing to restore because no prompt of the scope
+/// recorded a file change, which `allow_empty` (the combined action) accepts and `--code` alone
+/// refuses.
+fn prepare_code(
+    c: &mut Client,
+    o: &Options,
+    view: &SessionView,
+    chosen: &PromptRow,
+    whole_run: bool,
+    allow_empty: bool,
+) -> Step<Option<CodePrep>> {
+    if is_running_run(view, chosen) {
+        return Err(running_run_refusal(&chosen.id));
     }
     let (paths, later) = if whole_run {
         // Exactly `restore --before <run>`: the daemon computes the run's own scope.
         (Vec::new(), 0)
     } else {
-        scope_of(&view, chosen, session)?
+        match scope_paths(view, chosen, &view.session.id)? {
+            Scope::Paths(p, later) => (p, later),
+            Scope::Empty(why) if allow_empty => {
+                let _ = why;
+                return Ok(None);
+            }
+            Scope::Empty(why) => return Err(refused(why)),
+        }
     };
     if chosen.before_snapshot.is_none() {
         return Err(refused(format!(
             "{} has no snapshot before it, so there is nothing to go back to; no files were changed",
-            chosen_id
+            chosen.id
         )));
     }
-
     let reply = c.call(Call::RestorePlan {
         path: o.repo.clone(),
-        id: chosen_id.clone(),
+        id: chosen.id.clone(),
         before: true,
         paths: paths.clone(),
     })?;
     let Response::Plan(plan) = reply else {
         return Err(refused("unexpected reply from the daemon"));
     };
-
-    if o.dry_run {
-        if o.json {
-            say!(
-                "{}",
-                serde_json::json!({ "plan": { "code": plan, "conversation": null } })
-            );
-        } else {
-            print_plan(&view, chosen, &plan, later, whole_run);
-            say!();
-            say!(
-                "Dry run: nothing was restored. Planning captured one pre-restore snapshot of the working tree, as `engram restore --dry-run` does."
-            );
-        }
-        return Ok(0);
-    }
-    if plan.ops == 0 {
-        if o.json {
-            say!(
-                "{}",
-                serde_json::json!({ "code": null, "conversation": null, "nothing_to_restore": true })
-            );
-        } else {
-            print_plan(&view, chosen, &plan, later, whole_run);
-        }
-        return Ok(0);
-    }
-    if !o.json {
-        print_plan(&view, chosen, &plan, later, whole_run);
-    }
-    if !o.yes {
-        say!();
-        // Always asked, whatever the size of the plan: a rewind is a deliberate step back.
-        if !crate::confirm(&format!("Rewind: restore {} file(s)?", plan.ops))? {
-            say!("Nothing changed.");
-            return Ok(0);
-        }
-    }
     // The planned operations are pinned: a file that was not in the plan cannot be touched by
     // the apply. A run is applied exactly as `restore --before <run>` is.
     let pinned = if whole_run {
@@ -654,26 +651,347 @@ fn act(c: &mut Client, o: &Options, session: &str, to: Option<&str>, action: Act
     } else {
         plan.paths.clone()
     };
+    Ok(Some(CodePrep {
+        chosen_id: chosen.id.clone(),
+        plan,
+        pinned,
+        later,
+        whole_run,
+    }))
+}
+
+fn apply_code(c: &mut Client, o: &Options, prep: &CodePrep) -> Result<RestoreResult, ClientError> {
     let reply = c.call(Call::RestoreApply {
         path: o.repo.clone(),
-        id: chosen_id,
+        id: prep.chosen_id.clone(),
         before: true,
-        paths: pinned,
+        paths: prep.pinned.clone(),
         force: false,
         requested_by: None,
     })?;
-    let Response::Restored(done) = reply else {
-        return Err(refused("unexpected reply from the daemon"));
-    };
+    match reply {
+        Response::Restored(done) => Ok(done),
+        _ => Err(ClientError::Config(
+            "unexpected reply from the daemon".to_owned(),
+        )),
+    }
+}
+
+/// `--code`: restore the files, leave the conversation alone.
+fn code_only(
+    c: &mut Client,
+    o: &Options,
+    view: &SessionView,
+    chosen: &PromptRow,
+    whole_run: bool,
+) -> Step<u8> {
+    let prep = prepare_code(c, o, view, chosen, whole_run, false)?.expect("empty is refused");
+    if o.dry_run {
+        if o.json {
+            say!(
+                "{}",
+                serde_json::json!({ "plan": { "code": prep.plan, "conversation": null } })
+            );
+        } else {
+            print_plan(view, chosen, &prep);
+            say!();
+            say!(
+                "Dry run: nothing was restored. Planning captured one pre-restore snapshot of the working tree, as `engram restore --dry-run` does."
+            );
+        }
+        return Ok(0);
+    }
+    if prep.plan.ops == 0 {
+        if o.json {
+            say!(
+                "{}",
+                serde_json::json!({ "code": null, "conversation": null, "nothing_to_restore": true })
+            );
+        } else {
+            print_plan(view, chosen, &prep);
+        }
+        return Ok(0);
+    }
+    if !o.json {
+        print_plan(view, chosen, &prep);
+    }
+    if !o.yes {
+        say!();
+        // Always asked, whatever the size of the plan: a rewind is a deliberate step back.
+        if !crate::confirm(&format!("Rewind: restore {} file(s)?", prep.plan.ops))? {
+            say!("Nothing changed.");
+            return Ok(0);
+        }
+    }
+    let done = apply_code(c, o, &prep)?;
     if o.json {
         say!(
             "{}",
             serde_json::json!({ "code": done, "conversation": null })
         );
     } else {
-        print_restored(&done);
+        print_restored(&done, "The conversation was not changed.");
     }
     Ok(0)
+}
+
+// ---- the conversation ----------------------------------------------------------------------
+
+/// What to do instead when the conversation cannot be forked.
+fn remedy(action: Action) -> &'static str {
+    if action == Action::Both {
+        " Run with --code to restore the files only."
+    } else {
+        " `engram rewind --code` still restores the files."
+    }
+}
+
+/// `--conversation` and `--both` need a session whose conversation Engram can fork: a Claude Code
+/// session. Cursor (a SQLite store Engram does not write) and a run (no conversation) are refused
+/// with their reason, and nothing is changed.
+fn check_conversation_supported(view: &SessionView, action: Action) -> Step<()> {
+    let support = &view.session.conversation;
+    if support.supported {
+        return Ok(());
+    }
+    let reason = support
+        .reason
+        .as_deref()
+        .unwrap_or("this session has no conversation Engram can fork");
+    Err(refused(format!(
+        "the conversation of this session cannot be rewound: {reason}. Nothing was changed.{}",
+        remedy(action)
+    )))
+}
+
+/// The fork's plan for the chosen prompt. Reads the environment (`CLAUDE_CONFIG_DIR`, else
+/// `HOME`) here and nowhere else; the transcript paths come from the daemon, never from the
+/// command line.
+fn fork_plan(
+    c: &mut Client,
+    o: &Options,
+    view: &SessionView,
+    chosen: &PromptRow,
+    action: Action,
+) -> Step<crate::fork::ForkPlan> {
+    let Some(source_ref) = chosen.source_ref.as_deref() else {
+        return Err(refused(format!(
+            "this prompt has no transcript record id, so the conversation cannot be cut before it. Nothing was changed.{}",
+            remedy(action)
+        )));
+    };
+    let Some(root) = crate::fork::paths::projects_root(
+        std::env::var_os("CLAUDE_CONFIG_DIR"),
+        std::env::var_os("HOME"),
+    ) else {
+        return Err(refused(format!(
+            "neither CLAUDE_CONFIG_DIR nor HOME is set, so the Claude Code transcripts cannot be found. Nothing was changed.{}",
+            remedy(action)
+        )));
+    };
+    let repo_root = repo_root_path(c, o)?;
+    let request = crate::fork::Request {
+        root: &root,
+        candidates: &view.session.conversation.sources,
+        source_ref,
+        session: &view.session.id,
+        repo_root: std::path::Path::new(&repo_root),
+    };
+    crate::fork::plan(&request).map_err(|r| refused(format!("{r}{}", remedy(action))))
+}
+
+fn repo_root_path(c: &mut Client, o: &Options) -> Step<String> {
+    match c.call(Call::RepoStatus {
+        path: o.repo.clone(),
+    })? {
+        Response::Status(repos) => repos
+            .first()
+            .map(|r| r.root.clone())
+            .ok_or_else(|| refused("this directory is not an attached repository")),
+        _ => Err(refused("unexpected reply from the daemon")),
+    }
+}
+
+fn print_header(view: &SessionView, chosen: &PromptRow) {
+    say!(
+        "Rewinding to just before: {}  ({})  ·  session {}",
+        tidy(&chosen.title, 100),
+        when(chosen.started_at),
+        tidy(&view.session.id, 80)
+    );
+}
+
+/// `--conversation`: fork the transcript, leave the files alone.
+fn conversation_only(
+    c: &mut Client,
+    o: &Options,
+    view: &SessionView,
+    chosen: &PromptRow,
+) -> Step<u8> {
+    let plan = fork_plan(c, o, view, chosen, Action::Conversation)?;
+    if o.dry_run {
+        if o.json {
+            say!(
+                "{}",
+                serde_json::json!({ "plan": { "code": null, "conversation": plan } })
+            );
+        } else {
+            print_header(view, chosen);
+            say!();
+            for l in crate::fork::describe_plan(&plan) {
+                say!("{l}");
+            }
+            say!();
+            say!("Dry run: no fork was written and no file was changed.");
+            say!();
+            say!("{LIMITS}");
+        }
+        return Ok(0);
+    }
+    if !o.json {
+        print_header(view, chosen);
+        say!();
+        for l in crate::fork::describe_plan(&plan) {
+            say!("{l}");
+        }
+        say!();
+        say!("{LIMITS}");
+    }
+    if !o.yes {
+        say!();
+        if !crate::confirm("Rewind: create the forked conversation?")? {
+            say!("Nothing changed.");
+            return Ok(0);
+        }
+    }
+    let result = crate::fork::execute(&plan)
+        .map_err(|r| refused(format!("{r}{}", remedy(Action::Conversation))))?;
+    if o.json {
+        say!(
+            "{}",
+            serde_json::json!({ "code": null, "conversation": result })
+        );
+    } else {
+        say!();
+        for l in crate::fork::describe_result(&result) {
+            say!("{l}");
+        }
+        say!();
+        say!(
+            "The fork exists. The original transcript was not modified and your files were not changed."
+        );
+        say!("{LIMITS}");
+    }
+    Ok(0)
+}
+
+/// `--both` (design 7.7): plan both, one confirmation, fork first, then the code restore. The
+/// fork only adds a file; the restore rewrites the working tree. Doing the harmless step first
+/// means the only partial result is an unused file.
+fn both(c: &mut Client, o: &Options, view: &SessionView, chosen: &PromptRow) -> Step<u8> {
+    // The fork plan writes nothing; the code plan captures one pre-restore snapshot, so the
+    // fork is planned first and a refusal there takes no snapshot.
+    let fork = fork_plan(c, o, view, chosen, Action::Both)?;
+    let code = prepare_code(c, o, view, chosen, false, true).map_err(|f| Failure {
+        code: f.code,
+        message: format!(
+            "{} (nothing was forked; `engram rewind --conversation` forks the conversation only)",
+            f.message
+        ),
+    })?;
+    let ops = code.as_ref().map_or(0, |p| p.plan.ops);
+
+    if o.dry_run {
+        if o.json {
+            say!(
+                "{}",
+                serde_json::json!({ "plan": { "code": code.as_ref().map(|p| &p.plan), "conversation": fork } })
+            );
+        } else {
+            print_both_plan(view, chosen, code.as_ref(), &fork);
+            say!();
+            say!(
+                "Dry run: no fork was written and no file was restored. Planning captured one pre-restore snapshot of the working tree, as `engram restore --dry-run` does."
+            );
+        }
+        return Ok(0);
+    }
+    if !o.json {
+        print_both_plan(view, chosen, code.as_ref(), &fork);
+    }
+    if !o.yes {
+        say!();
+        let question = if ops > 0 {
+            format!("Rewind: fork the conversation and restore {ops} file(s)?")
+        } else {
+            "Rewind: fork the conversation (no files to restore)?".to_owned()
+        };
+        if !crate::confirm(&question)? {
+            say!("Nothing changed.");
+            return Ok(0);
+        }
+    }
+
+    // The fork first. If it fails nothing was restored and nothing is left behind.
+    let result = match crate::fork::execute(&fork) {
+        Ok(r) => r,
+        Err(r) => {
+            return Err(refused(format!(
+                "{r} The code restore was not started, so no files were changed. `engram rewind --code` restores the files only."
+            )));
+        }
+    };
+    let restored = match code.as_ref().filter(|p| p.plan.ops > 0) {
+        None => None,
+        Some(prep) => match apply_code(c, o, prep) {
+            Ok(done) => Some(done),
+            Err(e) => return Ok(partial(o, &result, &e.to_string())),
+        },
+    };
+    if o.json {
+        say!(
+            "{}",
+            serde_json::json!({ "code": restored, "conversation": result })
+        );
+        return Ok(0);
+    }
+    say!();
+    match &restored {
+        Some(done) => print_restored(done, ""),
+        None => say!("Files: nothing to restore, so none were changed."),
+    }
+    say!();
+    for l in crate::fork::describe_result(&result) {
+        say!("{l}");
+    }
+    say!();
+    say!("{LIMITS}");
+    Ok(0)
+}
+
+/// The fork exists and the files were not rewound (exit 3). The fork is harmless and can be
+/// deleted.
+fn partial(o: &Options, result: &crate::fork::ForkResult, reason: &str) -> u8 {
+    let message = format!(
+        "The conversation fork {} was created and can be ignored or deleted. Your files were NOT rewound: {}. If part of the restore ran, `engram undo` reverses it; `engram doctor` reports a restore that did not finish.",
+        result.plan.fork,
+        reason.trim_end_matches('.')
+    );
+    if o.json {
+        say!(
+            "{}",
+            serde_json::json!({ "code": null, "conversation": result, "error": message })
+        );
+    } else {
+        let _ = writeln!(std::io::stderr(), "engram rewind: {message}");
+        say!();
+        for l in crate::fork::describe_result(result) {
+            say!("{l}");
+        }
+        say!();
+        say!("{LIMITS}");
+    }
+    3
 }
 
 fn too_many(chosen_id: &str) -> Failure {
@@ -683,10 +1001,19 @@ fn too_many(chosen_id: &str) -> Failure {
     ))
 }
 
-/// The paths a code rewind covers: the chosen prompt and every later prompt of the session, and
-/// how many later prompts there are. Refuses when the daemon could not list them all, because a
-/// smaller scope would silently leave later changes in place.
-fn scope_of(view: &SessionView, chosen: &PromptRow, session: &str) -> Step<(Vec<String>, usize)> {
+/// The paths a code rewind covers.
+enum Scope {
+    /// The paths of the chosen prompt and every later prompt of the session, and how many later
+    /// prompts there are.
+    Paths(Vec<String>, usize),
+    /// No prompt of the scope recorded a file change; the text says so.
+    Empty(String),
+}
+
+/// The scope of a code rewind: the chosen prompt and every later prompt of the session. Refuses
+/// when the daemon could not list them all, because a smaller scope would silently leave later
+/// changes in place.
+fn scope_paths(view: &SessionView, chosen: &PromptRow, session: &str) -> Step<Scope> {
     if view.truncated {
         return Err(too_many(&chosen.id));
     }
@@ -714,75 +1041,51 @@ fn scope_of(view: &SessionView, chosen: &PromptRow, session: &str) -> Step<(Vec<
             .as_deref()
             .map(|s| format!(" `engram restore {s}` rewrites the whole tree to that snapshot if that is what you want."))
             .unwrap_or_default();
-        return Err(refused(format!(
+        return Ok(Scope::Empty(format!(
             "this prompt and the {later} later prompt(s) of session {session} recorded no file \
              changes, so there is nothing to restore.{snapshot} No files were changed"
         )));
     }
-    Ok((scope.into_iter().map(str::to_owned).collect(), later))
+    Ok(Scope::Paths(
+        scope.into_iter().map(str::to_owned).collect(),
+        later,
+    ))
 }
 
-/// `--conversation` and `--both`. A session whose conversation can never be forked (Cursor, a
-/// run) is refused with its reason, for good. For one that can, this build says so plainly; the
-/// conversation fork replaces that last branch.
-fn refuse_conversation(view: &SessionView, action: Action) -> Step<()> {
-    let support = &view.session.conversation;
-    let remedy = if action == Action::Both {
-        " Run with --code to restore the files only."
-    } else {
-        ""
-    };
-    if !support.supported {
-        let reason = support
-            .reason
-            .as_deref()
-            .unwrap_or("this session has no conversation Engram can fork");
-        return Err(refused(format!(
-            "the conversation of this session cannot be rewound: {reason}. Nothing was changed.{remedy}"
-        )));
+/// [`scope_paths`] where an empty scope is a refusal (`--code`).
+#[cfg(test)]
+fn scope_of(view: &SessionView, chosen: &PromptRow, session: &str) -> Step<(Vec<String>, usize)> {
+    match scope_paths(view, chosen, session)? {
+        Scope::Paths(p, later) => Ok((p, later)),
+        Scope::Empty(why) => Err(refused(why)),
     }
-    Err(refused(format!(
-        "{CONVERSATION_UNAVAILABLE}. Nothing was changed.{remedy}\nWhen it is available: {FORK_LABEL}\n{LIMITS}"
-    )))
 }
 
-fn print_plan(
-    view: &SessionView,
-    chosen: &PromptRow,
-    plan: &PlanResult,
-    later: usize,
-    whole_run: bool,
-) {
-    if whole_run {
+/// Everything the code side shows: the heading, the scope, the daemon's plan and the undo line.
+fn print_plan_body(view: &SessionView, chosen: &PromptRow, prep: &CodePrep) {
+    if prep.whole_run {
         say!(
             "Rewinding to just before the run: {}  ({})  ·  run {}",
             tidy(&chosen.title, 100),
             when(chosen.started_at),
             tidy(&view.session.id, 80)
         );
-    } else {
-        say!(
-            "Rewinding to just before: {}  ({})  ·  session {}",
-            tidy(&chosen.title, 100),
-            when(chosen.started_at),
-            tidy(&view.session.id, 80)
-        );
-    }
-    if whole_run {
         say!("The run and everything it changed are undone; its own files only.");
     } else {
+        print_header(view, chosen);
         let total: BTreeSet<&str> = view
             .prompts
             .iter()
             .flat_map(|p| p.files.iter().map(String::as_str))
             .collect();
         say!(
-            "This prompt and {later} later prompt(s) of this session are undone: {} file(s) recorded.",
+            "This prompt and {} later prompt(s) of this session are undone: {} file(s) recorded.",
+            prep.later,
             total.len()
         );
     }
     say!();
-    render::plan_for(plan, Some((&chosen.id, true)));
+    render::plan_for(&prep.plan, Some((&chosen.id, true)));
     if chosen.before_approximate {
         say!();
         say!(
@@ -790,19 +1093,49 @@ fn print_plan(
         );
     }
     say!("`engram undo` reverses this.");
+}
+
+fn print_plan(view: &SessionView, chosen: &PromptRow, prep: &CodePrep) {
+    print_plan_body(view, chosen, prep);
     say!();
     say!("{LIMITS}");
 }
 
-fn print_restored(done: &RestoreResult) {
+/// The combined plan: the code side (or why there is none), then the fork, then the limits once.
+fn print_both_plan(
+    view: &SessionView,
+    chosen: &PromptRow,
+    code: Option<&CodePrep>,
+    fork: &crate::fork::ForkPlan,
+) {
+    match code {
+        Some(prep) => print_plan_body(view, chosen, prep),
+        None => {
+            print_header(view, chosen);
+            say!(
+                "Files: no prompt of this scope recorded a file change, so there is nothing to restore; the conversation fork goes ahead."
+            );
+        }
+    }
+    say!();
+    for l in crate::fork::describe_plan(fork) {
+        say!("{l}");
+    }
+    say!();
+    say!("{LIMITS}");
+}
+
+fn print_restored(done: &RestoreResult, conversation_note: &str) {
     render::restored(done);
     say!(
         "The working tree as it was just before this rewind is snapshot {} (what `engram undo` goes back to).",
         done.pre_restore_snapshot
     );
-    say!("The conversation was not changed.");
-    say!();
-    say!("{LIMITS}");
+    if !conversation_note.is_empty() {
+        say!("{conversation_note}");
+        say!();
+        say!("{LIMITS}");
+    }
 }
 
 // ---- the picker ----------------------------------------------------------------------------
@@ -1046,30 +1379,41 @@ mod tests {
     }
 
     #[test]
-    fn the_conversation_is_refused_with_its_reason_or_the_interim_message() {
+    fn a_claude_code_session_can_be_forked_and_others_are_refused_with_their_reason() {
         let v = view(vec![row("P1", &["a.rs"], 1)], false);
-        let f = refuse_conversation(&v, Action::Conversation).err().unwrap();
-        assert!(f.message.contains(CONVERSATION_UNAVAILABLE));
-        assert!(f.message.contains("Nothing was changed"));
-        assert!(f.message.contains("cannot reconstruct the model's context"));
-        let f = refuse_conversation(&v, Action::Both).err().unwrap();
-        assert!(f.message.contains("--code"));
-
+        assert!(check_conversation_supported(&v, Action::Conversation).is_ok());
+        assert!(check_conversation_supported(&v, Action::Both).is_ok());
         let mut cursor = view(vec![row("P1", &["a.rs"], 1)], false);
         cursor.session.conversation = engram_rpc::ConversationSupport {
             supported: false,
             reason: Some("Cursor keeps its state in a SQLite store Engram does not write".into()),
             sources: Vec::new(),
         };
-        let f = refuse_conversation(&cursor, Action::Conversation)
+        let f = check_conversation_supported(&cursor, Action::Conversation)
             .err()
             .unwrap();
+        assert_eq!(f.code, 1);
         assert!(
             f.message.contains("Cursor keeps its state"),
             "{}",
             f.message
         );
-        assert!(!f.message.contains(CONVERSATION_UNAVAILABLE));
+        assert!(f.message.contains("Nothing was changed"), "{}", f.message);
+        assert!(f.message.contains("--code"), "{}", f.message);
+        let f = check_conversation_supported(&cursor, Action::Both)
+            .err()
+            .unwrap();
+        assert!(f.message.contains("Run with --code"), "{}", f.message);
+    }
+
+    #[test]
+    fn an_empty_scope_is_a_refusal_for_code_and_a_proceed_for_both() {
+        let v = view(vec![row("P1", &[], 0)], false);
+        assert!(scope_of(&v, &v.prompts[0], "sess").is_err());
+        assert!(matches!(
+            scope_paths(&v, &v.prompts[0], "sess"),
+            Ok(Scope::Empty(_))
+        ));
     }
 
     #[test]

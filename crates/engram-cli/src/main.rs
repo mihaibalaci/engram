@@ -188,10 +188,17 @@ enum Command {
     /// (`--session <run id>`, no `--to`) is rewound exactly as `engram restore --before <run id>`
     /// does, contested files and all.
     ///
-    /// `--conversation` and `--both` (a forked copy of a Claude Code transcript) are not
-    /// available in this build: they are refused and nothing is changed. When they are
-    /// available: best effort, validated against synthetic fixtures only, never against a real
-    /// Claude Code install.
+    /// `--conversation` forks the conversation of a Claude Code session: a NEW transcript file
+    /// holding the conversation up to just before the chosen prompt, with a new session id, in
+    /// the same project directory. The original transcript is only read, never modified. It
+    /// prints the exact `claude --resume` commands; Engram never runs `claude`. `--both` forks
+    /// first, then restores the files; if the fork is refused no file is restored (exit 1), and
+    /// if the files cannot be restored after the fork was made, the unused fork file is named
+    /// (exit 3). A prompt is refused, with the reason and nothing written, when no transcript
+    /// record maps to it, when it is the first prompt, or when the conversation before it ends
+    /// in a tool call that has no result. Cursor sessions and runs have no conversation to fork.
+    /// Best effort. Validated against synthetic fixtures only, never against a real Claude Code
+    /// install.
     ///
     /// Engram restores files and forks a copy of the transcript; it cannot reconstruct the
     /// model's context, tool state or anything Claude Code keeps outside the transcript.
@@ -199,7 +206,7 @@ enum Command {
     /// `--dry-run` prints the plan and changes no file (it takes one snapshot of the working
     /// tree while planning, as `engram restore --dry-run` does). Prompt and run ids are the full
     /// ids this command prints. Exit status: 0 done, cancelled, or listed; 1 refused or failed,
-    /// with nothing changed; 2 usage error; 3 reserved for a partial `--both`.
+    /// with nothing changed; 2 usage error; 3 `--both` made the fork but could not restore the files.
     ///
     /// See also: `engram restore --before`, `engram undo`.
     Rewind {
@@ -212,10 +219,10 @@ enum Command {
         /// Restore the files.
         #[arg(long, group = "action")]
         code: bool,
-        /// Fork the conversation (Claude Code only). Not available in this build.
+        /// Fork the conversation (Claude Code only): a new transcript file, the original untouched.
         #[arg(long, group = "action")]
         conversation: bool,
-        /// Fork the conversation and restore the files. Not available in this build.
+        /// Fork the conversation, then restore the files.
         #[arg(long, group = "action")]
         both: bool,
         /// Skip the confirmation.

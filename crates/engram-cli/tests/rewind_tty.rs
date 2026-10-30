@@ -32,6 +32,7 @@ spec = json.loads(spec)
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["ENGRAM_STATE_DIR"] = state
+    os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(state, "claude-fixture")
     os.environ["ENGRAM_LOG"] = "warn"
     os.execv(engram, [engram, "rewind"] + spec["args"])
 buf = b""
@@ -317,7 +318,7 @@ fn three_unusable_answers_end_with_exit_one_and_nothing_changed() {
 
 #[test]
 #[ignore = "needs python3 and a pty; run with --ignored"]
-fn choosing_the_conversation_in_this_build_is_refused_and_changes_nothing() {
+fn choosing_the_conversation_with_no_transcript_is_refused_and_changes_nothing() {
     let stub = stub();
     let r = drive(
         &stub,
@@ -328,6 +329,6 @@ fn choosing_the_conversation_in_this_build_is_refused_and_changes_nothing() {
         ],
     );
     assert_eq!(r["code"], 1, "{r}");
-    assert!(text(&r).contains("not available in this build"), "{r}");
+    assert!(text(&r).contains("no Claude Code transcript"), "{r}");
     assert!(stub.calls_to("restore_plan").is_empty());
 }

@@ -34,6 +34,150 @@ impl TranscriptBuilder {
         }
     }
 
+    /// A transcript at `<config_dir>/projects/<project>/<file_stem>.jsonl` whose records carry
+    /// `session` as their session id. The file name and the session id are separate so a test can
+    /// make a copy of a transcript under another name.
+    pub fn in_project(
+        config_dir: &Path,
+        project: &str,
+        file_stem: &str,
+        repo: &Path,
+        session: &str,
+    ) -> Self {
+        let dir = config_dir.join("projects").join(project);
+        std::fs::create_dir_all(&dir).expect("transcript dir");
+        Self {
+            path: dir.join(format!("{file_stem}.jsonl")),
+            repo: repo.to_path_buf(),
+            session: session.to_owned(),
+        }
+    }
+
+    fn append(&mut self, line: &str) -> &mut Self {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .expect("open transcript");
+        writeln!(file, "{line}").expect("append transcript line");
+        self
+    }
+
+    /// Append any line as it is (for malformed and hostile fixtures). The caller keeps the
+    /// `FIXTURE` rule for anything that looks like conversation text.
+    pub fn raw(&mut self, line: &str) -> &mut Self {
+        self.append(line)
+    }
+
+    /// Append bytes with no newline: a record the agent is still writing.
+    pub fn partial(&mut self, bytes: &str) -> &mut Self {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .expect("open transcript");
+        file.write_all(bytes.as_bytes()).expect("append");
+        self
+    }
+
+    fn json_line(&self, v: serde_json::Value) -> String {
+        v.to_string()
+    }
+
+    /// A human prompt chained to `parent` (`None` for the first prompt of a session).
+    pub fn prompt(
+        &mut self,
+        uuid: &str,
+        parent: Option<&str>,
+        timestamp: &str,
+        text: &str,
+    ) -> &mut Self {
+        assert!(text.starts_with(PREFIX), "fixture text: {text:?}");
+        assert!(uuid.starts_with(PREFIX), "fixture uuid: {uuid:?}");
+        let line = self.json_line(serde_json::json!({
+            "parentUuid": parent,
+            "isSidechain": false,
+            "type": "user",
+            "uuid": uuid,
+            "sessionId": self.session,
+            "cwd": self.repo.display().to_string(),
+            "gitBranch": "main",
+            "version": "2.1.63",
+            "timestamp": timestamp,
+            "message": { "role": "user", "content": text }
+        }));
+        self.append(&line)
+    }
+
+    /// A prompt-shaped record that belongs to a subagent (`isSidechain: true`).
+    pub fn sidechain_prompt(&mut self, uuid: &str, parent: &str, text: &str) -> &mut Self {
+        assert!(text.starts_with(PREFIX), "fixture text: {text:?}");
+        assert!(uuid.starts_with(PREFIX), "fixture uuid: {uuid:?}");
+        let line = self.json_line(serde_json::json!({
+            "parentUuid": parent,
+            "isSidechain": true,
+            "type": "user",
+            "uuid": uuid,
+            "sessionId": self.session,
+            "cwd": self.repo.display().to_string(),
+            "timestamp": now_iso(0),
+            "message": { "role": "user", "content": text }
+        }));
+        self.append(&line)
+    }
+
+    /// An assistant record under `parent` with a text block and the given tool calls.
+    pub fn reply(&mut self, uuid: &str, parent: &str, text: &str, tools: &[&str]) -> &mut Self {
+        assert!(text.starts_with(PREFIX), "fixture text: {text:?}");
+        let mut blocks = vec![serde_json::json!({ "type": "text", "text": text })];
+        for t in tools {
+            blocks.push(serde_json::json!({
+                "type": "tool_use", "id": t, "name": "FixtureTool", "input": { "k": "FIXTURE v" }
+            }));
+        }
+        let line = self.json_line(serde_json::json!({
+            "parentUuid": parent,
+            "isSidechain": false,
+            "type": "assistant",
+            "uuid": uuid,
+            "sessionId": self.session,
+            "cwd": self.repo.display().to_string(),
+            "version": "2.1.63",
+            "timestamp": now_iso(0),
+            "message": { "role": "assistant", "content": blocks }
+        }));
+        self.append(&line)
+    }
+
+    /// The tool result answering `tool`, a child of `parent`.
+    pub fn result(&mut self, uuid: &str, parent: &str, tool: &str) -> &mut Self {
+        let line = self.json_line(serde_json::json!({
+            "parentUuid": parent,
+            "isSidechain": false,
+            "type": "user",
+            "uuid": uuid,
+            "sourceToolAssistantUUID": parent,
+            "sessionId": self.session,
+            "cwd": self.repo.display().to_string(),
+            "timestamp": now_iso(0),
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": tool, "content": "FIXTURE tool output" }
+            ] }
+        }));
+        self.append(&line)
+    }
+
+    /// A `file-history-snapshot` for `message_id`.
+    pub fn snapshot(&mut self, message_id: &str) -> &mut Self {
+        let line = self.json_line(serde_json::json!({
+            "type": "file-history-snapshot",
+            "messageId": message_id,
+            "snapshot": { "messageId": message_id, "trackedFileBackups": {} },
+            "isSnapshotUpdate": false
+        }));
+        self.append(&line)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
