@@ -558,10 +558,7 @@ fn a_printed_directory_with_control_characters_is_left_out_of_the_cd_form() {
     let c = cands(&w);
     let p = plan(&request(&w, &c, "FIXTURE-u2")).unwrap();
     assert!(!p.resume_by_id.contains("cd "), "{}", p.resume_by_id);
-    assert_eq!(
-        p.resume_by_id,
-        format!("claude --resume {}", p.new_session)
-    );
+    assert_eq!(p.resume_by_id, format!("claude --resume {}", p.new_session));
     for text in describe_plan(&p).join("\n").chars() {
         assert!(text == '\n' || !is_unprintable(text), "{text:?}");
     }
