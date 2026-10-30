@@ -235,10 +235,14 @@ fn list_sessions(c: &mut Client, o: &Options, interactive: bool) -> Step<u8> {
             say!("Showing the newest {limit}; older sessions are not listed.");
         }
     }
+    say!();
     if !interactive {
-        say!();
         say!("Prompts of one session:  engram rewind --session <session id>");
-        say!("{LIMITS}");
+    }
+    // On a terminal too: this screen says `conversation: yes`, and a `q` here must not leave the
+    // limits unread.
+    say!("{LIMITS}");
+    if !interactive {
         return Ok(0);
     }
     let stdin = std::io::stdin();
@@ -284,22 +288,30 @@ fn list_prompts(c: &mut Client, o: &Options, session: &str, interactive: bool) -
             say!("Showing the newest {limit}; older prompts are not listed.");
         }
     }
-    if !interactive || view.prompts.is_empty() {
-        say!();
-        let running = view.prompts.iter().any(|p| is_running_run(&view, p));
-        if running {
+    let list_only = !interactive || view.prompts.is_empty();
+    say!();
+    let running = view.prompts.iter().any(|p| is_running_run(&view, p));
+    if running {
+        if list_only {
             say!(
                 "This run is still running. Once it ends:  engram rewind --session {session} --code"
             );
-        } else if view.session.kind == "run" {
-            say!("Rewind the whole run:  engram rewind --session {session} --code");
-        } else {
-            say!("Rewind the files:  engram rewind --session {session} --to <prompt id> --code");
-            say!(
-                "Sidechain and queued mid-turn prompts cannot be told apart in Engram's records, so the list may show them."
-            );
         }
-        say!("{LIMITS}");
+    } else if view.session.kind == "run" {
+        if list_only {
+            say!("Rewind the whole run:  engram rewind --session {session} --code");
+        }
+    } else {
+        if list_only {
+            say!("Rewind the files:  engram rewind --session {session} --to <prompt id> --code");
+        }
+        // Shown on the picker screen as well, under the list it qualifies.
+        say!(
+            "Sidechain and queued mid-turn prompts cannot be told apart in Engram's records, so the list may show them."
+        );
+    }
+    say!("{LIMITS}");
+    if list_only {
         return Ok(0);
     }
     let stdin = std::io::stdin();

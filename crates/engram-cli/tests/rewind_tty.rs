@@ -210,6 +210,33 @@ fn q_at_the_session_list_cancels_with_exit_zero_and_changes_nothing() {
     assert!(text(&r).contains("Nothing changed."), "{r}");
     assert!(stub.calls_to("restore_plan").is_empty());
     assert!(stub.calls_to("restore_apply").is_empty());
+    // The screen that says `conversation: yes` carries the limits, even for someone who quits.
+    let out = text(&r);
+    let limits = out
+        .find("cannot reconstruct the model's context")
+        .expect(out);
+    assert!(limits < out.find("Choose a session").unwrap(), "{out}");
+}
+
+#[test]
+#[ignore = "needs python3 and a pty; run with --ignored"]
+fn the_prompt_screen_carries_the_sidechain_note_and_the_limits_before_the_question() {
+    let stub = stub();
+    let r = drive(
+        &stub,
+        &["--session", SESSION],
+        &[("Rewind to just before which prompt", "q\n")],
+    );
+    assert_eq!(r["code"], 0, "{r}");
+    let out = text(&r);
+    let question = out.find("Rewind to just before which prompt").unwrap();
+    for needle in [
+        "Sidechain and queued mid-turn prompts cannot be told apart",
+        "cannot reconstruct the model's context",
+    ] {
+        assert!(out.find(needle).expect(out) < question, "{needle}: {out}");
+    }
+    assert!(stub.calls_to("restore_plan").is_empty());
 }
 
 #[test]
