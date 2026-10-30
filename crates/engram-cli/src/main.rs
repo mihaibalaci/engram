@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod fork;
 mod install;
 mod mcp_backend;
 mod private_fs;
