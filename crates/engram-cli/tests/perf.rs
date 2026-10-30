@@ -699,3 +699,241 @@ fn the_knowledge_graph_states_its_edge_cap_and_counts_every_edge() {
     );
     assert_eq!(g["edge_limit_applied"], 20_000);
 }
+
+// ---------------------------------------------------------------------------------------------
+// `engram run` overhead and contention (design 11.3, requirement R-NF.2)
+// ---------------------------------------------------------------------------------------------
+
+/// Repetitions per scenario; medians are reported and held to the limits.
+const RUN_REPS: usize = 5;
+
+/// What one timed `engram run` reports: wall clock and the daemon's own split of the end call.
+#[derive(Debug, Clone, Copy)]
+struct TimedRun {
+    wall: Duration,
+    /// `RunEnded.snapshot_ms`: the end scan, the figure the burst-latency limit adds.
+    end_scan_ms: u64,
+    /// `RunEnded.diff_ms`: the start/end tree comparison.
+    diff_ms: u64,
+}
+
+/// The JSON summary `engram --json run` prints on stderr.
+fn run_summary(stderr: &str) -> serde_json::Value {
+    stderr
+        .lines()
+        .rev()
+        .find(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).expect("the summary is JSON"))
+        .unwrap_or_else(|| panic!("no JSON summary on stderr:\n{stderr}"))
+}
+
+/// Run `engram --json run -- <command>` in the repository and read the summary on stderr.
+fn timed_run(h: &Harness, command: &[&str]) -> TimedRun {
+    let mut args = vec!["--json", "run", "--"];
+    args.extend_from_slice(command);
+    let mut cmd = h.engram_command(&args);
+    cmd.current_dir(h.path());
+    let t = Instant::now();
+    let out = cmd.output().expect("run engram");
+    let wall = t.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "engram run {command:?} failed: {:?}\n{stderr}",
+        out.status
+    );
+    let result = &run_summary(&stderr)["run"]["result"];
+    TimedRun {
+        wall,
+        end_scan_ms: result["snapshot_ms"].as_u64().expect("snapshot_ms"),
+        diff_ms: result["diff_ms"].as_u64().expect("diff_ms"),
+    }
+}
+
+fn median<T: Ord + Copy>(mut v: Vec<T>) -> T {
+    v.sort();
+    v[v.len() / 2]
+}
+
+fn print_scenario(name: &str, runs: &[TimedRun]) {
+    let walls: Vec<String> = runs.iter().map(|r| format!("{:.2?}", r.wall)).collect();
+    eprintln!(
+        "  {name:<40} wall median {:>8.2?}   end scan median {:>5} ms   diff_ms max {:>3}   [{}]",
+        median(runs.iter().map(|r| r.wall).collect()),
+        median(runs.iter().map(|r| r.end_scan_ms).collect()),
+        runs.iter().map(|r| r.diff_ms).max().unwrap_or(0),
+        walls.join(", ")
+    );
+}
+
+/// The number of burst snapshots among the newest 100.
+fn burst_snapshots(h: &Harness) -> usize {
+    h.json(&["snapshots", "--limit", "100"])["snapshots"]
+        .as_array()
+        .expect("snapshots")
+        .iter()
+        .filter(|s| s["kind"] == "burst")
+        .count()
+}
+
+#[test]
+#[ignore = "builds a 20k-file repository; run explicitly"]
+fn engram_run_overhead_on_a_large_repository() {
+    let h = Harness::new();
+    // Git's own `gc --auto` starts in the background after a 20 000-object commit and repacks
+    // while the measured runs go on. It is not what this test measures, and one run in which it
+    // overlapped the measurement ended in a restore that could not find a tree object (not
+    // reproduced in three later attempts), so it is switched off for this repository.
+    h.git(&["config", "gc.auto", "0"]);
+    eprintln!("building a {FILES}-file repository...");
+    build_corpus(&h, FILES);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "--quiet", "-m", "corpus"]);
+
+    let attach = Instant::now();
+    h.ok(&["init"]);
+    eprintln!("attach (cold full scan): {:?}", attach.elapsed());
+    // The first run in a repository pays for warming the stat cache; it is not a scenario.
+    let warmup = timed_run(&h, &["true"]);
+    eprintln!("warm-up run: wall {:?}", warmup.wall);
+
+    // The command alone, so the overhead is a difference and not a guess.
+    let alone = {
+        let t = Instant::now();
+        let status = std::process::Command::new("true").status().expect("true");
+        assert!(status.success());
+        t.elapsed()
+    };
+
+    // 1. The floor: start scan + end scan + diff + two calls.
+    let floor: Vec<TimedRun> = (0..RUN_REPS).map(|_| timed_run(&h, &["true"])).collect();
+    // 2. HEAD moves inside the run (sets needs_rescan).
+    let commit: Vec<TimedRun> = (0..RUN_REPS)
+        .map(|_| {
+            timed_run(
+                &h,
+                &["sh", "-c", "git commit --quiet --allow-empty -m run-commit"],
+            )
+        })
+        .collect();
+    // 3. A restore immediately before the run (sets needs_rescan).
+    let target = h.json(&["checkpoint", "-m", "restore target"])["snapshot"]["id"]
+        .as_str()
+        .expect("snapshot id")
+        .to_owned();
+    let restored: Vec<TimedRun> = (0..RUN_REPS)
+        .map(|rep| {
+            let bursts = burst_snapshots(&h);
+            for i in 0..30 {
+                h.write(&path_for(i), &format!("// restore rep {rep}\n"));
+            }
+            assert!(h.poll(|h| burst_snapshots(h) > bursts));
+            h.ok(&["restore", &target, "--yes"]);
+            timed_run(&h, &["true"])
+        })
+        .collect();
+    // 4. A run that really changes 30 files.
+    let paths: Vec<String> = (0..30).map(path_for).collect();
+    let changed: Vec<TimedRun> = (0..RUN_REPS)
+        .map(|rep| {
+            let script = format!(
+                "for f in {}; do echo run-{rep} > \"$f\"; done",
+                paths.join(" ")
+            );
+            timed_run(&h, &["sh", "-c", &script])
+        })
+        .collect();
+
+    eprintln!(
+        "engram run overhead, {FILES} files, {RUN_REPS} repetitions each (`true` alone: {alone:?})"
+    );
+    print_scenario("1 engram run -- true", &floor);
+    print_scenario("2 run that moves HEAD (git commit)", &commit);
+    print_scenario("3 restore, then engram run -- true", &restored);
+    print_scenario("4 run that rewrites 30 files", &changed);
+
+    let floor_med = median(floor.iter().map(|r| r.wall).collect());
+    let overhead = floor_med.saturating_sub(alone);
+    for runs in [&floor, &commit, &restored, &changed] {
+        for r in runs {
+            assert!(
+                r.wall < Duration::from_secs(10),
+                "a run took {:?}: over the 10 s hard-fail ceiling",
+                r.wall
+            );
+        }
+    }
+    assert!(
+        overhead <= Duration::from_secs(3),
+        "median overhead of engram run -- true is {overhead:?}, over the 3.0 s budget"
+    );
+    let unchanged_diff = floor.iter().map(|r| r.diff_ms).max().unwrap_or(0);
+    assert!(
+        unchanged_diff <= 50,
+        "diff_ms for an unchanged pair of trees reached {unchanged_diff}, over 50"
+    );
+    for (name, runs) in [("commit", &commit), ("restore", &restored)] {
+        let med: Duration = median(runs.iter().map(|r| r.wall).collect());
+        assert!(
+            med.as_secs_f64() <= floor_med.as_secs_f64() * 1.5,
+            "{name} scenario median {med:?} is more than 1.5x the floor {floor_med:?}: the scan \
+             after a needs_rescan state must stay warm"
+        );
+    }
+
+    // 5. Burst latency during another run's end scan. The child writes 30 files and exits; the
+    //    moment the last one exists this thread writes 30 others, so the burst closes while the
+    //    end scan holds the capture lock. The limit is one scan plus the debounce plus slack.
+    let mut latencies = Vec::new();
+    let mut scans = Vec::new();
+    for rep in 0..RUN_REPS {
+        let marker = h.path().join(format!("child-done-{rep}.marker"));
+        let child_paths: Vec<String> = (100..130).map(path_for).collect();
+        let script = format!(
+            "for f in {}; do echo child-{rep} > \"$f\"; done; echo done > '{}'",
+            child_paths.join(" "),
+            marker.display()
+        );
+        let mut cmd = h.engram_command(&["--json", "run", "--", "sh", "-c", &script]);
+        cmd.current_dir(h.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let before = burst_snapshots(&h);
+        let child = cmd.spawn().expect("spawn engram run");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(marker.exists(), "the run's child never finished");
+        let edit = Instant::now();
+        for i in 200..230 {
+            h.write(&path_for(i), &format!("// other writer {rep}\n"));
+        }
+        assert!(
+            h.poll(|h| burst_snapshots(h) > before),
+            "no burst snapshot appeared while a run's end scan was in progress"
+        );
+        latencies.push(edit.elapsed());
+        let out = child.wait_with_output().expect("engram run finishes");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        scans.push(
+            run_summary(&stderr)["run"]["result"]["snapshot_ms"]
+                .as_u64()
+                .unwrap_or(0),
+        );
+        // Let the bursts of this repetition settle before the next one starts.
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let latency = median(latencies.clone());
+    let scan = Duration::from_millis(median(scans.clone()));
+    let limit = Duration::from_millis(1400) + scan + Duration::from_millis(500);
+    eprintln!(
+        "  5 burst latency during a run's end scan: median {latency:.2?} \
+         (all {latencies:.2?}); end scan median {scan:.2?}; limit {limit:.2?}"
+    );
+    assert!(
+        latency <= limit,
+        "edit to snapshot took {latency:?} while a run's end scan ran; limit {limit:?} \
+         (1.4 s + the scan {scan:?} + 0.5 s)"
+    );
+}
