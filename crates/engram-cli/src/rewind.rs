@@ -848,7 +848,9 @@ fn conversation_only(
         }
         return Ok(0);
     }
-    if !o.json {
+    // With `--yes` nobody is asked, and the result below shows the same block, so the plan is
+    // not printed twice.
+    if !o.json && !o.yes {
         print_header(view, chosen);
         say!();
         for l in crate::fork::describe_plan(&plan) {
@@ -908,7 +910,7 @@ fn both(c: &mut Client, o: &Options, view: &SessionView, chosen: &PromptRow) -> 
                 serde_json::json!({ "plan": { "code": code.as_ref().map(|p| &p.plan), "conversation": fork } })
             );
         } else {
-            print_both_plan(view, chosen, code.as_ref(), &fork);
+            print_both_plan(view, chosen, code.as_ref(), &fork, true);
             say!();
             say!(
                 "Dry run: no fork was written and no file was restored. Planning captured one pre-restore snapshot of the working tree, as `engram restore --dry-run` does."
@@ -917,7 +919,8 @@ fn both(c: &mut Client, o: &Options, view: &SessionView, chosen: &PromptRow) -> 
         return Ok(0);
     }
     if !o.json {
-        print_both_plan(view, chosen, code.as_ref(), &fork);
+        // With `--yes` the fork block is left for the result, which shows the same text.
+        print_both_plan(view, chosen, code.as_ref(), &fork, !o.yes);
     }
     if !o.yes {
         say!();
@@ -1107,6 +1110,7 @@ fn print_both_plan(
     chosen: &PromptRow,
     code: Option<&CodePrep>,
     fork: &crate::fork::ForkPlan,
+    show_fork: bool,
 ) {
     match code {
         Some(prep) => print_plan_body(view, chosen, prep),
@@ -1117,9 +1121,11 @@ fn print_both_plan(
             );
         }
     }
-    say!();
-    for l in crate::fork::describe_plan(fork) {
-        say!("{l}");
+    if show_fork {
+        say!();
+        for l in crate::fork::describe_plan(fork) {
+            say!("{l}");
+        }
     }
     say!();
     say!("{LIMITS}");

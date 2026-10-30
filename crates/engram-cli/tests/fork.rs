@@ -516,6 +516,13 @@ fn the_fork_is_a_new_valid_session_and_the_original_is_byte_identical() {
     assert!(out.stdout.contains(LABEL), "{}", out.stdout);
     assert!(out.stdout.contains(LIMITS));
     assert!(out.stdout.contains("never modified"));
+    assert_eq!(
+        out.stdout.matches("Conversation (Claude Code).").count(),
+        1,
+        "with --yes the block is printed once, as the result: {}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("fork would be"), "{}", out.stdout);
     assert!(
         !out.all().contains(TEXT),
         "no transcript text is printed:\n{}",
