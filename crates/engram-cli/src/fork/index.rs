@@ -411,15 +411,17 @@ pub fn index<R: Read>(r: R, limit: u64, max_line: u64) -> io::Result<Index> {
     Ok(out)
 }
 
-/// The byte offsets and lengths of the lines in `[0, limit)` that contain `needle`. Only those
-/// lines are parsed by the caller, so a file that never mentions the needle costs one pass of
-/// substring search and no JSON parsing.
-pub fn lines_containing<R: Read>(
+/// The start offsets of the records in `[0, limit)` whose own `uuid` is `uuid` and whose `sessionId`
+/// is `session`. A line is parsed only when it contains the uuid text, and only its offset is
+/// kept, so a file that never mentions the uuid costs one pass of substring search, and memory is
+/// bounded by the largest line however many lines mention it.
+pub fn records_naming<R: Read>(
     r: R,
     limit: u64,
     max_line: u64,
-    needle: &[u8],
-) -> io::Result<Vec<(u64, Vec<u8>)>> {
+    uuid: &str,
+    session: &str,
+) -> io::Result<Vec<u64>> {
     let mut lines = Lines::new(reader_over(r, limit), max_line);
     let mut hits = Vec::new();
     loop {
@@ -427,15 +429,18 @@ pub fn lines_containing<R: Read>(
             Got::End | Got::Partial => break,
             Got::Oversize { .. } => {}
             Got::Line { start, bytes } => {
-                if contains(bytes, needle) {
-                    hits.push((start, bytes.to_vec()));
+                if contains(bytes, uuid.as_bytes())
+                    && let Item::Rec(rec) = parse_line(bytes)
+                    && rec.uuid.as_deref() == Some(uuid)
+                    && rec.session.as_deref() == Some(session)
+                {
+                    hits.push(start);
                 }
             }
         }
     }
     Ok(hits)
 }
-
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     let Some((first, rest)) = needle.split_first() else {
         return true;
@@ -608,12 +613,28 @@ mod tests {
     }
 
     #[test]
-    fn the_substring_search_finds_only_lines_that_name_the_needle() {
-        let text = "{\"uuid\":\"FIXTURE-1\"}\n{\"uuid\":\"FIXTURE-22\"}\n{\"x\":\"FIXTURE-2\"}\n";
-        let hits =
-            lines_containing(text.as_bytes(), text.len() as u64, MAX_LINE, b"FIXTURE-2").unwrap();
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].0, 21);
+    fn the_substring_search_finds_only_records_with_that_uuid_and_session() {
+        let text = concat!(
+            "{\"uuid\":\"FIXTURE-1\",\"sessionId\":\"S\"}\n",
+            "{\"uuid\":\"FIXTURE-22\",\"sessionId\":\"S\"}\n",
+            "{\"x\":\"FIXTURE-2\",\"sessionId\":\"S\"}\n",
+            "{\"uuid\":\"FIXTURE-2\",\"sessionId\":\"T\"}\n",
+            "{\"uuid\":\"FIXTURE-2\",\"sessionId\":\"S\"}\n",
+        );
+        let hits = records_naming(
+            text.as_bytes(),
+            text.len() as u64,
+            MAX_LINE,
+            "FIXTURE-2",
+            "S",
+        )
+        .unwrap();
+        assert_eq!(
+            hits,
+            [text
+                .rfind("{\"uuid\":\"FIXTURE-2\",\"sessionId\":\"S\"")
+                .unwrap() as u64]
+        );
         assert!(!contains(b"abc", b"abd"));
         assert!(contains(b"aab", b"ab"));
         assert!(contains(b"abc", b""));

@@ -134,3 +134,35 @@ fn indexing_a_file_holds_one_line_and_the_index_not_the_file() {
         "indexing a {len} byte file peaked at {peak} bytes"
     );
 }
+#[test]
+fn many_large_lines_that_mention_the_prompt_id_are_not_kept_in_memory() {
+    // 40 lines of 256 KiB that all name FIXTURE-1 but belong to another session: the search
+    // parses each and keeps none, so memory stays near the largest line, not the 10 MiB file.
+    let mut file = Vec::new();
+    for i in 0..40 {
+        let line = line_with(&format!("FIXTURE {i} {}", "z".repeat(256 * 1024)));
+        file.extend_from_slice(
+            String::from_utf8(line)
+                .unwrap()
+                .replace("11111111-2222-3333-4444-555555555555", "FIXTURE-other")
+                .as_bytes(),
+        );
+        file.push(b'\n');
+    }
+    let len = file.len() as u64;
+    let (hits, peak) = peak_during(|| {
+        index::records_naming(
+            file.as_slice(),
+            len,
+            index::MAX_LINE,
+            "FIXTURE-1",
+            "11111111-2222-3333-4444-555555555555",
+        )
+        .unwrap()
+    });
+    assert!(hits.is_empty());
+    assert!(
+        peak < 3 * 1024 * 1024,
+        "searching a {len} byte file peaked at {peak} bytes"
+    );
+}

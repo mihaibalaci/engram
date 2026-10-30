@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Serialize;
 
 use super::index::{Index, Item, Rec};
+use super::printable;
 
 /// Why a fork cannot be made from this transcript at this prompt.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,12 +36,12 @@ impl std::fmt::Display for Refuse {
                 "this is the first prompt of the session; there is nothing earlier to keep",
             ),
             Self::NoSession => write!(f, "{FORMAT}: the prompt record carries no sessionId"),
-            Self::Broken(uuid) => write!(f, "{FORMAT}: the conversation chain is broken at {uuid}"),
+            Self::Broken(uuid) => write!(f, "{FORMAT}: the conversation chain is broken at {}", printable(uuid)),
             Self::Sidechain => write!(f, "{FORMAT}: a sidechain record is on the conversation chain"),
             Self::MixedSessions => write!(f, "{FORMAT}: this file mixes sessions"),
             Self::Cycle => write!(f, "{FORMAT}: the conversation chain loops"),
-            Self::DuplicateUuid(uuid) => write!(f, "{FORMAT}: the record id {uuid} appears more than once on the chain"),
-            Self::DanglingToolSource(uuid) => write!(f, "{FORMAT}: a tool result points at {uuid}, which is not kept"),
+            Self::DuplicateUuid(uuid) => write!(f, "{FORMAT}: the record id {} appears more than once on the chain", printable(uuid)),
+            Self::DanglingToolSource(uuid) => write!(f, "{FORMAT}: a tool result points at {}, which is not kept", printable(uuid)),
             Self::Unanswered => f.write_str(
                 "the conversation at this point ends in a tool call that has no result (a message sent while the agent was working). Pick another prompt",
             ),

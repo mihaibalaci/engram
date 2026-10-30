@@ -27,7 +27,7 @@ pub mod splice;
 pub mod write;
 
 use chain::Counts;
-use index::{Item, MAX_LINE};
+use index::MAX_LINE;
 use paths::Probe;
 
 /// What the fork cannot do, printed under every fork surface next to the label.
@@ -48,14 +48,14 @@ impl std::fmt::Display for Refusal {
 
 /// A refusal before anything was written.
 fn nothing(cause: impl std::fmt::Display) -> Refusal {
-    Refusal(format!("{cause}. Nothing was changed."))
+    Refusal(printable(&format!("{cause}. Nothing was changed.")))
 }
 
 /// A failure while writing: the original is untouched and the text says what was left.
 fn failed(cause: impl std::fmt::Display) -> Refusal {
-    Refusal(format!(
+    Refusal(printable(&format!(
         "{cause}. The original transcript was not modified."
-    ))
+    )))
 }
 
 /// What a fork request is made from. Everything comes from the daemon's records or the
@@ -88,6 +88,10 @@ pub struct ForkPlan {
     /// not safe to print.
     pub resume_by_id: String,
     pub resume_by_path: String,
+    /// The same label every fork surface prints.
+    pub label: &'static str,
+    /// The same limits line every fork surface prints.
+    pub limits: &'static str,
     #[serde(skip)]
     internal: Internal,
 }
@@ -115,10 +119,22 @@ pub struct ForkResult {
     pub original_changed: bool,
 }
 
-/// `text` with control characters replaced, for printing a value that came from a file.
-fn printable(text: &str) -> String {
+/// Whether `c` could move the cursor, start a new line or reorder the text around it when printed:
+/// a control character, a line or paragraph separator, or a zero-width or bidirectional format
+/// character.
+pub(crate) fn is_unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
+/// `text` with those characters replaced, for printing a value that came from a file. Every
+/// message that can carry a transcript id or a path goes through this once, at its source.
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if is_unprintable(c) { '?' } else { c })
         .collect()
 }
 
@@ -170,26 +186,21 @@ fn locate(req: &Request<'_>, root: &Path, probe: &Probe) -> Result<Hit, Refusal>
         };
         let Ok(meta) = file.metadata() else { continue };
         big_file_notice(meta.len());
-        let found = index::lines_containing(&file, meta.len(), MAX_LINE, req.source_ref.as_bytes())
+        let found = index::records_naming(&file, meta.len(), MAX_LINE, req.source_ref, req.session)
             .map_err(|e| {
                 nothing(format!(
                     "reading {}: {e}",
                     printable(&path.display().to_string())
                 ))
             })?;
-        for (start, bytes) in found {
-            if let Item::Rec(r) = index::parse_line(&bytes)
-                && r.uuid.as_deref() == Some(req.source_ref)
-                && r.session.as_deref() == Some(req.session)
-            {
-                hits.push(Hit {
-                    path: path.clone(),
-                    start,
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    len: meta.len(),
-                });
-            }
+        for start in found {
+            hits.push(Hit {
+                path: path.clone(),
+                start,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+            });
         }
     }
     match hits.len() {
@@ -310,7 +321,7 @@ pub fn plan_with(
     let original = printable(&hit.path.display().to_string());
     let fork = printable(&dest.final_path.display().to_string());
     let by_path = format!("claude --resume {}", crate::render::shell_arg(&fork));
-    let by_id = if Path::new(&cwd).is_absolute() && !cwd.chars().any(char::is_control) {
+    let by_id = if Path::new(&cwd).is_absolute() && !cwd.chars().any(is_unprintable) {
         format!(
             "cd {} && claude --resume {new_session}",
             crate::render::shell_arg(&cwd)
@@ -329,6 +340,8 @@ pub fn plan_with(
         compaction_boundary: sel.compaction_boundary,
         resume_by_id: by_id,
         resume_by_path: by_path,
+        label: crate::rewind::FORK_LABEL,
+        limits: FORK_LIMITS,
         internal: Internal {
             root: req.root.to_path_buf(),
             source: hit.path,
@@ -386,7 +399,7 @@ pub fn execute_with(plan: &ForkPlan, probe: &Probe) -> Result<ForkResult, Refusa
         &dest,
     )
     .map_err(|e| match e {
-        write::WriteError::SelfCheck(_) => Refusal(format!("{e}.")),
+        write::WriteError::SelfCheck(_) => Refusal(printable(&format!("{e}."))),
         other => failed(format!("{other}. No fork file was left")),
     })?;
     Ok(ForkResult {

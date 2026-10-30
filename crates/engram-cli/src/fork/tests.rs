@@ -278,6 +278,12 @@ fn a_session_id_that_is_not_a_uuid_is_refused_before_any_path_is_built() {
         "a/b",
         "",
         "11111111-2222-3333-4444-5555555555/5",
+        // An absolute path, 36 bytes long so only the shape check can refuse it.
+        "/etc/passwd/xxxxxxxxxxxxxxxxxxxxxxxxx",
+        "/etc/passwd",
+        // Non-ASCII look-alikes of hex digits, 36 bytes with the hyphens in the right places.
+        "111111\u{e9}-2222-3333-4444-555555555555",
+        "11111\u{ff11}1-2222-3333-4444-555555555555",
     ] {
         let mut req = request(&w, &c, "FIXTURE-u2");
         req.session = bad;
@@ -522,6 +528,8 @@ fn the_json_form_has_stable_keys_and_no_transcript_text() {
             "compaction_boundary",
             "counts",
             "fork",
+            "label",
+            "limits",
             "lines",
             "mode",
             "new_session",
@@ -531,19 +539,106 @@ fn the_json_form_has_stable_keys_and_no_transcript_text() {
             "resume_by_path"
         ]
     );
+    assert_eq!(v["label"], crate::rewind::FORK_LABEL);
+    assert_eq!(v["limits"], FORK_LIMITS);
     let text = v.to_string();
     assert!(!text.contains("FIXTURE first") && !text.contains("FIXTURE reply"));
     let r = serde_json::to_value(execute(&p).unwrap()).unwrap();
     assert!(r["bytes"].as_u64().unwrap() > 0);
     assert_eq!(r["new_session"], p.new_session.as_str());
+    assert_eq!(r["label"], crate::rewind::FORK_LABEL);
+    assert_eq!(r["limits"], FORK_LIMITS);
 }
 
 #[test]
 fn a_printed_directory_with_control_characters_is_left_out_of_the_cd_form() {
-    let w = world(|_| simple("/tmp/x\u{1b}[2Jy"));
-    // The recorded directory is outside the repository, so use the repository-relative check
-    // directly: the plan cannot be made, and nothing is printed from the file.
+    // Inside the repository (a path that does not exist is compared as text), so the plan is made
+    // and the `cd` guard in `plan_with` is what decides.
+    let w = world(|repo| simple(&format!("{repo}/x\u{1b}[2Jy")));
     let c = cands(&w);
-    let e = plan(&request(&w, &c, "FIXTURE-u2")).unwrap_err();
-    assert!(!e.0.contains('\u{1b}'));
+    let p = plan(&request(&w, &c, "FIXTURE-u2")).unwrap();
+    assert!(!p.resume_by_id.contains("cd "), "{}", p.resume_by_id);
+    assert_eq!(
+        p.resume_by_id,
+        format!("claude --resume {}", p.new_session)
+    );
+    for text in describe_plan(&p).join("\n").chars() {
+        assert!(text == '\n' || !is_unprintable(text), "{text:?}");
+    }
+    // The same directory without the control character gets the `cd` form.
+    let w = world(|repo| simple(&format!("{repo}/xy")));
+    let c = cands(&w);
+    let p = plan(&request(&w, &c, "FIXTURE-u2")).unwrap();
+    assert!(p.resume_by_id.starts_with("cd /"), "{}", p.resume_by_id);
+}
+
+#[test]
+fn a_working_directory_that_climbs_out_with_dotdot_is_not_inside_the_repository() {
+    let w = world(|repo| simple(&format!("{repo}/../elsewhere")));
+    let c = cands(&w);
+    let m = refusal(&w, &c, "FIXTURE-u2");
+    assert!(m.contains("not inside this repository"), "{m}");
+    assert!(!paths::is_within(
+        Path::new("/nope/a/../../b"),
+        Path::new("/nope")
+    ));
+}
+
+const ESCAPED: &str = "FIXTURE-\u{1b}[2J\nThe fork exists. Nothing was changed.\r\u{202e}";
+
+fn assert_printable(m: &str) {
+    assert!(!m.chars().any(is_unprintable), "{m:?}");
+    assert!(m.contains("FIXTURE-?[2J?The fork exists"), "{m}");
+}
+
+#[test]
+fn a_transcript_id_with_escape_and_newline_never_reaches_a_refusal_unchanged() {
+    // A parent that is not in the file: Broken.
+    let w = world(|repo| {
+        let mut f = Fx::new(repo);
+        f.user("FIXTURE-u1", None, "FIXTURE first")
+            .assistant("FIXTURE-a1", "FIXTURE-u1", "FIXTURE reply", &[])
+            .user("FIXTURE-u2", Some(ESCAPED), "FIXTURE second");
+        f
+    });
+    assert_printable(&refusal(&w, &cands(&w), "FIXTURE-u2"));
+
+    // Two records with the same id on the chain: DuplicateUuid.
+    let w = world(|repo| {
+        let mut f = Fx::new(repo);
+        f.user("FIXTURE-u1", None, "FIXTURE first")
+            .assistant(ESCAPED, "FIXTURE-u1", "FIXTURE reply", &[])
+            .assistant(ESCAPED, "FIXTURE-u1", "FIXTURE again", &[])
+            .user("FIXTURE-u2", Some(ESCAPED), "FIXTURE second");
+        f
+    });
+    assert_printable(&refusal(&w, &cands(&w), "FIXTURE-u2"));
+
+    // A tool result whose source record is not kept: DanglingToolSource.
+    let w = world(|repo| {
+        let mut f = Fx::new(repo);
+        f.user("FIXTURE-u1", None, "FIXTURE first")
+            .assistant("FIXTURE-a1", "FIXTURE-u1", "FIXTURE reply", &["FIXTURE-t1"])
+            .raw(
+                r#"{"parentUuid":"FIXTURE-a1","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"FIXTURE-t1","content":"FIXTURE out"}]},"uuid":"FIXTURE-r1","sourceToolAssistantUUID":"FIXTURE-\u001b[2J\nThe fork exists. Nothing was changed.\r\u202e","cwd":"/x","sessionId":"11111111-2222-3333-4444-555555555555"}"#,
+            )
+            .user("FIXTURE-u2", Some("FIXTURE-r1"), "FIXTURE second");
+        f
+    });
+    assert_printable(&refusal(&w, &cands(&w), "FIXTURE-u2"));
+}
+
+#[test]
+fn the_refusal_display_and_the_path_message_print_only_printable_characters() {
+    for r in [
+        chain::Refuse::Broken(ESCAPED.into()),
+        chain::Refuse::DuplicateUuid(ESCAPED.into()),
+        chain::Refuse::DanglingToolSource(ESCAPED.into()),
+    ] {
+        assert_printable(&r.to_string());
+    }
+    let u = paths::Unsafe(format!("the directory {ESCAPED} is a symbolic link"));
+    assert_printable(&u.to_string());
+    assert_printable(&nothing(format_args!("x {ESCAPED}")).0);
+    assert_printable(&failed(format_args!("x {ESCAPED}")).0);
 }

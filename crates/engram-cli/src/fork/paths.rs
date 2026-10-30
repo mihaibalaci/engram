@@ -33,7 +33,7 @@ pub struct Unsafe(pub String);
 
 impl std::fmt::Display for Unsafe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&super::printable(&self.0))
     }
 }
 
@@ -260,7 +260,10 @@ pub fn check_destination(
 pub fn is_within(path: &Path, root: &Path) -> bool {
     match (fs::canonicalize(path), fs::canonicalize(root)) {
         (Ok(p), Ok(r)) => p.starts_with(r),
-        _ => path.starts_with(root),
+        // Neither exists: compare the text, but never accept a path that climbs out with `..`.
+        _ => {
+            !path.components().any(|c| matches!(c, Component::ParentDir)) && path.starts_with(root)
+        }
     }
 }
 
