@@ -3354,7 +3354,7 @@ synthetic scratch repositories, `/tmp/engram-docs/runs` (§20) and `/tmp/engram-
 one scratch `ENGRAM_STATE_DIR=/tmp/engram-docs/state`. Because that state holds two repositories,
 the commands in the second repository say `--repo`. `HOME` and `CLAUDE_CONFIG_DIR` pointed under
 `/tmp/engram-docs`, so nothing under the real `~/.claude` was read or written. The commands were run
-as shown, and the output is pasted unedited. Only two things differ: the three helper scripts
+as shown, and the output is pasted as the terminal printed it (the `[exit N]` line in three short refusal blocks of §21.6 was added by hand from the exit code printed in that session). Only two things differ: the three helper scripts
 the commands call (`edit.sh`, `agent-a.sh`, `agent-b.sh`) were run from `/tmp/engram-docs`, and two
 commands that called a helper script by its working path (`sigint.py`, `session2.py`) are shown by
 their file name. Times ("14s ago"), ids and the clock in UTC are the ones those runs printed.
@@ -3953,8 +3953,9 @@ means:
   are repeated across two files in one project was **not** checked: no `claude` was installed and no model
   was called.
 
-The combined action, with `--yes` so it does not ask. The plan is printed, the files are restored,
-then the fork is written:
+The combined action, with `--yes` so it does not ask. The fork is written first and the files are
+restored second. With `--yes` the plan is printed, the restore result follows, and the fork block is
+printed once at the end as the summary:
 ```text
 $ engram --repo /tmp/engram-docs/rewind rewind --session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f --to 01M69AKT7VX7GPE8AS2WX79VJ2 --both --yes
 Rewinding to just before: Synthetic prompt two: add a retry helper module  (1m ago (2026-10-31 15:51:51 UTC))  ·  session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f
