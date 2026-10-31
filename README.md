@@ -68,10 +68,13 @@ them. It works at the level of "what that agent was asked to do", and it never t
 state or your own work.
 
 1. **It covers changes that in-agent checkpoints miss.** Engram watches the filesystem, not one
-   tool's edit history. Claude Code's `/rewind` does not cover changes made by bash commands it
-   ran; Cursor's checkpoints cover only Cursor. Engram captures writes to the working tree from
-   any agent, a script, or you, apart from gitignored files and files the secret scan refuses,
-   and keeps the history after the agent session ends
+   tool's edit history. Per its
+   [documentation](https://code.claude.com/docs/en/checkpointing), Claude Code's `/rewind` does not
+   track a file that only Bash commands changed (changes Bash makes to a file Claude had already
+   edited are rewound), and it does not restore subagent edits, external edits, or symlinked or
+   hard-linked files; Cursor's checkpoints cover only Cursor. Engram captures writes to the working
+   tree from any agent, a script, or you, apart from gitignored files and files the secret scan
+   refuses, and keeps the history after the agent session ends
    ([DESIGN.md §2](DESIGN.md#restore-has-been-commoditised-since-this-was-written)).
 2. **You undo a task, not a point in time.** `restore --before <intent>` reverts only the files
    that one agent session touched. A whole-tree rollback, `git reset` or `/rewind` would also take
@@ -93,8 +96,10 @@ so they are a convenience, not the reason to use Engram.
 **Where it adds little, or another tool fits better:**
 
 - You use one agent with good built-in checkpoints and commit often.
-- You need the conversation rewound, branched or searched. Engram cannot reach inside an agent
-  host (see [What this does not do](#what-this-does-not-do)).
+- You need the conversation rewound in place, summarised, branched or searched, or you use Cursor.
+  Engram can only write a best-effort copy of a Claude Code transcript up to a chosen prompt,
+  validated against fixtures only (see [Run and rewind](#run-and-rewind) and
+  [What this does not do](#what-this-does-not-do)).
 - You need a call graph or test-impact analysis. Use Repowise.
 - You need the code itself shared across a team. Engram never syncs file contents or diffs.
 - Your team cannot or will not accept prompts and file paths on a central server. Use `local`
@@ -130,6 +135,45 @@ A week of real use would settle the single-developer question. What to count:
 Before any wider rollout of the tier, the list in
 [DESIGN.md §9](DESIGN.md#9-next-step) applies as well.
 
+## Run and rewind
+
+Two commands, added 2026-10-31 to do the same jobs as StepBack's wrapper and `/rewind`'s menu inside
+Engram's safety model (nothing is copied from either; how they compare is in
+[DESIGN.md §2](DESIGN.md#newer-tools-and-where-engram-now-stands-recorded-2026-10-31)).
+
+```sh
+engram run -- <command> [args...]    # any command or agent, no session adapter needed
+engram restore --before <run id>     # put back what that run changed
+engram rewind                        # sessions; then --session <id> for the prompts of one
+engram rewind --session <id> --to <prompt id> --code            # restore the files
+engram rewind --session <id> --to <prompt id> --conversation    # fork the Claude Code conversation
+engram rewind --session <id> --to <prompt id> --both
+```
+
+- **`engram run`** supervises the command with its terminal untouched (no pty, nothing captured) and
+  records it as one intent between a snapshot at its start and one at its end. Attribution is by time
+  window: Engram cannot tell which process wrote a file, so your own edits during the run are included,
+  and files changed by an overlapping run are listed as contested and never restored automatically.
+  It scans the worktree twice. Arguments are not stored (only `argv[0]` and the count) unless you pass
+  `--record-args`, and then only locally, after the secret scanner, which does not catch a positional secret.
+- **`engram rewind`** lists a session's prompts with the files each changed, shows a plan and asks to
+  confirm. `--code` is `restore --before` over the chosen prompt and every later prompt of the
+  session; it takes a pre-restore snapshot, and `engram undo` reverses it.
+- **The conversation fork is validated against fixtures only.** For Claude Code sessions,
+  `--conversation` writes a new transcript file holding the conversation up to just before the
+  chosen prompt, with a new session id, and prints the `claude --resume` command. The original is never
+  modified. It keeps the conversation text up to that point and cannot reconstruct the model's
+  context beyond it, tool state, or anything Claude Code keeps outside the transcript. It has not been
+  tried with a real Claude Code.
+- **Not built:** Summarize from here / up to here, conversation rewind for Cursor, an auto-rollback guard,
+  a pseudo-terminal wrapper. **Unproven:** like the rest of Engram, none of this has had step 7, a week of real use.
+
+Walk-through with real output: [user guide §20](docs/USER-GUIDE.md#20-engram-run-record-any-command-as-one-intent)
+and [§21](docs/USER-GUIDE.md#21-engram-rewind-and-the-conversation-fork). The attribution rule and the
+fork are in [DESIGN-PHASE1 §13d](docs/DESIGN-PHASE1.md#13d-engram-run-engram-rewind-and-the-conversation-fork);
+the diagrams are [`run-attribution.mmd`](docs/diagrams/run-attribution.mmd) and
+[`rewind-flow.mmd`](docs/diagrams/rewind-flow.mmd).
+
 ## Status
 
 **Working, unpolished.** Implementation steps 1 through 6 of the
@@ -139,10 +183,12 @@ optional [centralized tier](#the-centralized-tier) with its installer. Step 7, *
 a week before building any UI*, is **not** done, and it is the step the whole phase exists to
 reach.
 
-Tests, from `cargo test --workspace` on macOS at `c787f5e`:
-**1 138 passed, 0 failed, 82 ignored.** The 82 ignored are the 6 long-running or helper tests that
-were ignored before the tier, and 76 in `engram-server`: 75 that need a real PostgreSQL and the
-server load test, which is run by name against a scratch database. The Postgres tests last passed
+Tests, from `cargo test --workspace` on macOS at `a4066ba` (the branch `feature/run-rewind`, before
+the docs commit, which changes no code): **1 587 passed, 0 failed, 94 ignored.** At `c787f5e`, before
+`engram run` and `engram rewind`, it was 1 138 passed, 0 failed, 82 ignored. Of the 94 ignored, 76 are in `engram-server`: 75 that need a real PostgreSQL and the
+server load test, which is run by name against a scratch database. The other 18 are 6 performance
+tests, 10 pseudo-terminal tests for `engram run` and `engram rewind` (which need a python3 pty
+driver), one crash test and one in `engramd`; the 6 performance tests include the new run-overhead test. The Postgres tests last passed
 against PostgreSQL 16.15 at 73 of 73, before two more were added; the later server tests passed
 against the host's Postgres, and that count was not recorded. The suite includes acceptance tests that drive the real binaries
 against real git repositories. `cargo clippy --workspace --all-targets -- -D warnings` is clean
@@ -174,6 +220,8 @@ engram pin <snapshot>                # keep one regardless
 engram notices                       # restores no agent has been told about yet
 engram snapshots                     # every capture, newest first
 engram checkpoint -m "before the risky bit"
+engram run -- <command>              # record any command as one intent
+engram rewind                        # go back to just before one prompt of a session
 engram policy explain <path>         # which rule decided, at which level
 engram doctor                        # what is degraded, and why
 ```
@@ -384,7 +432,7 @@ graph LR
     subgraph laptop["laptop in client mode (one per developer)"]
         WATCH["watch thread per repository<br/>bursts, snapshots, restores<br/>(no network code; one gate check)"]
         RPCT["RPC threads<br/>engram login / logout / sync …<br/>SyncLoginStart, SyncLoginPoll"]
-        SQLITE[("SQLite index, schema v6<br/>sync_outbox row written in the<br/>same transaction as its event")]
+        SQLITE[("SQLite index, schema v7<br/>sync_outbox row written in the<br/>same transaction as its event")]
         SYNC["engram-sync thread<br/>read-only connection; builds the<br/>engram-wire payload at push time,<br/>redacts secrets; backoff, offline catch-up"]
         TOKEN["device.token<br/>0600, state dir 0700"]
         WATCH -->|"insert intent / burst / snapshot / restore<br/>+ outbox reference row"| SQLITE
@@ -523,17 +571,18 @@ redacts any word that begins with a listed prefix.
 |---|---|
 | [`DESIGN.md`](DESIGN.md) | Problem, prior art, strategic bet, phasing, risks, and §10 on the centralized tier |
 | [`docs/DESIGN-PHASE1.md`](docs/DESIGN-PHASE1.md) | Phase 1 engineering design: architecture, snapshot/restore algorithms, capture policy, MCP, recorded decisions |
-| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the diagrams embedded in these documents, including [`codemap-views.mmd`](docs/diagrams/codemap-views.mmd) — where each view's numbers come from — and [`restore-decision.mmd`](docs/diagrams/restore-decision.mmd) — which restore to run. Each diagram's section names the code it was drawn from; [`docs/diagrams/README.md`](docs/diagrams/README.md) lists them all |
+| [`docs/diagrams/`](docs/diagrams) | Mermaid sources for the diagrams embedded in these documents, including [`codemap-views.mmd`](docs/diagrams/codemap-views.mmd) — where each view's numbers come from — [`restore-decision.mmd`](docs/diagrams/restore-decision.mmd) — which restore to run — [`run-attribution.mmd`](docs/diagrams/run-attribution.mmd) — how `engram run` attributes changes — and [`rewind-flow.mmd`](docs/diagrams/rewind-flow.mmd) — the `engram rewind` flow. Each diagram's section names the code it was drawn from; [`docs/diagrams/README.md`](docs/diagrams/README.md) lists them all |
 | [`schema/0001_init.sql`](schema/0001_init.sql) | The data model, with the measurements that justify its shape |
 | [`schema/0002_notices.sql`](schema/0002_notices.sql) | `agent_notice` — telling an agent the tree moved under it |
 | [`schema/0003_imports.sql`](schema/0003_imports.sql) | `file_import`, `file_import_scan` — import edges |
 | [`schema/0004_import_symbols.sql`](schema/0004_import_symbols.sql) | `file_import.symbols` — what an import brings in |
 | [`schema/0005_scan_version.sql`](schema/0005_scan_version.sql) | `file_import_scan.scanner`, `file_import_scan.derived_seq` — the memo knows which scanner derived it, and which pass |
 | [`schema/0006_sync.sql`](schema/0006_sync.sql) | `sync_outbox`, `sync_config`, `sync_repo`, `sync_view_summary`; `repo.watch_error`; restore `op`/`scope`/`intent_id` — the client side of the centralized tier |
+| [`schema/0007_run.sql`](schema/0007_run.sql) | `run` — one row per `engram run`: end snapshot, exit status, heartbeat, argument count, overlap window |
 | [`schema/smoke_0001.sql`](schema/smoke_0001.sql) | Executable documentation of the write order |
 | [`crates/engram-server/migrations/0001_init.sql`](crates/engram-server/migrations/0001_init.sql) | The server's Postgres schema: users, teams, sessions, devices, repositories, events, gaps, the append-only audit log |
 
-Local schema version 6, six migrations. The server's Postgres schema is at version 1.
+Local schema version 7, seven migrations. The server's Postgres schema is at version 1.
 
 The strategic bet, stated plainly because it drives every other decision: **the painkiller
 is restore, not visualisation.** CodeSee built the beautiful map, raised ~$10M, and shut
@@ -609,10 +658,15 @@ as well; and `git push --mirror` would publish `refs/engram/*`.
 
 Worth stating, because every major coding agent now ships some form of restore:
 
-- **It does not rewind the conversation.** Claude Code's `/rewind`, Cursor's checkpoints and
-  Copilot CLI's `/undo` all roll back chat state alongside files. Engram cannot reach inside
-  an agent host, so it tells the agent instead. That is weaker, and it is unreachable from
-  outside an agent host rather than merely unbuilt.
+- **It does not rewind the conversation in place.** Claude Code's `/rewind`, Cursor's checkpoints and
+  Copilot CLI's `/undo` roll back chat state alongside files. Engram cannot reach inside a running
+  agent host, so it tells the agent about a restore instead, which is weaker. What it can do, for
+  Claude Code sessions only, is write a best-effort **copy** of the transcript up to a chosen prompt
+  into a new file and print the command to resume it (`engram rewind --conversation`). That keeps the
+  conversation text up to that point and cannot reconstruct the model's context, tool state or anything
+  Claude Code keeps outside the transcript. It is validated against synthetic fixtures only. Cursor
+  conversations are out of reach (their state is in a SQLite store Engram must not write), and there are
+  no Summarize actions and no auto-rollback guard.
 - **It does not branch.** The timeline is linear; you can go back, not sideways.
 - **It has no call graph.** No call-site analysis, no type resolution, no C4 views, no test
   impact. There is an architecture view now, and its edges are import statements: Engram knows
@@ -628,8 +682,9 @@ Worth stating, because every major coding agent now ships some form of restore:
   that resolve to a file actually captured in the snapshot.
 
 What it has that in-agent checkpointers structurally cannot: one timeline across every agent,
-work that outlives a single session, coverage of shell commands and untracked files rather
-than just tool-mediated writes, and secret scanning before anything reaches an object.
+work that outlives a single session, coverage of writes that no agent's own edit tracking sees (a file
+only a shell command, a subagent or another process wrote) rather than just tool-mediated writes,
+and secret scanning before anything reaches an object.
 
 ### Known gaps
 
@@ -829,7 +884,7 @@ partial-page fallback has never been browser-tested. No screen reader has been u
 Rust stable, no other prerequisites — SQLite is compiled in.
 
 ```sh
-cargo test --workspace        # 1138 passed, 82 ignored (macOS, c787f5e)
+cargo test --workspace        # 1587 passed, 94 ignored (macOS, a4066ba)
 cargo clippy --workspace --all-targets -- -D warnings
 target/release/engramd --version   # prints the version, opens nothing
 ```
@@ -916,7 +971,7 @@ graph TD
     subgraph surfaces["external surfaces on a laptop"]
         WT["working tree<br/>files only, never HEAD/index/stash"]
         ODB["git object store<br/>refs/engram/*"]
-        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v6)"]
+        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v7)"]
         UI["web UI<br/>127.0.0.1 only, token-authenticated"]
     end
 

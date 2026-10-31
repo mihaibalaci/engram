@@ -78,13 +78,22 @@ Nothing combines all four stages. The landscape splits into four categories.
 | Tool | Notes |
 |---|---|
 | **GitClear** (GitKraken) | Line-level attribution to Copilot / Cursor / Claude Code / Codex / Augment / Gemini, scored via "Diff Delta" against rework and duplication. Their 2026 research over 211M changed lines reports within-commit copy/paste +41%, duplicated blocks +81%, refactoring down ~70%, two-week churn +15%. Vendor-published — treat framing with care, direction is credible. |
+| **Entire CLI** ([entireio/cli](https://github.com/entireio/cli)) | Added 2026-10-31. Its listing says it hooks into your Git workflow to capture AI agent sessions as you work, with sessions indexed alongside commits as a searchable record of how code was written. Its security page says transcripts, prompts and checkpoint metadata are committed to your own git repository, outside your working branches' history. The organisation page also says you can "rewind safely"; what that rewinds was not read. |
+| **git-ai** ([git-ai-project/git-ai](https://github.com/git-ai-project/git-ai)) | Added 2026-10-31. Its README says it is an open source git extension that tracks AI-generated code and links every AI-written line to the agent, model and transcripts behind it. Its spec says the metadata is attached to commits with Git Notes. |
+| **partio** ([partio.io](https://partio.io/)) | Added 2026-10-31. Its site says it hooks into Git to capture AI agent sessions alongside every commit. Nothing else was read. |
+| **AgentNote** ([wasabeef/AgentNote](https://github.com/wasabeef/AgentNote)) | Added 2026-10-31. Its listing says it saves the AI conversation and the changed files for each commit and, when enough detail is available, estimates how much of the change came from AI. |
+
+*Added 2026-10-31:* the four rows above record provenance tools found since this section was
+written. None of the four listings describes a restore of the working tree. Only the short
+descriptions in the listings were read; none of the four tools was installed or run, so nothing
+here says how well they work.
 
 ### Agent time-travel (newest, most fragmented)
 | Tool | Notes |
 |---|---|
 | **promptrail** | Prompt-level version control — timeline of prompt → file changes, rollback *by intent*. Closest to the intent concept. |
 | **agentvc** | Millisecond workspace snapshots, fork parallel attempts onto branches, MCP-native |
-| **stepback** | Wraps Claude Code / Codex / aider, checkpoints each settled edit burst, explicitly does not touch branch / HEAD / index / history |
+| **stepback** | Its listing: "Wrap Claude Code, Codex, aider, or any command; checkpoints every settled edit burst and rewinds the working tree exactly, with best-effort conversation rewind, without touching branch, HEAD, index, staging area or commit history." Its PyPI page could not be read, so nothing beyond that sentence is claimed. Compared with Engram below |
 | agent-undo | Snapshots every file write, attributes to agents |
 | **doover** | Undo for agent *shell* commands, including files git never tracked |
 | bento | OCI-artifact checkpoints of agent workspaces |
@@ -99,7 +108,7 @@ now ships some form of it, and this document did not mention any of them.
 
 | Tool | What it ships |
 |---|---|
-| **Claude Code `/rewind`** | ~100 checkpoints, code *and* conversation. Does not cover changes made by bash commands it ran |
+| **Claude Code `/rewind`** | A checkpoint per prompt (the 100 most recent per session are kept; snapshots are swept about 30 days after the session). A menu lists the session's prompts, with the actions Restore code and conversation, Restore conversation, Restore code, Summarize from here and Summarize up to here. Limits, from its [checkpointing docs](https://code.claude.com/docs/en/checkpointing): a file that only Bash commands changed is not tracked, but changes Bash makes to a file Claude had already edited are rewound; subagent edits, external edits and symlinked or hard-linked files are also not restored |
 | **Cursor** | Automatic checkpoints per agent step |
 | **Copilot CLI** | `/undo` |
 | **VS Code** | Per-edit Keep / Undo on agent edits |
@@ -109,9 +118,68 @@ now ships some form of it, and this document did not mention any of them.
 
 **Restore alone is therefore not a differentiator.** What survives the comparison is the part
 none of them do structurally: one timeline across every agent rather than one per host, state
-that outlives a single session, coverage of shell-driven and untracked writes rather than only
-tool-mediated ones, and a secret scan before bytes reach an object. What they do and Engram
-cannot is rewind the conversation — see "What this does not do" in the README, and §8.
+that outlives a single session, coverage of writes that no agent's own edit tracking sees (a file
+only a shell command, a subagent or another process wrote, which is the limit `/rewind` documents)
+rather than only tool-mediated ones, and a secret scan before bytes reach an object. What they
+do and Engram only partly does is rewind the conversation: see "Newer tools, and where Engram now
+stands" below, "What this does not do" in the README, and §8.
+
+### Newer tools, and where Engram now stands (recorded 2026-10-31)
+
+StepBack and rewind-ai were found after the table above was written, and Engram has since gained
+`engram run` and `engram rewind` in response. The descriptions below are what each tool's own
+listing says; none of them was installed or run for this note.
+
+- **StepBack.** The listing is quoted in the stepback row of the table above. Its PyPI page could
+  not be read, so nothing is claimed about how it works, how it stores checkpoints, or how its
+  conversation rewind behaves.
+- **rewind-ai** ([dakshgulecha/rewind-ai](https://github.com/dakshgulecha/rewind-ai)). Its README
+  describes a watcher that detects bursts of file writes and takes a checkpoint of the working tree
+  for each, stored as shadow git commits under `refs/rewind/`, without touching the branch or the
+  staged files. It has per-file undo (`rewind undo <file>`), takes a pre-restore backup before a
+  jump or an undo, and has `rewind guard "<command>"`, which runs a test command after a checkpoint
+  and rolls the working tree back automatically if the command fails.
+- **The provenance tools** (Entire CLI, git-ai, partio, AgentNote) are in the AI provenance table
+  above. They record how a commit came about, and their listings do not describe restoring the
+  working tree.
+
+**How Engram compares now.** The `engram run -- <command>` and `engram rewind` work
+([DESIGN-PHASE1 §13d](docs/DESIGN-PHASE1.md#13d-engram-run-engram-rewind-and-the-conversation-fork))
+was built to close the functional gap to StepBack and `/rewind`, inside Engram's own safety model.
+What Engram now matches, as far as the listings say:
+
+- wrapping any command, with or without a session adapter (`engram run`), which the StepBack
+  listing also describes;
+- a snapshot per settled edit burst, which StepBack's and rewind-ai's descriptions also give, and
+  which Engram already had;
+- a pre-restore backup before every restore, which rewind-ai also describes, with undo and redo on
+  top of it;
+- a per-prompt list with the files each prompt changed, and three actions: restore code, restore
+  conversation, restore both (`engram rewind`). These correspond to the first three actions of
+  `/rewind`'s menu.
+
+What it still lacks:
+
+- **Summarize from here / up to here.** Not built.
+- **Conversation rewind for Cursor.** Cursor keeps its state in a SQLite store Engram must not write.
+- **An auto-rollback guard** like rewind-ai's `guard`. Not built.
+- **A polished wrapper experience.** `engram run` is a supervisor with no pseudo-terminal. It scans
+  the whole worktree twice, and the first run in a repository attaches it first. Attribution is by
+  time window, so a change made by someone else during a run is attributed to it (contested only
+  when another run overlaps). Nothing here has been compared with StepBack's or `/rewind`'s
+  behaviour.
+- **An in-place conversation rewind.** Engram's conversation action writes a *new* Claude Code
+  transcript file holding the conversation up to the chosen prompt, with a new session id, and
+  prints the `claude --resume` command. The original is never modified. It cannot rebuild the
+  model's context beyond that text, tool state, or anything Claude Code keeps outside the
+  transcript. It has been **validated against synthetic fixtures only**, never against a real
+  Claude Code install.
+
+**The value is still unproven.** Step 7, real use for a week, has not happened, so nothing above
+shows that a developer would use `engram run` or `engram rewind` instead of the wrapper, the
+agent's own menu or git. The session adapters that `rewind` lists prompts from, and the conversation
+fork, have been checked only against fixtures. This section is a statement of what was built and
+what the listings say, not a finding that Engram is better than any of these tools.
 
 ### Repowise — a complement, not a competitor
 
@@ -521,6 +589,10 @@ restore columns `op`, `scope` and `intent_id`. SQLite is still the only store on
 centralized tier adds a second store on a different machine, PostgreSQL 16 behind `engram-server`;
 it receives metadata pushed from laptops and is never in the capture or restore path (§10).
 
+**Superseded:** "schema version 6, six migrations" above. **As built now: schema version 7, seven
+migrations.** `0007_run.sql` adds the `run` table, one row per `engram run`, beside the run's
+`intent` row (DESIGN-PHASE1 §13d). It is additive; a version 7 database cannot be opened by an
+older binary.
 The FTS5 table exists and `engram search` does not, so "FTS5 covers search initially" is a
 statement about the schema and not about the product.
 
@@ -694,6 +766,16 @@ Postgres, and the server load test); the Postgres tests pass against PostgreSQL 
 
 Phase 3 as written in that table remains unbuilt, and §2's Repowise entry is the argument for
 leaving it that way.
+
+**Running log, 2026-10-31: `engram run`, `engram rewind` and the conversation fork.** Not a phase
+in the table above, and built before step 7 like the web UI and the tier. It was done on the
+branch `feature/run-rewind`, in response to StepBack and `/rewind` (§2, "Newer tools"): `engram
+run -- <command>` supervises any command and records it as one intent; `engram rewind` lists a
+session's prompts and restores code, conversation or both; the conversation action forks a Claude
+Code transcript into a new file. On that branch the suite is **1 587 passed, 0 failed, 94 ignored**
+on macOS (measured again for the docs at `a4066ba`, the commit before the docs commit, which changes no code). The
+conversation fork is validated against fixtures only. Summarize, Cursor conversation rewind and an
+auto-rollback guard are not built. The earlier counts in this section stay as they were written.
 
 **Phase 5 (team sync), as of 2026-10-28.** The 1 137 above was the count when the tier was
 finished. On `c787f5e` the suite is **1 138 passed, 0 failed, 82 ignored** on macOS.
@@ -878,6 +960,11 @@ admin MFA policy and a separate migration owner role are not built.
   the agent's own history lives inside the host, and every in-agent checkpointer rewinds it
   as part of the same operation. That is a real remaining gap, not a solved one, and it is
   **unreachable from outside an agent host** rather than merely unimplemented.
+  **Superseded in part (2026-10-31):** for Claude Code sessions only, `engram rewind --conversation`
+  now writes a best-effort *copy* of the transcript up to the chosen prompt into a new file and
+  prints the command to resume it. It does not rewind the running host, it cannot rebuild the
+  model's context or tool state, and it is validated against fixtures only. Cursor conversations
+  remain unreachable, because Cursor keeps them in a SQLite store Engram must not write.
 - ~~Structural blast radius: how much precision is worth paying for~~ **Answered, by narrowing
   the question.** Three tiers are built and none is the tier this document specified: burst
   co-change, resolved import edges, and symbol-level narrowing, all scoped to "what does this

@@ -9,6 +9,9 @@ purpose, team visibility, beside recovery. See
 [Recorded decision: purpose reassessment](#recorded-decision-purpose-reassessment-2026-10-28).
 Statements below that say sync, a server or a remote do not exist are marked superseded where
 they occur.
+**Extended 2026-10-31:** `engram run`, `engram rewind` and a best-effort Claude Code conversation fork
+(§13d, decisions #43 to #61, schema version 7). Statements below that say Engram cannot reach the
+conversation are marked superseded where they occur.
 **Parent:** [`DESIGN.md`](../DESIGN.md) — problem framing, prior art, phasing
 **Diagrams:** [`diagrams/`](diagrams) — mermaid sources for the four embedded below
 **Scope:** ~~the phase 1 slice only — daemon, storage, snapshot/restore, burst detection, MCP, CLI.
@@ -224,7 +227,7 @@ makes unchanged files free "forever"; across a restart that is currently false. 
 rather than in a backlog, because a schema table with no writer is exactly the kind of thing a
 reader would otherwise assume works.
 
-#### Entity relationships at version 6
+#### Entity relationships at version 7
 
 Source: [`diagrams/schema-er.mmd`](diagrams/schema-er.mmd). `intent.before_snapshot_id` carries no
 foreign key on purpose — §8 explains why retention has to protect it by rule instead.
@@ -235,6 +238,9 @@ changed from version 4 is `file_import_scan.scanner`, `file_import_scan.derived_
 *Updated 2026-10-28:* the heading now says version 6. The diagram gained `sync_config`, `sync_repo`,
 `sync_outbox` and `sync_view_summary`, `repo.watch_error` and the restore columns `op`, `scope` and
 `intent_id` from migration 0006 (§13c).
+
+*Updated 2026-10-31:* the heading now says version 7. The diagram gained the `run` table from
+migration 0007 (§13d); nothing else in it changed.
 
 *Correction:* checked column by column against `schema/0001_init.sql` later, five attribute names
 in the diagram were not the columns' names, and they were renamed in place: `intent.attribution`
@@ -259,6 +265,9 @@ erDiagram
     repo ||--o{ sync_outbox : "repo_id"
     repo ||--o{ sync_view_summary : "repo_id"
 
+    repo ||--o{ run : "repo_id"
+    intent ||--o| run : "intent_id"
+    run }o--o| snapshot : "end_snapshot_id (ON DELETE SET NULL)"
     intent ||--o{ burst : "intent_id"
     intent }o--o| snapshot : "before_snapshot_id (no FK)"
     burst ||--o{ file_change : "burst_id"
@@ -289,6 +298,26 @@ erDiagram
         TEXT source
         INTEGER confidence
         TEXT before_snapshot_id "restore --before resolves this"
+    }
+    run {
+        TEXT intent_id PK, FK "migration 0007: one row per engram run"
+        TEXT repo_id FK
+        INTEGER started_at "child lifetime"
+        INTEGER ended_at
+        INTEGER window_start "read before the start scan"
+        INTEGER window_end "read after the end scan; NULL while running"
+        INTEGER last_seen_at "heartbeat"
+        TEXT state "running, exited, signaled, not_started, abandoned"
+        INTEGER exit_code
+        INTEGER exit_signal
+        TEXT argv0 "redacted"
+        INTEGER argc
+        TEXT cwd_rel
+        TEXT end_snapshot_id FK
+        INTEGER end_exact "0 when abandoned"
+        INTEGER changed_paths
+        TEXT agent_family "claude_code or NULL"
+        TEXT args_json "NULL unless --record-args; local only"
     }
     snapshot {
         TEXT id PK
@@ -1156,6 +1185,10 @@ What this does **not** solve: conversation state. Claude Code's `/rewind`, Curso
 Copilot CLI's `/undo` all roll back chat history alongside files, and Engram cannot reach inside an
 agent host to do that. Telling the agent is strictly weaker than rewinding it, and that remains a
 real gap rather than a closed one.
+**Superseded in part (2026-10-31):** for Claude Code sessions, `engram rewind --conversation` now
+forks the transcript into a new file up to a chosen prompt (§13d). That is a copy written beside the
+original, not a rewind of the running host, and it is validated against fixtures only. For Cursor,
+and for everything the host keeps outside its transcript, this paragraph still stands.
 
 ---
 
@@ -1380,7 +1413,7 @@ graph TD
     subgraph surfaces["external surfaces on a laptop"]
         WT["working tree<br/>files only, never HEAD/index/stash"]
         ODB["git object store<br/>refs/engram/*"]
-        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v6)"]
+        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v7)"]
         UI["web UI<br/>127.0.0.1 only, token-authenticated"]
     end
 
@@ -1691,9 +1724,10 @@ Source: [`diagrams/restore-decision.mmd`](diagrams/restore-decision.mmd).
 graph TD
     START{"What do you want back?"}
 
-    START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
+    START -->|"undo one agent session or one engram run"| BEFORE["engram restore --before &lt;intent or run&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched (for a run: the paths its start and end snapshots differ in,<br/>minus contested ones); other changes are counted and left alone"]
     START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
     START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
+    START -->|"go back to just before one prompt of a session"| REWIND["engram rewind --session &lt;id&gt; --to &lt;prompt&gt; --code<br/>restore --before over that prompt's files and every later prompt's, after a plan and a confirmation;<br/>--conversation and --both also fork the Claude Code transcript into a new file"]
     START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
     UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
 
@@ -1714,6 +1748,7 @@ graph TD
     AFTER --- NEVER
     SNAP --- NEVER
     UNDO --- NEVER
+    REWIND --- NEVER
 ```
 
 **Mixed authorship: the limitation is real and is surfaced, not hidden.** Burst detection groups
@@ -2373,7 +2408,7 @@ graph LR
     subgraph laptop["laptop in client mode (one per developer)"]
         WATCH["watch thread per repository<br/>bursts, snapshots, restores<br/>(no network code; one gate check)"]
         RPCT["RPC threads<br/>engram login / logout / sync …<br/>SyncLoginStart, SyncLoginPoll"]
-        SQLITE[("SQLite index, schema v6<br/>sync_outbox row written in the<br/>same transaction as its event")]
+        SQLITE[("SQLite index, schema v7<br/>sync_outbox row written in the<br/>same transaction as its event")]
         SYNC["engram-sync thread<br/>read-only connection; builds the<br/>engram-wire payload at push time,<br/>redacts secrets; backoff, offline catch-up"]
         TOKEN["device.token<br/>0600, state dir 0700"]
         WATCH -->|"insert intent / burst / snapshot / restore<br/>+ outbox reference row"| SQLITE
@@ -2613,6 +2648,238 @@ assumption.
 **Not decided here, and not claimed:** compliance with any employee-monitoring, privacy or works
 council rule; that any team wants the tier; that the sync adds under 5 % to the capture work.
 
+## 13d. `engram run`, `engram rewind` and the conversation fork
+*Added 2026-10-31, in the running-log style of §13c: earlier sections are unchanged apart from the
+"superseded" markers placed where they said the conversation cannot be reached.*
+
+**Why.** Two tools do jobs Engram did not: StepBack (its listing: wrap Claude Code, Codex, aider or
+any command; checkpoint every settled edit burst; rewind the working tree exactly, with best-effort
+conversation rewind, without touching branch, HEAD, index, staging area or commit history), and
+Claude Code's `/rewind` (a checkpoint per prompt, a menu of prompts, and the actions Restore code
+and conversation, Restore conversation, Restore code, Summarize from here and Summarize up to
+here; a file that only Bash commands changed is not tracked, and subagent edits, external edits and
+symlinked or hard-linked files are not restored). Engram already snapshotted every settled burst,
+restored path-scoped and undoably, and built intents from Claude Code and Cursor transcripts. The
+work below makes it do the same jobs inside its own safety model. It copies neither tool. The
+comparison, with what Engram still lacks, is in [DESIGN.md §2](../DESIGN.md#newer-tools-and-where-engram-now-stands-recorded-2026-10-31).
+
+**What was built.**
+- `engram run [--agent N] [--label T] [--record-args] [--quiet] -- <command> [args...]` runs any
+  command as a supervised child and records it as one intent, with or without a session adapter.
+- `engram rewind` lists a repository's sessions (agent sessions and runs), then a session's
+  prompts, newest first, with the files each changed and the snapshot before it. Actions:
+  `--code`, `--conversation`, `--both`. It shows a plan and asks to confirm unless `--yes`.
+- For Claude Code sessions only, `--conversation` writes a new transcript file holding the
+  conversation up to just before the chosen prompt, and prints the `claude --resume` commands.
+  **Validated against synthetic fixtures only**, never against a real Claude Code install.
+- Local schema version 7: `schema/0007_run.sql`, one table and one index.
+
+**Not built, on purpose.** Summarize from here / up to here. Conversation rewind for Cursor, whose
+state is in a SQLite store Engram must not write. An auto-rollback guard. A pseudo-terminal.
+
+### The data model (decisions #43, #47, #57)
+A run is one `intent` row (`source = 'manual'`, `adapter = 'run'`, confidence 50) plus one `run`
+row keyed by the intent id. The extra table exists because a run has facts that `intent` has no
+column for: the end snapshot, the child's exit status or signal, a heartbeat that tells a live run
+from an orphan, the argument count and the working directory. Putting them in `journal.payload_json`
+was rejected (it cannot be queried by time window and is prunable), and adding a value to
+`intent.source` would have meant rebuilding `intent` and changing the enum the central server
+validates. Migration 0007 is additive, so a version 6 database migrates in place and ends with an
+empty `run`. A version 7 database cannot be opened by an older binary, and there is no downgrade
+path: keep a copy of the state directory if rollback matters.
+
+### Attribution (decisions #44, #45, #51, #58)
+A run owns no bursts. Its start and end are full scans of the worktree, each recorded as a snapshot
+by a path that does not touch the burst-settling thread and does not change the scan memory, the
+dirty set or `needs_rescan`.
+
+> **D(R)** is the set of paths whose entry differs between the tree of the start snapshot and the
+> tree of the end snapshot. `restore --before <run>` is scoped to **D(R) minus contested paths minus
+> paths saved from an editor**.
+
+A path is *contested* when it is also in the diff of another run whose overlap window intersects
+this run's, when an MCP-declared intent touched it in the window, or when an Engram restore
+rewrote it in the window. The overlap window runs from just before the start scan to just after the
+end scan, so a change made during a scan, or after the child exited and before the end scan, is
+inside the window that decides who else could have caused it. Intersections are over windows that
+contain the scans, so two sequential runs never contest each other, and two overlapping runs
+always contest a path they both changed, even if each change was in fact single-owner. Engram
+over-reports and does not under-report.
+
+Source for the diagram: `run_scope` in `crates/engramd/src/engine/runs.rs`.
+
+```mermaid
+graph TD
+    CMD["engram run -- &lt;command&gt;"]
+    S0["start snapshot S0<br/>a full scan of the worktree, on an RPC thread,<br/>never on the burst-settling thread"]
+    CHILD["the command runs<br/>terminal inherited, no pty, output never captured<br/>SIGINT, SIGQUIT, SIGHUP and SIGTERM are forwarded"]
+    S1["end snapshot S1<br/>a full scan again, after the command exits or is killed"]
+    DIFF["D = the paths that differ between the tree of S0 and the tree of S1<br/>a tree diff; no burst row is read"]
+    OVL{"does another run's overlap window<br/>intersect this run's overlap window?"}
+    PEND{"is that run still running,<br/>or did it end without an end snapshot?"}
+    REFUSE["restore --before refuses<br/>and names the run it cannot yet tell apart"]
+    CONT["contested paths: in another overlapping run's diff,<br/>declared by an MCP intent in the window,<br/>or rewritten by an Engram restore in the window<br/>listed, never restored automatically, include one with --paths"]
+    EXCL["paths saved from an editor during the window<br/>are excluded and listed"]
+    AUTO["automatic scope = D minus contested minus excluded"]
+    PLAN["restore plan, then a pre-restore snapshot, then the restore<br/>engram undo reverses it"]
+    WIN["overlap window: from before the start scan to after the end scan<br/>child lifetime: from the command's start to its exit"]
+    ADAPT["Claude Code prompt intents, written by the adapter as before<br/>linked to the run when read: same repository, agent family claude,<br/>prompt time inside the child lifetime<br/>two matching runs: shown as ambiguous and linked to none"]
+    CMD --> S0
+    S0 --> CHILD
+    CHILD --> S1
+    S1 --> DIFF
+    DIFF --> OVL
+    OVL -->|"no"| CONT
+    OVL -->|"yes"| PEND
+    PEND -->|"yes"| REFUSE
+    PEND -->|"no"| CONT
+    CONT --> EXCL
+    EXCL --> AUTO
+    AUTO --> PLAN
+    S0 -.- WIN
+    S1 -.- WIN
+    CHILD -.- ADAPT
+```
+Source: [`diagrams/run-attribution.mmd`](diagrams/run-attribution.mmd).
+
+What this does not guarantee, and says so on every surface:
+- Attribution is by time window. Engram cannot tell which process wrote a file, so your own edits
+  during the run are in the diff (unless they were editor saves).
+- If an overlapping run is still running, or ended without an end snapshot, `restore --before`
+  refuses and names it, because the contested set is not yet knowable.
+- A run that is abandoned (the supervisor vanished) is found by a stale heartbeat (#49). Its end
+  snapshot is approximate and the plan says so.
+- A path restored for run 1 may have been changed again by run 2; the plan notes "changed again
+  after this run" for up to 20 paths.
+
+### Adapter prompts and runs (decision #50)
+The run is not merged with the adapter's prompt intents. The adapter writes `adapter =
+'claude_code'` rows exactly as before; a run never writes one. The prompt-to-run link is computed
+when read: same repository, run agent family `claude_code` (the agent name `claude`, `claude-code` or
+`claude_code`), and the prompt's start inside the child's lifetime. One matching run links the prompt
+(`in run <id>`); two or more matching runs show as ambiguous and link to none; none leaves the
+prompt unlinked. Evidence is limited to repository, family and time. Another Claude Code session
+started by hand in the same repository during the run cannot be told apart and is linked too.
+Re-ingesting a transcript, or ingesting a fork, creates no new intent because the natural key
+`(adapter, source_ref)` does not change.
+
+### Supervision (decisions #46, #47, #60)
+The child inherits the terminal and the environment untouched: no pty, no output capture, nothing
+added to its environment. It stays in the supervisor's process group. `SIGINT`, `SIGQUIT`, `SIGHUP`
+and `SIGTERM` sent to the supervisor are forwarded, with a rule that avoids delivering a terminal
+signal twice when the supervisor's group is the foreground group. Signals are handled in three
+phases (setup, running, closing) so none is swallowed. Exit status is the child's, 128+N for a
+signal, 125 when recording failed and the command was not run (fail closed), 126 and 127 as in a
+shell. The daemon is started in its own process group, so a `^C` aimed at the child does not reach
+it. Known limits: a signal handler replaces an inherited `SIG_IGN`, so `nohup engram run -- job &`
+is not shielded from the hangup (use `engram run -- nohup job`, decision #60); an external `kill
+-INT` of a foreground supervisor is not forwarded. Terminal behaviour (`^Z`, resize, TUIs) was
+checked only by pty-driven tests, not by hand with a real agent.
+
+### Arguments and secrets (decision #48)
+By default only `argv[0]` (after the secret scanner) and the argument count are recorded; the
+other arguments are never read for storage. `--record-args` also stores them locally, never synced,
+after the scanner and a mask for the value of a flag whose name contains key, token, secret,
+password, auth or credential. The scanner knows token prefixes, so a secret in a positional
+argument or after a short flag such as `-p` is stored as typed when `--record-args` is on. In
+`client` mode a run syncs as an ordinary intent: the redacted label and agent (by default the
+basename of `argv[0]`), times and snapshot ids. The full path, argument count, working directory,
+exit status and the `run` table are never synced.
+
+### Rewind (decisions #52, #59)
+`engram rewind` is a separate command from `restore` so that `restore <snapshot>` (whole tree) and
+`restore --before` (path-scoped) keep exactly their meaning. `--code` is `restore --before` over the
+files of the chosen prompt and of every later prompt of the same session, so a rewind undoes the
+chosen prompt and everything after it; files no prompt recorded are left alone. It always asks to
+confirm unless `--yes`, takes a pre-restore snapshot, and pins the applied paths to the planned
+ones. A run is rewound exactly as `restore --before <run id>` is. The MCP approval gate is not
+involved and no MCP tool or HTTP route was added: an agent cannot start a rewind or a fork. The web
+UI restore dialog gained a list of contested paths and notes for runs.
+
+### The conversation fork (decisions #53 to #56)
+The fork reads the original transcript read-only and writes a new file in the same project
+directory under a new random session id. It keeps the ancestor chain of the chosen prompt (the
+records reachable by `parentUuid` from the record before the prompt), copies those lines byte for
+byte except the top-level `sessionId`, and keeps every `uuid` and `parentUuid` unchanged. Keeping
+the uuids means Engram's own `(adapter, source_ref)` key does not change, so a fork creates no
+duplicate intents. The file is published with a hard link so an existing file is never overwritten,
+and its mode is the source's mode masked to `0600`. The fork is refused, with the reason and
+nothing written, when no transcript record maps to the prompt, when it is the first prompt, when
+the record is a sidechain or not a plain prompt, when a `parentUuid` in the chain is missing, when
+the file does not look like what Engram understands (a chain that loops, a repeated record id, a
+file that mixes sessions), or when the conversation before the prompt ends in a tool call with no
+result. Engram never runs `claude`.
+
+What it cannot do, and says on every surface: the fork keeps the conversation text up to the chosen
+point. It cannot reconstruct the model's context beyond that, tool state, permission grants,
+`--mcp-config`, `--settings` or `--add-dir` choices, subagent transcripts, or anything Claude Code
+keeps outside the transcript, including its own file backups. It is a second copy of a transcript
+that may contain secrets, and Engram's secret scan is not applied to transcripts. It is not an
+equivalent of `/rewind`.
+
+```mermaid
+graph TD
+    LIST["engram rewind<br/>the repository's sessions, newest first:<br/>agent sessions and runs"]
+    PROMPTS["engram rewind --session &lt;id&gt;<br/>prompts, newest first, with the files each changed<br/>and the snapshot taken before it"]
+    PICK["--to &lt;prompt id&gt; with --code, --conversation or --both<br/>on a terminal: numbered lists instead of flags"]
+    PLAN["the plan is printed<br/>--dry-run stops here"]
+    CONFIRM{"confirm<br/>always, unless --yes"}
+    NOCHANGE["nothing changed, exit 0<br/>not a terminal and no --yes: exit 1, nothing changed"]
+    WHICH{"which action?"}
+    FORK["conversation fork, Claude Code only<br/>reads the original transcript, writes one new file<br/>validated against fixtures only"]
+    FOK{"can the fork be made?"}
+    REFUSED["exit 1, nothing written<br/>no record maps to the prompt, first prompt,<br/>unanswered tool call, Cursor session, or a run<br/>with --both, no file is restored either"]
+    NEWFILE["new session id, mode 0600, original untouched<br/>prints the claude --resume commands"]
+    CODE["code restore: restore --before over the files of the chosen prompt<br/>and of every later prompt of the session<br/>a pre-restore snapshot is taken first"]
+    COK{"did the restore succeed?"}
+    DONE["done, exit 0<br/>engram undo reverses the code restore"]
+    FAILED["exit 1 when nothing was changed<br/>exit 3 when --both had already written the fork:<br/>the unused fork file is named"]
+    LIST --> PROMPTS
+    PROMPTS --> PICK
+    PICK --> PLAN
+    PLAN --> CONFIRM
+    CONFIRM -->|"no"| NOCHANGE
+    CONFIRM -->|"yes"| WHICH
+    WHICH -->|"--code"| CODE
+    WHICH -->|"--conversation"| FORK
+    WHICH -->|"--both: fork first"| FORK
+    FORK --> FOK
+    FOK -->|"no"| REFUSED
+    FOK -->|"yes"| NEWFILE
+    NEWFILE -->|"--conversation"| DONE
+    NEWFILE -->|"--both"| CODE
+    CODE --> COK
+    COK -->|"yes"| DONE
+    COK -->|"no"| FAILED
+```
+Source: [`diagrams/rewind-flow.mmd`](diagrams/rewind-flow.mmd), drawn from `crates/engram-cli/src/rewind.rs`
+and the `fork` module beside it.
+
+### Cost, measured
+Release builds on one laptop, 8 alternating baseline/after pairs against the unmodified `main`
+(20 000-file repository, 30-file burst), medians: attach 7.196 s against 7.273 s, checkpoint 59.5 ms
+against 62.9 ms (+5.5 %, within the baseline's own range of 57.9 to 76.7 ms), snapshots listing
+42.4 ms against 40.5 ms, restore of 30 files 282.1 ms against 280.8 ms, and edit to snapshot
+1.383 s against 1.527 s (+0.144 s, +10.4 %). That last figure is polled every 200 ms and its values fall
+in two clusters about one poll step apart, so +0.144 s is one step, and 5 of 8 high values against
+2 of 8 is not statistically distinguishable at n = 8. The conclusion is that no slowdown was
+demonstrated and a small one, up to about one poll step, is not ruled out. The machine was not
+quiet (load average 9 to 28). `git diff 262098c..HEAD` touches nothing in `engram-watch` or
+`engram-git`. A run itself scans the worktree twice; its cost is covered by the ignored test
+`engram_run_overhead_on_a_large_repository`, which was not run for these numbers.
+
+### Not verified
+- Anything about a real Claude Code: that `claude --resume` loads a fork, that the full history
+  shows, that duplicate record uuids across two files in one project are accepted, that dropping
+  `ai-title` and `queue-operation` records is harmless, how a real compacted transcript looks. No
+  `claude` is installed on the machine that built this and no model was called.
+- Terminal behaviour of `engram run` with a real interactive agent.
+- Linux. PostgreSQL acceptance of a run-shaped intent. How the web UI restore dialog renders in a
+  browser.
+- That the adapters' intents match what real sessions did (unchanged: fixtures only).
+- Step 7, real use for a week.
+
+
 ## 14. Recorded decisions
 
 | # | Decision | Rationale |
@@ -2664,6 +2931,25 @@ Added after the original twelve, in the order they were taken:
 | 40 | `bootstrap_admins` makes the first admin only | It applies only while no admin exists, under an advisory lock, and a used spec is recorded and never matched again, so a reused GitHub login or email cannot become admin later. Deployments use `github-id:<n>`, which GitHub does not reassign |
 | 41 | 401 for the token's state, 403 for the user's state, with an hourly probe | A deviation from R-SYNC-7.3, which had one rule for both (design review LOW-9). A 401 (token revoked or expired) stops pushing until `engram login`. A 403 (user disabled, pending or made a viewer) is something an admin can undo, so the token is kept, pushing pauses, and `GET /api/v1/sync/status` is probed hourly; pushing resumes within an hour of a re-enable, with no new login and no second device |
 | 42 | 256 KiB per event and 960 KiB per batch, with list truncation | The server's body cap is 1 MiB, and one valid event with 1 000 long paths could otherwise exceed it and block the outbox. File lists, paths and blast-radius rows are cut and the event says so (`files_truncated` and the like): detail is lost, never the event |
+| 43 | A run is an `intent` (`manual`/`run`) plus a `run` table | A run has facts `intent` has no column for (end snapshot, exit status, heartbeat, argument count, working directory). `journal.payload_json` cannot be queried by time window, and a new `intent.source` value would change the enum the server validates. Migration 0007, additive |
+| 44 | Attribution is the diff between the start and end snapshot trees | No burst row is read, so the result does not depend on when the watcher delivered events, on burst boundaries or on a daemon restart. It cannot tell which process wrote a path, and says so |
+| 45 | Boundary snapshots are warm full scans on RPC threads | Correctness over speed: an incremental end snapshot is faster and can miss late watcher events. Cost scales with the repository and is stated in `--help` |
+| 46 | The child shares the supervisor's process group; no pty; four signals forwarded; a foreground rule | The child sees the same terminal it would see without the wrapper. The cost is one corner: an external `kill -INT` of a foreground supervisor is not forwarded. The alternative (own group plus job control) needs a pty test rig |
+| 47 | The daemon starts in its own process group | Terminal signals go to the foreground group, and the child shares the supervisor's group, so a daemon started in that group would receive a `^C` aimed at the child |
+| 48 | Arguments are not stored unless `--record-args`, then redacted and local only | Command lines carry keys. The scanner knows prefixes, so a flag-name mask is added, and neither closes the gap for positional secrets. Documented next to the flag |
+| 49 | Orphaned runs are found by heartbeat staleness | A killed supervisor cannot write its own end. Readers reconcile stale runs to `abandoned` with an approximate end snapshot, and a late `RunEnd` corrects it |
+| 50 | The prompt-to-run link is derived when read, never written | Adapter and run never create each other's rows, so duplicates cannot exist. Two matching runs are shown as ambiguous, never picked |
+| 51 | Contested paths are excluded from the automatic scope and listed | Over-report rather than guess: a path both of two overlapping runs changed is restored only with `--paths` |
+| 52 | `rewind` always confirms; its code scope is the chosen prompt and every later prompt of the session | A rewind undoes the prompt and what followed it, as `/rewind` users expect. It confirms even for small plans, unlike `restore` |
+| 53 | `rewind --both` forks first and exits 3 on a partial result | The fork only adds a file; the restore rewrites the tree. The only possible partial result is an unused file, which is named |
+| 54 | The fork keeps the ancestor chain, copies bytes except the top-level `sessionId`, and refuses on doubt | A prefix of the file would keep sidechains and abandoned branches. A dangling `parentUuid` is refused rather than repaired. Validated against fixtures only |
+| 55 | The fork is published with a hard link beside the source, with the source's mode masked to `0600` | A link fails if the target exists, so nothing is overwritten; a transcript copy must not be more permissive than `0600` |
+| 56 | A cut that leaves an unanswered tool call is refused, checked over the whole kept chain | The safe direction costs a refusal, not a corrupted fork. It may refuse cuts a real Claude Code would accept; relax after a real-install check |
+| 57 | Boundary snapshots are pure side snapshots | No `last_tree`, dirty set or `needs_rescan` change, so a run cannot make the next burst snapshot wrong. Shown by a state-equality test and a 50-iteration stress test |
+| 58 | The overlap window includes both scans (`window_start`, `window_end`) | A change made during a scan or after the child exited is in the diff, so it must be in the window that decides who else could have caused it. The child lifetime is kept for display and prompt linking |
+| 59 | The web UI restore dialog shows contested paths and notes; apply is recomputed and bounded by D(R); `rewind` pins planned paths | A run can be restored from the browser, and the dialog would otherwise hide the contested list. No route was added |
+| 60 | `engram run` handles signals in three phases and does not preserve an inherited `SIG_IGN` (`nohup`) | The only way to keep it is an audited `unsafe` call that the crate forbids. Documented in `--help`: use `engram run -- nohup job` |
+| 61 | The run code is a child module of the daemon's `engine` | It needs the engine's private helpers. The tripwire tests `sync_boundary.rs` and `run_boundary.rs` check that nothing on the sync path reads the `run` table |
 
 **Note on #2 (`MetadataSink`), added with the centralized tier.** The seam is built, without a
 trait, in three parts: `sync_outbox`, the durable buffer written in the event's transaction (#28);
@@ -2689,7 +2975,8 @@ Automatic sweeping is off unless asked for.
 **Restore versus a live agent's context** — not in the parent doc at all, and it should have been.
 Answered in §9: a durable notice queue delivered on the agent's next tool call, because MCP gives
 the server no way to interrupt one. The conversation-state half is **not** answered and cannot be
-from outside an agent host.
+from outside an agent host. *Superseded in part (2026-10-31):* a Claude Code transcript can be
+forked into a new file up to a chosen prompt (§13d); the host's live context still cannot be reached.
 
 **Should intent be pushed to the remote?** Local-only in phase 1, designed so it needn't stay
 that way: ULID identity, a narrow publishable subset, bodies redacted by default. Publishing is
@@ -2829,6 +3116,7 @@ Added with the views (§13b):
   derived from a restore plan, which describes the inverse transformation; and an `engram-rpc`
   test was flaky one run in forty because a server thread could drop its listener before the
   client connected.
+  *Added 2026-10-31:* §13d records a second round of the same kind, against StepBack and `/rewind`.
 - [x] **6b. Restore-scoped blast radius.** Prompted by looking at what Repowise ships. Their
   blast radius is symbol-level, from a compiler-validated call graph across 26 languages, and
   answers "what breaks if I change this" before an edit — competing with that directly would be
@@ -2875,6 +3163,9 @@ Added with the views (§13b):
   and none of its findings is fixed yet. *Superseded:* all eight, with G5–G7, are fixed on `main`
   (`5abd3a6`..`6e21258`, §13b "What the review fixes changed"); 844 tests
   passing, 6 ignored.
+- [x] **6e. `engram run`, `engram rewind` and the conversation fork** (§13d, decisions #43 to #61).
+  Built on the branch `feature/run-rewind` after the work above and before step 7: 1 587 tests
+  passed, 0 failed, 94 ignored at `a4066ba` (macOS).
 - [ ] **7. Use it for a week** before writing a single line of UI. This is the step the whole
   phase exists to reach. **Still not done**, and two things have now been built ahead of it — the
   web UI (§13a) and blast radius (§6). Each makes the eventual answer more expensive to act on,
