@@ -38,7 +38,8 @@ commands for one scenario at a time are in [`USE-CASES.md`](USE-CASES.md).
 
 **Which sections apply to which install mode.** Sections 0 to 18 describe the `local` product, which
 is what `client` mode also runs on a laptop: capture, restore, undo, the views and the loopback web
-UI never need a network and are the same in every mode. Section 19 describes the optional
+UI never need a network and are the same in every mode. Sections 20 and 21 describe `engram run` and `engram rewind`, which work in every mode; their
+outputs come from release binaries built from `a4066ba`, not from `801bc5f`, and they say so. Section 19 describes the optional
 centralized tier (`client` and `server` modes). Its outputs come from other runs (debug binaries on
 a branch, and one real Linux host), and §19 says which. Read §19 before enabling sync: it copies
 metadata, including prompt text unless you exclude it, to a server where teammates and admins can read it.
@@ -65,6 +66,8 @@ metadata, including prompt text unless you exclude it, to a server where teammat
 17. [Command reference](#17-command-reference)
 18. [The scratch repository script](#18-the-scratch-repository-script)
 19. [The centralized tier](#19-the-centralized-tier): install modes, sign-in providers (GitHub and company SSO), `engram login`, `engram sync`, the team UI and the console, [who can see what, and what to tell the people who push](#who-can-see-what-and-what-to-tell-the-people-who-push), and [a real server and client install on one Linux host](#example-a-real-server-and-client-install-on-one-linux-host)
+20. [`engram run`: record any command as one intent](#20-engram-run-record-any-command-as-one-intent)
+21. [`engram rewind` and the conversation fork](#21-engram-rewind-and-the-conversation-fork)
 
 ## 0. Before you start
 
@@ -148,7 +151,7 @@ graph TD
     PATHS -->|"error"| PATHSFAIL["print the error<br/>exit 1"]
     PATHS --> FITS{"socket path within the sockaddr_un limit?"}
     FITS -->|"no"| TOOLONG["exit 1"]
-    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 6"]
+    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 7"]
     OPEN -->|"error"| OPENFAIL["engramd: cannot open index<br/>exit 1"]
     OPEN -->|"index ready"| LOCK{"server::run: flock on the lock file"}
     LOCK -->|"another daemon holds it"| RUNNING["another daemon already holds the lock<br/>exit 0"]
@@ -418,16 +421,20 @@ large diff is cut; `--stat` counts are always produced.
 index, so after a restore `git status` shows the restored content as uncommitted changes. Every
 restore is preceded by its own snapshot, which is what `undo` uses.
 
-There are three forms, and they differ in what they touch. Source:
+There are three forms, and they differ in what they touch. To go back to just before one prompt of
+an agent session, or just before an `engram run`, with a menu and an optional conversation fork,
+see [§21 `engram rewind`](#21-engram-rewind-and-the-conversation-fork); to restore what an
+`engram run` changed, `restore --before <run id>` works as for any intent ([§20](#20-engram-run-record-any-command-as-one-intent)). Source:
 [`diagrams/restore-decision.mmd`](diagrams/restore-decision.mmd).
 
 ```mermaid
 graph TD
     START{"What do you want back?"}
 
-    START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
+    START -->|"undo one agent session or one engram run"| BEFORE["engram restore --before &lt;intent or run&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched (for a run: the paths its start and end snapshots differ in,<br/>minus contested ones); other changes are counted and left alone"]
     START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
     START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
+    START -->|"go back to just before one prompt of a session"| REWIND["engram rewind --session &lt;id&gt; --to &lt;prompt&gt; --code<br/>restore --before over that prompt's files and every later prompt's, after a plan and a confirmation;<br/>--conversation and --both also fork the Claude Code transcript into a new file"]
     START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
     UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
 
@@ -448,6 +455,7 @@ graph TD
     AFTER --- NEVER
     SNAP --- NEVER
     UNDO --- NEVER
+    REWIND --- NEVER
 ```
 
 The state of the scratch repository before the examples below: two agent sessions, then a file
@@ -2270,7 +2278,10 @@ No pending notices: no agent is owed news of a restore.
 [exit 0]
 ```
 
-Limits: Engram cannot rewind the agent's conversation, only tell it the files moved.
+Limits: a notice only tells the agent that the files moved; it does not rewind the agent's conversation.
+For Claude Code sessions, `engram rewind --conversation` writes a best-effort copy of the transcript up to a chosen
+prompt into a new file (validated against fixtures only; [§21](#21-engram-rewind-and-the-conversation-fork)).
+It does not change what the running agent knows.
 
 ## 14. GC and retention
 
@@ -2543,17 +2554,21 @@ refs/engram/snapshot/01M5R30DTSPJ686B8KJAX79G74
 
 Checked against `engram --help` and `engram <command> --help` from a debug build of `c787f5e`
 (2026-10-28) as well as `crates/engram-cli/src/main.rs`. Global: `--json`, `--repo <path>`.
+The `run`, `rewind` and `show --args` rows were checked against `engram run --help`, `engram rewind --help` and
+`engram show --help` from the release binary built from `a4066ba`.
 
 | Command | Arguments and flags | Section |
 |---|---|---|
 | `init`, `detach`, `status`, `doctor`, `stop` | — | §1, §15, §16 |
 | `list` | `--limit N`, `--cursor C` | §2 |
-| `show` | `<intent>` | §2 |
 | `snapshots` | `--limit N` | §2 |
 | `checkpoint` | `-m`/`--message <text>` | §3 |
 | `diff` | `<id>`, `--vs <id>`, `--path <path>`, `--stat` | §4 |
 | `restore` | `<id>`, `--before`, `--paths <path>` (repeat), `--dry-run`, `--yes`/`-y`, `--force` | §5 |
 | `undo`, `redo` | — | §6 |
+| `run` | `--agent <name>`, `--label <text>`, `--record-args`, `-q`/`--quiet`, then `--` and the command | §20 |
+| `show` | `<intent>`, `--args` (for a run started with `--record-args`) | §2, §20 |
+| `rewind` | `--session <id>`, `--to <prompt id>`, `--code`/`--conversation`/`--both`, `--yes`/`-y`, `--dry-run`, `--limit N` | §21 |
 | `blast-radius` | `[<id>]`, `--paths <path>` (repeat), `--limit N`, `--format text\|dot\|mermaid` | §7 |
 | `architecture map` | `--scope files\|communities`, `--limit N`, `--format text\|dot\|mermaid` | §8 |
 | `architecture coupling` | `--limit N`, `--format text\|dot\|mermaid` | §8 |
@@ -3325,3 +3340,993 @@ showed the same three rows under All activity, both accounts under Users, mihai'
 his user detail, and `demo` under Repositories with one pusher. The bursts carry paths, change
 kinds and counts only; a data-only dump of the server database contained no text from the file
 and no code or commit message from the repository.
+## 20. `engram run`: record any command as one intent
+`engram run -- <command> [args...]` runs a command as a supervised child and records it as one
+intent. It needs no session adapter, so it works for an agent Engram has no adapter for (Codex,
+aider, a script), and `engram restore --before <run id>` then puts back what the run changed. It
+is a wrapper in the sense of StepBack's listing ("wrap Claude Code, Codex, aider, or any
+command"); how the two compare is in [DESIGN.md §2](../DESIGN.md#newer-tools-and-where-engram-now-stands-recorded-2026-10-31),
+and the value of either is untested until step 7.
+
+**Where the outputs in §20 and §21 come from.** They were produced by the release binaries built from
+`a4066ba` on the branch `feature/run-rewind` (the docs commit changes no code), on macOS, in two
+synthetic scratch repositories, `/tmp/engram-docs/runs` (§20) and `/tmp/engram-docs/rewind` (§21), with
+one scratch `ENGRAM_STATE_DIR=/tmp/engram-docs/state`. Because that state holds two repositories,
+the commands in the second repository say `--repo`. `HOME` and `CLAUDE_CONFIG_DIR` pointed under
+`/tmp/engram-docs`, so nothing under the real `~/.claude` was read or written. The commands were run
+as shown, and the output is pasted unedited. Only two things differ: the three helper scripts
+the commands call (`edit.sh`, `agent-a.sh`, `agent-b.sh`) were run from `/tmp/engram-docs`, and two
+commands that called a helper script by its working path (`sigint.py`, `session2.py`) are shown by
+their file name. Times ("14s ago"), ids and the clock in UTC are the ones those runs printed.
+No `claude` was run and no model was called. The Claude Code transcripts in §21 are **synthetic**,
+written by a script (listed at the end of §21).
+
+The helper scripts, so that every example can be reproduced. `edit.sh` stands in for an agent with
+no adapter:
+```sh
+#!/bin/sh
+sleep 1
+sed -i '' 's/retries = 1/retries = 5/' config.ini
+printf 'def retry():\n    return 5\n' > src/retry.py
+echo '# retry added' >> src/app.py
+sleep 1
+```
+The scratch repository had one commit with `config.ini` (`retries = 1`, `timeout = 30`), `src/app.py`
+and `README.md`.
+
+### 20.1 Run a command
+Flags: `--agent <name>` (default: the command name in lowercase; `claude` links the run to Claude
+Code sessions), `--label <text>` (default: the command name), `--record-args`, `-q`/`--quiet`, and the
+global `--json` and `--repo <path>`. Everything after `--` is the command. The first run in a
+repository attaches it, which is `engram init`.
+```text
+$ engram run --label 'add retries' -- /tmp/engram-docs/edit.sh
+engram run: finished (exit 0) in 2.4s
+  run       01M69AEJ4K3A545FD4WXP7KMD9   label "add retries"   agent edit.sh
+  snapshots start 01M69AEJ4NW976989AJD4JFZK0  end 01M69AEMFWT9S62BDM0WBDJQ8E
+  changed   3 path(s) between the two snapshots; 3 would be restored automatically, 0 contested
+  undo      engram restore --before 01M69AEJ4K3A545FD4WXP7KMD9 --dry-run
+  limits    attribution is by time window: Engram cannot tell which process wrote a file, so
+            your own edits during the run are included; ignored files and files the secret scan
+            refused are not captured; contested paths are never restored automatically.
+[exit 0]
+```
+The summary goes to stderr, so it does not mix with the command's own output. The command's
+standard input, output and error are inherited untouched: there is no pty and nothing is captured,
+so interactive programs behave as they do without `engram`. The environment is passed on unchanged
+and nothing is added to it. `engram run` scans the worktree before and after, so a large repository
+adds seconds at each end.
+
+The run is an intent like any other:
+```text
+$ engram list
+WXP7KMD9  add retries
+          3 file(s)  ·  16s ago  ·  likely edit.sh  ·  run
+
+Restore before one of these:  engram restore --before <id>
+[exit 0]
+```
+```text
+$ engram show 01M69AEJ4K3A545FD4WXP7KMD9
+add retries
+
+  id          01M69AEJ4K3A545FD4WXP7KMD9
+  source      manual (likely edit.sh)
+  status      closed
+  started     33s ago
+  restore to  JD4JFZK0   (engram restore --before WXP7KMD9)
+
+  run         exited (exit 0)
+  command     /tmp/engram-docs/edit.sh (1 word(s) including the command name; arguments are not stored)
+  started in  the repository root
+  start       snapshot 01M69AEJ4NW976989AJD4JFZK0
+  end         snapshot 01M69AEMFWT9S62BDM0WBDJQ8E
+  changed     3 path(s); 3 restorable automatically, 0 contested, 0 edited in an editor
+  snapshots   0 burst snapshot(s) taken between the two
+  undo        engram restore --before 01M69AEJ4K3A545FD4WXP7KMD9 --dry-run
+  limits      attribution is by time window; Engram cannot tell which process wrote a file.
+
+  3 file(s):
+    modify   config.ini
+    modify   src/app.py
+    modify   src/retry.py
+[exit 0]
+```
+`show` says what was recorded: the command name and the number of words, not the arguments (§20.6),
+both snapshots, and how many changed paths are restorable automatically. The three paths are
+listed as `modify` because a run's change set does not separate a new file from a changed one;
+the restore plan below shows the exact operation.
+
+### 20.2 Restore only that run's files
+After the run, a file the run never touched (`NOTES.txt`) was created in the same repository. The
+restore leaves it alone:
+```text
+$ git status --short
+ M config.ini
+ M src/app.py
+?? NOTES.txt
+?? src/retry.py
+[exit 0]
+$ engram restore --before 01M69AEJ4K3A545FD4WXP7KMD9 --dry-run
+Restoring to snapshot JD4JFZK0 would change 3 file(s):
+  2 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
+
+  src/retry.py
+  config.ini
+  src/app.py
+
+1 other change(s) are outside your path filter and will be left alone.
+
+Your branch, HEAD and staged changes are not touched. This is undoable.
+[exit 0]
+$ engram restore --before 01M69AEJ4K3A545FD4WXP7KMD9 --yes
+Restored 3 file(s) to snapshot JD4JFZK0.
+
+Your working tree now differs from HEAD — `git status` will show the restored
+content as uncommitted changes. Engram moves files; git is yours to drive.
+
+Undo this:  engram undo
+[exit 0]
+$ git status --short
+?? NOTES.txt
+[exit 0]
+$ cat config.ini
+retries = 1
+timeout = 30
+[exit 0]
+```
+`--dry-run` printed the plan and changed nothing. The restore then removed `src/retry.py`, which did not exist before the run, put back `config.ini` and `src/app.py`, and left `NOTES.txt` alone. HEAD, the branch and the index were not touched. Engram took its own snapshot first, so the restore can be undone:
+```text
+$ engram undo
+Restored 3 file(s) to snapshot GCKVMR2X.
+
+Your working tree now differs from HEAD — `git status` will show the restored
+content as uncommitted changes. Engram moves files; git is yours to drive.
+
+Undo this:  engram undo
+[exit 0]
+$ cat config.ini
+retries = 5
+timeout = 30
+[exit 0]
+$ git status --short
+ M config.ini
+ M src/app.py
+?? NOTES.txt
+?? src/retry.py
+[exit 0]
+```
+
+### 20.3 Exit status and refusals
+`engram run` returns the command's own exit status, so it can sit in a script or a CI step. 128+N
+means the command was ended by signal N. 125 means `engram run` could not supervise and the command
+was **not** run (recording fails closed). 126 means the command could not be executed, and 127 that it was not
+found. A command that itself exits with 125, 126 or 127 is indistinguishable from those cases. A
+usage error is 2.
+```text
+$ engram run -- sh -c 'echo half-done > partial.txt; exit 7'
+engram run: finished (exit 7) in 0.1s
+  run       01M69AGA96NWTBXVNCTPM265QW   label "sh"   agent sh
+  snapshots start 01M69AGA99SC64WBGQ6RMX45C0  end 01M69AGAAQES5DNK7SPBSP5CB6
+  changed   1 path(s) between the two snapshots; 1 would be restored automatically, 0 contested
+  undo      engram restore --before 01M69AGA96NWTBXVNCTPM265QW --dry-run
+  limits    attribution is by time window: Engram cannot tell which process wrote a file, so
+            your own edits during the run are included; ignored files and files the secret scan
+            refused are not captured; contested paths are never restored automatically.
+[exit 7]
+$ engram run -- definitely-not-a-command
+engram run: definitely-not-a-command: command not found
+[exit 127]
+$ engram run
+error: the following required arguments were not provided:
+  <COMMAND>...
+
+Usage: engram run -- <COMMAND>...
+
+For more information, try '--help'.
+[exit 2]
+```
+The command that exited 7 was still recorded as a run, and its file is in the run's change set.
+
+### 20.4 A run that is interrupted
+`SIGINT`, `SIGQUIT`, `SIGHUP` and `SIGTERM` sent to `engram run` are forwarded to the command, which
+decides what to do; `engram run` never escalates to `SIGKILL`. Here a driver script (below) started
+`engram run` in its own session, waited 4 s and sent it `SIGINT`. The command was `sh -c 'echo
+partial > partial2.txt; exec sleep 30'`, which dies from the signal:
+```python
+import subprocess, time, signal
+p = subprocess.Popen(["engram", "run", "--label", "long job", "--", "sh", "-c",
+                      "echo partial > partial2.txt; exec sleep 30"], start_new_session=True)
+time.sleep(4)
+p.send_signal(signal.SIGINT)
+print("engram run exit status:", p.wait())
+```
+```text
+$ python3 sigint.py
+engram run: killed by signal 2 (SIGINT) in 4.0s
+  run       01M69AH3XGGS926DW6V6MKEGVP   label "long job"   agent sh
+  snapshots start 01M69AH3XHP2BHDNNG962JA9HY  end 01M69AH7V9WD4YCA2PA4EYJ2DR
+  changed   1 path(s) between the two snapshots; 1 would be restored automatically, 0 contested
+  undo      engram restore --before 01M69AH3XGGS926DW6V6MKEGVP --dry-run
+  limits    attribution is by time window: Engram cannot tell which process wrote a file, so
+            your own edits during the run are included; ignored files and files the secret scan
+            refused are not captured; contested paths are never restored automatically.
+engram run exit status: 130
+[exit 0]
+$ engram list --limit 1
+V6MKEGVP  long job
+          1 file(s)  ·  just now  ·  likely sh  ·  run
+
+More available: engram list --limit 100
+
+Restore before one of these:  engram restore --before <id>
+[exit 0]
+```
+The exit status is 130, which is 128+2. The run was ended, its end snapshot was taken and its
+file is restorable. If the supervisor itself is killed with `SIGKILL`, nothing can record the end:
+a heartbeat that goes stale marks the run `abandoned`, and its end snapshot is then the nearest
+earlier one, which the restore plan says.
+
+### 20.5 Two runs at once
+Two runs in one repository both work. Attribution is by time window, so what each is credited with
+depends on the other. Here `agent-a.sh` ran for about 5 s (it wrote `a.txt`, then `shared.txt`),
+and `agent-b.sh` started 1.5 s later and wrote `b.txt` and `shared.txt`:
+```sh
+# agent-a.sh                                # agent-b.sh
+sleep 0.5; echo "a" > a.txt                 sleep 0.5; echo "b" > b.txt
+sleep 1.5; echo "from a" > shared.txt       sleep 1.5; echo "from b" > shared.txt
+sleep 3                                     sleep 1
+```
+B ended first. At that moment A was still running, so B said it could not yet tell what was contested:
+```text
+$ engram run --label "agent B" -- /tmp/engram-docs/agent-b.sh
+engram run: finished (exit 0) in 3.4s
+  run       01M69AGBY2GJMPQYMMKGHQ19BX   label "agent B"   agent agent-b.sh
+  snapshots start 01M69AGBYA9KJQT89F5ZCJKN01  end 01M69AGF9K5Q6YE3PFJESKA4YF
+  changed   2 path(s) between the two snapshots; contested paths unknown until run 01M69AGAE2Q29M4NY6KV39BQ98 finishes
+  undo      engram restore --before 01M69AGBY2GJMPQYMMKGHQ19BX --dry-run
+  limits    attribution is by time window: Engram cannot tell which process wrote a file, so
+            your own edits during the run are included; ignored files and files the secret scan
+            refused are not captured; contested paths are never restored automatically.
+[exit 0]
+```
+A ended last, so its answer is final. `b.txt` and `shared.txt` changed in both windows and are contested for both:
+```text
+$ engram run --label "agent A" -- /tmp/engram-docs/agent-a.sh
+engram run: finished (exit 0) in 5.6s
+  run       01M69AGAE2Q29M4NY6KV39BQ98   label "agent A"   agent agent-a.sh
+  snapshots start 01M69AGAE4TWA2AA5SWFFPZ7K0  end 01M69AGFXEMWWASJZYJNYFYPCY
+  changed   3 path(s) between the two snapshots; 1 would be restored automatically, 2 contested
+  contested b.txt (also changed during run 01M69AGBY2GJMPQYMMKGHQ19BX)
+  contested shared.txt (also changed during run 01M69AGBY2GJMPQYMMKGHQ19BX)
+  undo      engram restore --before 01M69AGAE2Q29M4NY6KV39BQ98 --dry-run
+  limits    attribution is by time window: Engram cannot tell which process wrote a file, so
+            your own edits during the run are included; ignored files and files the secret scan
+            refused are not captured; contested paths are never restored automatically.
+[exit 0]
+```
+
+Restoring A takes only what is unambiguously A's. Restoring B is refused, because every path B
+changed is contested, and the refusal says what to do. `--paths` includes a contested path on purpose:
+```text
+$ engram restore --before 01M69AGAE2Q29M4NY6KV39BQ98 --dry-run
+Restoring to snapshot WFFPZ7K0 would change 1 file(s):
+  0 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
+
+  a.txt
+
+2 other change(s) are outside your path filter and will be left alone.
+
+2 path(s) changed during this run are contested and will NOT be restored:
+  b.txt       also changed during run 01M69AGBY2GJMPQYMMKGHQ19BX
+  shared.txt  also changed during run 01M69AGBY2GJMPQYMMKGHQ19BX
+To include one anyway:  engram restore --before 01M69AGAE2Q29M4NY6KV39BQ98 --paths b.txt
+Attribution is by time window. Engram cannot tell which process wrote a file.
+
+Your branch, HEAD and staged changes are not touched. This is undoable.
+[exit 0]
+$ engram restore --before 01M69AGBY2GJMPQYMMKGHQ19BX --dry-run
+engram: run 01M69AGBY2GJMPQYMMKGHQ19BX changed 2 path(s), but every one is contested or was saved in an editor, so a restore scoped to it has no paths and nothing was changed: b.txt (also changed during run 01M69AGAE2Q29M4NY6KV39BQ98), shared.txt (also changed during run 01M69AGAE2Q29M4NY6KV39BQ98). Pass `--paths` to choose. Attribution is by time window; Engram cannot tell which process wrote a file.
+[exit 1]
+$ engram restore --before 01M69AGAE2Q29M4NY6KV39BQ98 --paths shared.txt --dry-run
+Restoring to snapshot WFFPZ7K0 would change 1 file(s):
+  0 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
+
+  shared.txt
+
+2 other change(s) are outside your path filter and will be left alone.
+
+Your branch, HEAD and staged changes are not touched. This is undoable.
+[exit 0]
+```
+`show` lists the contested paths with the run they clash with, and marks them in the file list:
+```text
+$ engram show 01M69AGBY2GJMPQYMMKGHQ19BX
+agent B
+
+  id          01M69AGBY2GJMPQYMMKGHQ19BX
+  source      manual (likely agent-b.sh)
+  status      closed
+  started     12s ago
+  restore to  5ZCJKN01   (engram restore --before KGHQ19BX)
+
+  run         exited (exit 0)
+  command     /tmp/engram-docs/agent-b.sh (1 word(s) including the command name; arguments are not stored)
+  started in  the repository root
+  start       snapshot 01M69AGBYA9KJQT89F5ZCJKN01
+  end         snapshot 01M69AGF9K5Q6YE3PFJESKA4YF
+  changed     2 path(s); 0 restorable automatically, 2 contested, 0 edited in an editor
+  contested   b.txt  also changed during run 01M69AGAE2Q29M4NY6KV39BQ98
+  contested   shared.txt  also changed during run 01M69AGAE2Q29M4NY6KV39BQ98
+  snapshots   2 burst snapshot(s) taken between the two
+  undo        engram restore --before 01M69AGBY2GJMPQYMMKGHQ19BX --dry-run
+  limits      attribution is by time window; Engram cannot tell which process wrote a file.
+
+  2 file(s):
+    modify   b.txt (contested)
+    modify   shared.txt (contested)
+[exit 0]
+```
+What the overlap rule guarantees, and where it stops:
+- A path that changed only before the run's start scan, or only after its end scan, is never in the run's change set.
+- A path in both of two overlapping runs' change sets is contested for **both**, and is never in either automatic scope. It may have been one change or two; Engram cannot tell, so it over-reports.
+- Two runs that do not overlap in time never contest each other, even if they changed the same file. The plan for the earlier one notes "changed again after this run" instead.
+- Nothing is attributed by guessing. Contested paths, paths saved from an editor, and paths an MCP-declared intent or an Engram restore touched in the window are listed, not silently included or dropped.
+- If an overlapping run is still running, `restore --before` refuses and names it. If it ended without an end snapshot it refuses and says so.
+
+The decision procedure, drawn from `run_scope` in `crates/engramd/src/engine/runs.rs`. Source:
+[`diagrams/run-attribution.mmd`](diagrams/run-attribution.mmd).
+```mermaid
+graph TD
+    CMD["engram run -- &lt;command&gt;"]
+    S0["start snapshot S0<br/>a full scan of the worktree, on an RPC thread,<br/>never on the burst-settling thread"]
+    CHILD["the command runs<br/>terminal inherited, no pty, output never captured<br/>SIGINT, SIGQUIT, SIGHUP and SIGTERM are forwarded"]
+    S1["end snapshot S1<br/>a full scan again, after the command exits or is killed"]
+    DIFF["D = the paths that differ between the tree of S0 and the tree of S1<br/>a tree diff; no burst row is read"]
+    OVL{"does another run's overlap window<br/>intersect this run's overlap window?"}
+    PEND{"is that run still running,<br/>or did it end without an end snapshot?"}
+    REFUSE["restore --before refuses<br/>and names the run it cannot yet tell apart"]
+    CONT["contested paths: in another overlapping run's diff,<br/>declared by an MCP intent in the window,<br/>or rewritten by an Engram restore in the window<br/>listed, never restored automatically, include one with --paths"]
+    EXCL["paths saved from an editor during the window<br/>are excluded and listed"]
+    AUTO["automatic scope = D minus contested minus excluded"]
+    PLAN["restore plan, then a pre-restore snapshot, then the restore<br/>engram undo reverses it"]
+    WIN["overlap window: from before the start scan to after the end scan<br/>child lifetime: from the command's start to its exit"]
+    ADAPT["Claude Code prompt intents, written by the adapter as before<br/>linked to the run when read: same repository, agent family claude,<br/>prompt time inside the child lifetime<br/>two matching runs: shown as ambiguous and linked to none"]
+    CMD --> S0
+    S0 --> CHILD
+    CHILD --> S1
+    S1 --> DIFF
+    DIFF --> OVL
+    OVL -->|"no"| CONT
+    OVL -->|"yes"| PEND
+    PEND -->|"yes"| REFUSE
+    PEND -->|"no"| CONT
+    CONT --> EXCL
+    EXCL --> AUTO
+    AUTO --> PLAN
+    S0 -.- WIN
+    S1 -.- WIN
+    CHILD -.- ADAPT
+```
+
+### 20.6 Arguments and secrets
+Command lines often carry keys, so the arguments are not stored by default. Only `argv[0]` (after
+the secret scanner) and the number of arguments are recorded, and only those leave the machine in
+`client` mode (the label and agent, by default the basename of `argv[0]`). The first run below had
+a made-up key on its command line; `show --args` has nothing to show:
+```text
+$ engram run --quiet -- sh -c true deploy --api-key sk-FAKEFAKEFAKEFAKEFAKE0000
+[exit 0]
+$ engram show 01M69AH3A0Z6E0Q0FQWK70M5KF --args
+No arguments were recorded for this run.
+They are stored only when the run was started with `engram run --record-args`.
+[exit 0]
+```
+`--record-args` stores the arguments in this machine's database only, never synced, after the secret
+scanner and a mask for the value of a flag whose name contains key, token, secret, password, auth
+or credential:
+```text
+$ engram run --quiet --record-args -- sh -c true deploy --api-key sk-FAKEFAKEFAKEFAKEFAKE0000 --region eu
+[exit 0]
+$ engram show 01M69AH3J0321N8Z924Z8AFJK5 --args
+7 recorded argument(s), after the secret scanner and the flag mask:
+  -c
+  true
+  deploy
+  --api-key
+  [MASKED]
+  --region
+  eu
+
+Stored on this machine only; never synced. The scanner knows token prefixes, so a
+secret in a positional argument or after a short flag such as -p is stored as typed.
+[exit 0]
+```
+Both limits are in `engram run --help`: the scanner knows token prefixes, so a secret in a positional
+argument or after a short flag such as `-p` is stored as typed, and the label is text you type that
+the scanner does not understand.
+
+### 20.7 Limits
+- **Attribution is by time window.** Engram cannot tell which process wrote a file. Your own edits
+  during the run are part of the change set (unless the editor reported them as saves), and a restore
+  of the run reverts them too. Read the plan before you confirm it.
+- **The worktree is scanned twice per run.** The cost scales with the repository and is added at
+  both ends. A first run in a repository attaches it first.
+- **Each run keeps two snapshots** (`pre_intent` at the start, `checkpoint` at the end) that `engram gc`
+  retains outside the hot band, so heavy use grows the store like any other kept snapshot (§14).
+- **`nohup engram run -- job &` is not shielded from the hangup.** A signal handler replaces an
+  inherited "ignore". Use `engram run -- nohup job`.
+- **An external `kill -INT` of a supervisor that is in the foreground is not forwarded**, because the
+  terminal already delivered it to the whole group. `SIGTERM` is always forwarded once.
+- **Files Engram does not capture are not in a run's change set**: ignored files and files the secret
+  scan refused.
+- **Time in `rewind` output is shown in UTC** next to a relative time; there is no local time zone.
+- **The web UI can restore a run** and shows the contested paths in the restore dialog. How that dialog
+  renders in a browser was not checked.
+- **Version 7.** The first start of the new daemon migrates the index to schema version 7. An older binary cannot open a version 7
+  database; there is no downgrade, so copy the state directory first if you may need to go back.
+- **Terminal behaviour with a real interactive agent** (`^Z`, resizing, a full-screen UI) was checked
+  by pty-driven tests, not by hand with an agent.
+
+## 21. `engram rewind` and the conversation fork
+`engram rewind` goes back to just before one prompt of an agent session, or just before an
+`engram run`. It lists a session's prompts, newest first, with the files each changed and the snapshot
+taken before it; you pick one and an action. It is the flow `/rewind` users know (a menu of prompts,
+then Restore code, Restore conversation or both), built over Engram's own data. It does not have
+`/rewind`'s Summarize actions, and for the conversation it does something different, described in §21.4.
+
+Actions, one at a time (or none, to list):
+- `--code` restores the files: `restore --before <prompt>` over the files of that prompt **and of every
+  later prompt of the same session**, so a rewind undoes the chosen prompt and everything after it. Files no prompt recorded are left
+  alone. The state before a prompt is the newest snapshot at or before it, so it is approximate.
+- `--conversation` forks a Claude Code conversation into a new transcript file (§21.4).
+- `--both` forks first, then restores the files.
+
+Flags: `--session <id>` (an agent session id, or the id of an `engram run`), `--to <prompt id>` (the full
+id the list prints; not needed for a run), `--code`, `--conversation`, `--both` (at most one),
+`-y`/`--yes`, `--dry-run`, `--limit <N>` (sessions: default 20, at most 100; prompts: default 50, at
+most 200), and the global `--json` and `--repo`. Exit status: 0 done, cancelled or listed; 1 refused or
+failed with nothing changed; 2 usage error; 3 `--both` made the fork but could not restore the files.
+`restore`, `undo` and `redo` print a pointer to `rewind` in their `--help`. The flow:
+
+Source: [`diagrams/rewind-flow.mmd`](diagrams/rewind-flow.mmd), drawn from `crates/engram-cli/src/rewind.rs`
+and the `fork` module beside it.
+```mermaid
+graph TD
+    LIST["engram rewind<br/>the repository's sessions, newest first:<br/>agent sessions and runs"]
+    PROMPTS["engram rewind --session &lt;id&gt;<br/>prompts, newest first, with the files each changed<br/>and the snapshot taken before it"]
+    PICK["--to &lt;prompt id&gt; with --code, --conversation or --both<br/>on a terminal: numbered lists instead of flags"]
+    PLAN["the plan is printed<br/>--dry-run stops here"]
+    CONFIRM{"confirm<br/>always, unless --yes"}
+    NOCHANGE["nothing changed, exit 0<br/>not a terminal and no --yes: exit 1, nothing changed"]
+    WHICH{"which action?"}
+    FORK["conversation fork, Claude Code only<br/>reads the original transcript, writes one new file<br/>validated against fixtures only"]
+    FOK{"can the fork be made?"}
+    REFUSED["exit 1, nothing written<br/>no record maps to the prompt, first prompt,<br/>unanswered tool call, Cursor session, or a run<br/>with --both, no file is restored either"]
+    NEWFILE["new session id, mode 0600, original untouched<br/>prints the claude --resume commands"]
+    CODE["code restore: restore --before over the files of the chosen prompt<br/>and of every later prompt of the session<br/>a pre-restore snapshot is taken first"]
+    COK{"did the restore succeed?"}
+    DONE["done, exit 0<br/>engram undo reverses the code restore"]
+    FAILED["exit 1 when nothing was changed<br/>exit 3 when --both had already written the fork:<br/>the unused fork file is named"]
+    LIST --> PROMPTS
+    PROMPTS --> PICK
+    PICK --> PLAN
+    PLAN --> CONFIRM
+    CONFIRM -->|"no"| NOCHANGE
+    CONFIRM -->|"yes"| WHICH
+    WHICH -->|"--code"| CODE
+    WHICH -->|"--conversation"| FORK
+    WHICH -->|"--both: fork first"| FORK
+    FORK --> FOK
+    FOK -->|"no"| REFUSED
+    FOK -->|"yes"| NEWFILE
+    NEWFILE -->|"--conversation"| DONE
+    NEWFILE -->|"--both"| CODE
+    CODE --> COK
+    COK -->|"yes"| DONE
+    COK -->|"no"| FAILED
+```
+
+### 21.1 The scratch session
+The outputs below come from `/tmp/engram-docs/rewind`. A script (listed at the end of this section)
+wrote a **synthetic** Claude Code transcript while it edited files the way an agent would: three
+prompts, each followed by a tool call, its result and a reply, with 3 to 5 s between prompts so
+each edit burst settles. Every text in it starts with "Synthetic". Its session id is
+`d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f`, in a project directory under `$CLAUDE_CONFIG_DIR/projects/`.
+`engram adapters` ingests transcripts (the daemon also does every 60 s), and `rewind` does it once
+before listing.
+```text
+$ engram --repo /tmp/engram-docs/rewind adapters
+claude_code
+  sources      1
+  intents      0 new, 0 updated
+
+cursor
+  unavailable  not present: Cursor's user-data directory was not found; Cursor is not installed here
+[exit 0]
+$ engram --repo /tmp/engram-docs/rewind rewind
+  1  claude_code 55s ago (2026-10-31 15:51:56 UTC)  3 prompt(s)  conversation: yes
+     session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f  ·  claude-code
+
+
+Prompts of one session:  engram rewind --session <session id>
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+[exit 0]
+```
+With `--json`, or when standard input is not a terminal, `engram rewind` prints the list and exits 0
+instead of asking. The next level down is one session's prompts:
+```text
+$ engram --repo /tmp/engram-docs/rewind rewind --session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f
+Session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f (claude_code, 3 prompt(s), conversation: yes)
+
+  1  55s ago (2026-10-31 15:51:56 UTC)  Synthetic prompt three: call the helper from app and tidy the readme
+     id 01M69AKT7WX8SY8W8AA7TB749S  ·  2 file(s): README.md, src/app.py  ·  before BX7651MW (approximate)
+  2  1m ago (2026-10-31 15:51:51 UTC)  Synthetic prompt two: add a retry helper module
+     id 01M69AKT7VX7GPE8AS2WX79VJ2  ·  1 file(s): src/retry.py  ·  before CENT0HSH (approximate)
+  3  1m ago (2026-10-31 15:51:46 UTC)  Synthetic prompt one: raise the retry count
+     id 01M69AHZMHPVWYV138HAGJHN3T  ·  1 file(s): config.ini  ·  before SS5S1D30 (approximate)
+
+
+Rewind the files:  engram rewind --session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f --to <prompt id> --code
+Sidechain and queued mid-turn prompts cannot be told apart in Engram's records, so the list may show them.
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+[exit 0]
+```
+Every prompt row shows its id, the files it changed, and the snapshot before it (`before CENT0HSH`),
+marked approximate. The sidechain note is there because Engram cannot tell a subagent's prompt or a
+message queued mid-turn from an ordinary prompt; the list may show them, and the conversation
+action refuses them.
+
+### 21.2 Plan the code rewind
+`--dry-run` prints the plan and changes no file. It takes one snapshot of the working tree while
+planning, as `engram restore --dry-run` does. Rewinding to prompt two undoes prompts two and three:
+```text
+$ engram --repo /tmp/engram-docs/rewind rewind --session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f --to 01M69AKT7VX7GPE8AS2WX79VJ2 --code --dry-run
+Rewinding to just before: Synthetic prompt two: add a retry helper module  (1m ago (2026-10-31 15:51:51 UTC))  ·  session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f
+This prompt and 1 later prompt(s) of this session are undone: 3 file(s) recorded.
+
+Restoring to snapshot CENT0HSH would change 3 file(s):
+  2 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
+
+  src/retry.py
+  README.md
+  src/app.py
+
+Your branch, HEAD and staged changes are not touched. This is undoable.
+
+The state before a prompt is the newest snapshot at or before it, so it is approximate.
+`engram undo` reverses this.
+
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+
+Dry run: nothing was restored. Planning captured one pre-restore snapshot of the working tree, as `engram restore --dry-run` does.
+[exit 0]
+```
+
+### 21.3 Plan the conversation fork, and a refusal
+```text
+$ engram --repo /tmp/engram-docs/rewind rewind --session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f --to 01M69AKT7VX7GPE8AS2WX79VJ2 --conversation --dry-run
+Rewinding to just before: Synthetic prompt two: add a retry helper module  (1m ago (2026-10-31 15:51:51 UTC))  ·  session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f
+
+Conversation (Claude Code). Best effort. Validated against synthetic fixtures only, never against a real Claude Code install.
+  original     /private/tmp/engram-docs/claude/projects/-private-tmp-engram-docs-rewind/d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl   (opened read-only, never modified)
+  fork would be /private/tmp/engram-docs/claude/projects/-private-tmp-engram-docs-rewind/a85f6b51-5f0a-47c1-a2d1-94c7361b0a5f.jsonl   (new file, mode 0600)
+  new session  a85f6b51-5f0a-47c1-a2d1-94c7361b0a5f
+  keeps        4 records: 4 chain
+  drops        8: 8 after the cut
+  resume       cd /private/tmp/engram-docs/rewind && claude --resume a85f6b51-5f0a-47c1-a2d1-94c7361b0a5f
+               claude --resume /private/tmp/engram-docs/claude/projects/-private-tmp-engram-docs-rewind/a85f6b51-5f0a-47c1-a2d1-94c7361b0a5f.jsonl
+  limits       The fork keeps the conversation text up to this prompt. It cannot reconstruct the model's context beyond that, tool state, permission grants, --mcp-config/--settings/--add-dir choices, subagent transcripts, or Claude Code's own file backups (so Claude's /rewind code restore inside the fork may report nothing to restore). It is a new file holding the earlier part of the conversation, not an equivalent of /rewind. It is a second copy of a transcript that may contain secrets; Engram's secret scan is not applied to transcripts. A session that is still being written is forked as of the bytes read now.
+
+Dry run: no fork was written and no file was changed.
+
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+[exit 0]
+```
+The fork would keep 4 records (the chain up to the reply before prompt two) and drop 8 (everything
+from prompt two on). The first prompt has nothing before it, so the fork is refused, with the reason
+and the fact that nothing was written; the code action for the same prompt still works:
+```text
+$ engram --repo /tmp/engram-docs/rewind rewind --session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f --to 01M69AHZMHPVWYV138HAGJHN3T --conversation --dry-run
+engram rewind: this is the first prompt of the session; there is nothing earlier to keep. Nothing was changed. `engram rewind --code` still restores the files.
+[exit 1]
+```
+Other refusals, each with its reason and "Nothing was changed": no transcript record maps to the
+prompt, the record is a sidechain or not a plain prompt, the chain has a `parentUuid` that is not in
+the file, the file has a shape Engram does not understand (a chain that loops, a repeated record id,
+a file that mixes sessions), the conversation before the prompt ends in a tool call with no result,
+and the session is a Cursor session or a run, which have no conversation to fork.
+
+### 21.4 The conversation fork
+**Validated against synthetic fixtures only, never against a real Claude Code install.** What that
+means:
+- The fork keeps the conversation text up to the chosen point, as a **new** transcript file in the
+  same project directory, with a new random session id, and prints the exact `claude --resume`
+  commands. The original is opened read-only and never modified. Engram never runs `claude`.
+- It cannot reconstruct the model's context beyond that text, tool state, permission grants, the
+  `--mcp-config`, `--settings` and `--add-dir` choices, subagent transcripts, or anything Claude Code keeps outside
+  the transcript, including its own file backups: Claude Code's `/rewind` code restore inside the
+  fork may report nothing to restore.
+- It is a second copy of a transcript that may contain secrets. Engram's secret scan is not applied
+  to transcripts. The fork file's mode is the source's mode masked to `0600`.
+- Whether a real `claude --resume` loads the fork, shows the full history, and accepts record ids that
+  are repeated across two files in one project was **not** checked: no `claude` was installed and no model
+  was called.
+
+The combined action, with `--yes` so it does not ask. The plan is printed, the files are restored,
+then the fork is written:
+```text
+$ engram --repo /tmp/engram-docs/rewind rewind --session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f --to 01M69AKT7VX7GPE8AS2WX79VJ2 --both --yes
+Rewinding to just before: Synthetic prompt two: add a retry helper module  (1m ago (2026-10-31 15:51:51 UTC))  ·  session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f
+This prompt and 1 later prompt(s) of this session are undone: 3 file(s) recorded.
+
+Restoring to snapshot CENT0HSH would change 3 file(s):
+  2 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
+
+  src/retry.py
+  README.md
+  src/app.py
+
+Your branch, HEAD and staged changes are not touched. This is undoable.
+
+The state before a prompt is the newest snapshot at or before it, so it is approximate.
+`engram undo` reverses this.
+
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+
+Restored 3 file(s) to snapshot CENT0HSH.
+
+Your working tree now differs from HEAD — `git status` will show the restored
+content as uncommitted changes. Engram moves files; git is yours to drive.
+
+Undo this:  engram undo
+The working tree as it was just before this rewind is snapshot 01M69AMPN70X2721AVEKN2P714 (what `engram undo` goes back to).
+
+Conversation (Claude Code). Best effort. Validated against synthetic fixtures only, never against a real Claude Code install.
+  original     /private/tmp/engram-docs/claude/projects/-private-tmp-engram-docs-rewind/d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl   (opened read-only, never modified)
+  fork         /private/tmp/engram-docs/claude/projects/-private-tmp-engram-docs-rewind/0951c231-e1f6-4dd2-945a-721e6cbd88d7.jsonl   (new file, mode 0600)
+  new session  0951c231-e1f6-4dd2-945a-721e6cbd88d7
+  keeps        4 records: 4 chain
+  drops        8: 8 after the cut
+  resume       cd /private/tmp/engram-docs/rewind && claude --resume 0951c231-e1f6-4dd2-945a-721e6cbd88d7
+               claude --resume /private/tmp/engram-docs/claude/projects/-private-tmp-engram-docs-rewind/0951c231-e1f6-4dd2-945a-721e6cbd88d7.jsonl
+  limits       The fork keeps the conversation text up to this prompt. It cannot reconstruct the model's context beyond that, tool state, permission grants, --mcp-config/--settings/--add-dir choices, subagent transcripts, or Claude Code's own file backups (so Claude's /rewind code restore inside the fork may report nothing to restore). It is a new file holding the earlier part of the conversation, not an equivalent of /rewind. It is a second copy of a transcript that may contain secrets; Engram's secret scan is not applied to transcripts. A session that is still being written is forked as of the bytes read now.
+
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+[exit 0]
+```
+The original transcript is byte-identical to what it was before (its SHA-256 was
+`d034e9c03fa95c9df09f6e317cde711d666c54ef809bdde2389242773a3aeb9b` before the rewind and is the same below), the fork is a new `0600` file with 4
+records, every record of the fork carries the new session id, and the fork equals the first four lines of the
+original with the session id replaced:
+```text
+$ cd $CLAUDE_CONFIG_DIR/projects/-private-tmp-engram-docs-rewind
+$ shasum -a 256 d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl
+d034e9c03fa95c9df09f6e317cde711d666c54ef809bdde2389242773a3aeb9b  d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl
+[exit 0]
+$ stat -f '%Sp %z bytes  %N' 0951c231-e1f6-4dd2-945a-721e6cbd88d7.jsonl d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl
+-rw------- 1736 bytes  0951c231-e1f6-4dd2-945a-721e6cbd88d7.jsonl
+-rw-r--r-- 5318 bytes  d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl
+[exit 0]
+$ wc -l 0951c231-e1f6-4dd2-945a-721e6cbd88d7.jsonl d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl
+       4 0951c231-e1f6-4dd2-945a-721e6cbd88d7.jsonl
+      12 d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl
+      16 total
+[exit 0]
+$ head -n 4 d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f.jsonl | sed s/d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f/0951c231-e1f6-4dd2-945a-721e6cbd88d7/ | cmp - 0951c231-e1f6-4dd2-945a-721e6cbd88d7.jsonl
+[exit 0]
+```
+The files really are back (prompt one's edit stayed, prompts two and three are gone), and one command
+puts them back again:
+```text
+$ git status --short
+ M config.ini
+[exit 0]
+$ cat config.ini
+retries = 5
+timeout = 30
+[exit 0]
+```
+```text
+$ engram --repo /tmp/engram-docs/rewind undo
+Restored 3 file(s) to snapshot EKN2P714.
+
+Your working tree now differs from HEAD — `git status` will show the restored
+content as uncommitted changes. Engram moves files; git is yours to drive.
+
+Undo this:  engram undo
+[exit 0]
+$ git status --short
+ M README.md
+ M config.ini
+ M src/app.py
+?? src/retry.py
+[exit 0]
+```
+If `--both` makes the fork and the file restore then fails, the exit status is 3 and the unused fork
+file is named. If the fork is refused, no file is restored and the exit status is 1.
+
+### 21.5 The picker
+On a terminal `engram rewind` asks instead. The output below was captured through a pseudo-terminal
+by a small Python driver that typed `1`, `2`, `c` and `n`; the answer `n` cancelled, so nothing was
+changed. `rewind` always asks to confirm (unless `--yes`), even for a small plan:
+```text
+$ engram --repo /tmp/engram-docs/rewind rewind
+  1  claude_code 1m ago (2026-10-31 15:51:56 UTC)  3 prompt(s)  conversation: yes
+     session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f  ·  claude-code
+
+
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+Choose a session [1-1, q to quit]: 1
+Session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f (claude_code, 3 prompt(s), conversation: yes)
+
+  1  1m ago (2026-10-31 15:51:56 UTC)  Synthetic prompt three: call the helper from app and tidy the readme
+     id 01M69AKT7WX8SY8W8AA7TB749S  ·  2 file(s): README.md, src/app.py  ·  before BX7651MW (approximate)
+  2  1m ago (2026-10-31 15:51:51 UTC)  Synthetic prompt two: add a retry helper module
+     id 01M69AKT7VX7GPE8AS2WX79VJ2  ·  1 file(s): src/retry.py  ·  before CENT0HSH (approximate)
+  3  2m ago (2026-10-31 15:51:46 UTC)  Synthetic prompt one: raise the retry count
+     id 01M69AHZMHPVWYV138HAGJHN3T  ·  3 file(s): config.ini, src/app.py, +1  ·  before SS5S1D30 (approximate)
+
+
+Sidechain and queued mid-turn prompts cannot be told apart in Engram's records, so the list may show them.
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+Rewind to just before which prompt? [1-3, q to quit]: 2
+[c] restore code  [v] restore conversation  [b] both  [q] cancel: c
+Rewinding to just before: Synthetic prompt two: add a retry helper module  (2m ago (2026-10-31 15:51:51 UTC))  ·  session d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f
+This prompt and 1 later prompt(s) of this session are undone: 3 file(s) recorded.
+
+Restoring to snapshot CENT0HSH would change 3 file(s):
+  2 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
+
+  src/retry.py
+  README.md
+  src/app.py
+
+Your branch, HEAD and staged changes are not touched. This is undoable.
+
+The state before a prompt is the newest snapshot at or before it, so it is approximate.
+`engram undo` reverses this.
+
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+
+Rewind: restore 3 file(s)? [y/N] n
+Nothing changed.
+[exit 0]
+```
+Prompt one lists three files here and one in §21.1. This listing was taken after the `--both` rewind and
+`engram undo` above: bursts written after prompt one began, including the files put back by the undo,
+were attributed to prompt one, which the adapter had not closed (it shows as `[open]` in `engram
+list`). So an open prompt's file list can grow after you rewind, and a rewind to prompt one would include
+those files. The mechanism was not traced further.
+
+### 21.6 Rewind a run
+A run is a session with one row, the whole run. Its code rewind is exactly `engram restore --before <run id>`,
+contested paths and all. The conversation action is refused for a run (it has no conversation):
+```text
+$ engram --repo /tmp/engram-docs/runs rewind --limit 4
+  1  run         3m ago (2026-10-31 15:51:26 UTC)  whole run  conversation: no
+     session 01M69AH3XGGS926DW6V6MKEGVP  ·  sh
+  2  run         3m ago (2026-10-31 15:51:22 UTC)  whole run  conversation: no
+     session 01M69AH3J0321N8Z924Z8AFJK5  ·  sh
+  3  run         3m ago (2026-10-31 15:51:22 UTC)  whole run  conversation: no
+     session 01M69AH3A0Z6E0Q0FQWK70M5KF  ·  sh
+  4  run         3m ago (2026-10-31 15:51:01 UTC)  whole run  conversation: no
+     session 01M69AGBY2GJMPQYMMKGHQ19BX  ·  agent-b.sh
+
+Showing the newest 4. More:  engram rewind --limit 100
+
+Prompts of one session:  engram rewind --session <session id>
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+[exit 0]
+$ engram --repo /tmp/engram-docs/runs rewind --session 01M69AEJ4K3A545FD4WXP7KMD9 --code --dry-run
+Rewinding to just before the run: add retries  (4m ago (2026-10-31 15:49:59 UTC))  ·  run 01M69AEJ4K3A545FD4WXP7KMD9
+The run and everything it changed are undone; its own files only.
+
+Restoring to snapshot JD4JFZK0 would change 3 file(s):
+  2 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink
+
+  src/retry.py
+  config.ini
+  src/app.py
+
+6 other change(s) are outside your path filter and will be left alone.
+
+Note: src/app.py was changed again after this run (2026-10-31 15:50:32 UTC); restoring it also reverts that change.
+
+Note: src/retry.py was changed again after this run (2026-10-31 15:50:32 UTC); restoring it also reverts that change.
+
+Your branch, HEAD and staged changes are not touched. This is undoable.
+`engram undo` reverses this.
+
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+
+Dry run: nothing was restored. Planning captured one pre-restore snapshot of the working tree, as `engram restore --dry-run` does.
+[exit 0]
+$ engram --repo /tmp/engram-docs/runs rewind --session 01M69AEJ4K3A545FD4WXP7KMD9 --code --dry-run --json
+{"plan":{"code":{"coupled":[],"filtered_out":6,"needs_confirmation":false,"notes":["src/app.py was changed again after this run (2026-10-31 15:50:32 UTC); restoring it also reverts that change.","src/retry.py was changed again after this run (2026-10-31 15:50:32 UTC); restoring it also reverts that change."],"omissions":[],"ops":3,"paths":["src/retry.py","config.ini","src/app.py"],"pre_image_tree":"6688510bb887d5255dc581f098e2856047d4822e","summary":"2 write, 1 delete, 0 chmod, 0 mkdir, 0 rmdir, 0 symlink","target_snapshot":"01M69AEJ4NW976989AJD4JFZK0"},"conversation":null}}
+[exit 0]
+$ engram --repo /tmp/engram-docs/runs rewind --session 01M69AEJ4K3A545FD4WXP7KMD9 --conversation --dry-run
+engram rewind: the conversation of this session cannot be rewound: a run has no conversation. Nothing was changed. `engram rewind --code` still restores the files.
+[exit 1]
+```
+The two `Note:` lines appear because, in this scratch session, `src/app.py` and `src/retry.py` were
+written again after the run: the restore and `undo` of §20.2 put them back. The note is accurate, and the
+restore would revert those later writes too. `--json` carries the same plan.
+
+Without a terminal and without `--yes` or `--dry-run`, the code action refuses rather than waiting:
+```text
+$ engram --repo /tmp/engram-docs/runs rewind --session 01M69AEJ4K3A545FD4WXP7KMD9 --code < /dev/null
+engram rewind: not a terminal, so nothing was changed. Re-run with --yes to confirm, or --dry-run to see the plan
+[exit 1]
+```
+A usage mistake, a missing `--session`, and an unknown session:
+```text
+$ engram --repo /tmp/engram-docs/runs rewind --code < /dev/null
+engram rewind: choose the session with --session <id> (list them with `engram rewind`)
+[exit 2]
+$ engram --repo /tmp/engram-docs/runs rewind --session nope < /dev/null
+engram rewind: no such session nope in this repository
+[exit 1]
+```
+
+### 21.7 A run and a Claude Code session together
+`engram run --agent claude -- <script>` records a run for a Claude Code session without writing any
+prompt itself. When the session's transcript is ingested, each prompt that started inside the run is linked
+to it by repository, agent family and time. The run and its prompts are separate intents: one
+run, one intent per prompt, no duplicates, and `restore --before <prompt>` works as without the run. The script here
+(`session2.py`) wrote a second synthetic transcript, with two prompts, while the run was open:
+```text
+$ engram --repo /tmp/engram-docs/rewind run --agent claude --label 'claude session under run' -- python3 session2.py
+transcript: /tmp/engram-docs/claude/projects/-private-tmp-engram-docs-rewind/7e2b9a40-3c15-4d8e-b6f7-5a1c0e9d2b48.jsonl
+engram run: finished (exit 0) in 10.1s
+  run       01M69AWBDV1W5M33SSKSD5W708   label "claude session under run"   agent claude
+  snapshots start 01M69AWBDYXASDMMSVDQ5SXZA3  end 01M69AWNB5M6W8Q7KTYXCXP2YC
+  changed   2 path(s) between the two snapshots; 2 would be restored automatically, 0 contested
+  undo      engram restore --before 01M69AWBDV1W5M33SSKSD5W708 --dry-run
+  prompts   prompts the agent's session adapter has not ingested yet are not linked to this run; `engram adapters` pulls them in now.
+  limits    attribution is by time window: Engram cannot tell which process wrote a file, so
+            your own edits during the run are included; ignored files and files the secret scan
+            refused are not captured; contested paths are never restored automatically.
+[exit 0]
+$ engram --repo /tmp/engram-docs/rewind adapters
+claude_code
+  sources      3
+  intents      2 new, 0 updated
+  attributed   2 burst(s) by time overlap (likely, not declared)
+
+cursor
+  unavailable  not present: Cursor's user-data directory was not found; Cursor is not installed here
+[exit 0]
+$ engram --repo /tmp/engram-docs/rewind list --limit 4
+EFSWQWXZ  Synthetic prompt B: add a docs line [open]
+          1 file(s)  ·  just now  ·  likely claude-code  ·  in run 01M69AWBDV1W5M33SSKSD5W708
+EFSWQWXY  Synthetic prompt A: add a timeout setting
+          1 file(s)  ·  10s ago  ·  likely claude-code  ·  in run 01M69AWBDV1W5M33SSKSD5W708
+KSD5W708  claude session under run
+          2 file(s)  ·  10s ago  ·  likely claude  ·  run
+A7TB749S  Synthetic prompt three: call the helper from app and tidy the readme [open]
+          2 file(s)  ·  5m ago  ·  likely claude-code
+
+More available: engram list --limit 100
+
+Restore before one of these:  engram restore --before <id>
+[exit 0]
+```
+`sources 3` in the `adapters` output is the first transcript, the fork from §21.4 and the new transcript; reading the fork
+created no extra intent, because the fork keeps the original record ids. The run lists its prompts, and `rewind` shows
+the link on each prompt:
+```text
+$ engram --repo /tmp/engram-docs/rewind show 01M69AWBDV1W5M33SSKSD5W708
+claude session under run
+
+  id          01M69AWBDV1W5M33SSKSD5W708
+  source      manual (likely claude)
+  status      closed
+  started     21s ago
+  restore to  DQ5SXZA3   (engram restore --before KSD5W708)
+
+  run         exited (exit 0)
+  command     python3 (2 word(s) including the command name; arguments are not stored)
+  started in  the repository root
+  start       snapshot 01M69AWBDYXASDMMSVDQ5SXZA3
+  end         snapshot 01M69AWNB5M6W8Q7KTYXCXP2YC
+  changed     2 path(s); 2 restorable automatically, 0 contested, 0 edited in an editor
+  prompts     2 linked by time window and agent family: EFSWQWXY, EFSWQWXZ
+  snapshots   2 burst snapshot(s) taken between the two
+  undo        engram restore --before 01M69AWBDV1W5M33SSKSD5W708 --dry-run
+  limits      attribution is by time window; Engram cannot tell which process wrote a file.
+
+  2 file(s):
+    modify   config.ini
+    modify   docs.txt
+[exit 0]
+$ engram --repo /tmp/engram-docs/rewind rewind --session 7e2b9a40-3c15-4d8e-b6f7-5a1c0e9d2b48
+Session 7e2b9a40-3c15-4d8e-b6f7-5a1c0e9d2b48 (claude_code, 2 prompt(s), conversation: yes)
+
+  1  16s ago (2026-10-31 15:57:36 UTC)  Synthetic prompt B: add a docs line
+     id 01M69AWNCX5JEQJNPFEFSWQWXZ  ·  1 file(s): docs.txt  ·  before 2N9Q4SAE (approximate)  ·  in run 01M69AWBDV1W5M33SSKSD5W708
+  2  21s ago (2026-10-31 15:57:31 UTC)  Synthetic prompt A: add a timeout setting
+     id 01M69AWNCX5JEQJNPFEFSWQWXY  ·  1 file(s): config.ini  ·  before DQ5SXZA3 (approximate)  ·  in run 01M69AWBDV1W5M33SSKSD5W708
+
+
+Rewind the files:  engram rewind --session 7e2b9a40-3c15-4d8e-b6f7-5a1c0e9d2b48 --to <prompt id> --code
+Sidechain and queued mid-turn prompts cannot be told apart in Engram's records, so the list may show them.
+Engram restores files and forks a copy of the transcript; it cannot reconstruct the model's context, tool state or anything Claude Code keeps outside the transcript.
+[exit 0]
+```
+Linking has limits. Two Claude runs whose lifetimes both contain a prompt make it show as
+ambiguous (`ambiguous: in runs …`) and link to neither. Another Claude Code session started by hand in the
+same repository during a run cannot be told apart and is linked too. A prompt that an
+adapter has not ingested yet is not linked until it is (`engram adapters` pulls them in).
+
+### 21.8 Limits of `rewind`
+- **The code rewind covers the files that Engram recorded for the chosen prompt and later prompts of
+  the session**, from burst attribution by time. A prompt's file list can be empty or too long (§21.5),
+  because the adapter attributes by time overlap and the sessions it reads were validated against fixtures only.
+- **Prompt and session ids are the full ids the command prints.**
+- **The conversation action is Claude Code only.** Cursor keeps its state in a SQLite store Engram
+  must not write. There is no Summarize action.
+- **Too large a plan is refused**: more than 200 later prompts or more than 5 000 files in one prompt.
+  The refusal names `restore --before <prompt id>`, which restores just that prompt's files.
+- **MCP and the web UI cannot start a rewind or a fork.** The MCP approval gate for `engram_restore`
+  is unchanged.
+- **Not checked against a real Claude Code**: everything in the first bullet of §21.4.
+
+The script that wrote the synthetic session (the second one, `session2.py`, is the same with another
+session id, record ids that start `11111111-`, two prompts, and different file edits):
+```python
+# Writes a SYNTHETIC Claude Code transcript while editing files like an agent would.
+# Every text is invented; ids are made up; nothing is copied from a real session.
+import json, os, time, datetime, uuid
+REPO = "/private/tmp/engram-docs/rewind"
+SID = "d0c5f1e2-7a3b-4c9d-8e1f-0a1b2c3d4e5f"
+proj = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-private-tmp-engram-docs-rewind")
+os.makedirs(proj, exist_ok=True)
+path = os.path.join(proj, SID + ".jsonl")
+n = [0]
+last = [None]
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+def rec(kind, message, **extra):
+    n[0] += 1
+    u = "00000000-0000-4000-8000-%012d" % n[0]
+    r = {"parentUuid": last[0], "isSidechain": False, "type": kind, "uuid": u, "timestamp": now(),
+         "cwd": REPO, "sessionId": SID, "version": "synthetic-1", "gitBranch": "main", "message": message}
+    r.update(extra)
+    last[0] = u
+    with open(path, "a") as f:
+        f.write(json.dumps(r) + "\n")
+    return u
+def prompt(text): return rec("user", {"role": "user", "content": text})
+def say(text): return rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": text}]})
+def tool(tid, name, inp): return rec("assistant", {"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]})
+def result(tid, text): return rec("user", {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": text}]})
+def write(p, s, mode="w"):
+    with open(os.path.join(REPO, p), mode) as f: f.write(s)
+
+prompt("Synthetic prompt one: raise the retry count")
+time.sleep(1)
+tool("toolu_synth_1", "Edit", {"file_path": "config.ini"})
+write("config.ini", "retries = 5\ntimeout = 30\n")
+result("toolu_synth_1", "ok")
+say("Synthetic reply one: retries is now 5.")
+time.sleep(4)
+
+prompt("Synthetic prompt two: add a retry helper module")
+time.sleep(1)
+tool("toolu_synth_2", "Write", {"file_path": "src/retry.py"})
+write("src/retry.py", "def retry():\n    return 5\n")
+result("toolu_synth_2", "ok")
+say("Synthetic reply two: added src/retry.py.")
+time.sleep(4)
+
+prompt("Synthetic prompt three: call the helper from app and tidy the readme")
+time.sleep(1)
+tool("toolu_synth_3", "Edit", {"file_path": "src/app.py"})
+write("src/app.py", "from retry import retry\n\ndef main():\n    return retry()\n")
+write("README.md", "# notes\nretry helper added\n")
+result("toolu_synth_3", "ok")
+say("Synthetic reply three: main now calls retry().")
+time.sleep(4)
+print("transcript:", path)
+```

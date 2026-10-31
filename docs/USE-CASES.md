@@ -1,6 +1,6 @@
 # Engram use cases
 
-Eight situations. Cases 1 to 5 are for one developer on a `local` install, each with the commands to
+Eleven situations. Cases 1 to 5, and 9 to 11 (added 2026-10-31 for `engram run` and `engram rewind`), are for one developer on a `local` install, each with the commands to
 run in order. Cases 6 to 8 are for the optional team tier ([guide §19](USER-GUIDE.md#19-the-centralized-tier)):
 a team lead, an admin and a security reviewer, who need a server (`engram install --mode server`)
 and laptops in `client` mode. Cases 6 to 8 are screens and a few commands, and say how much of each
@@ -299,12 +299,74 @@ append-only: `UPDATE`, `DELETE` and `TRUNCATE` on it fail through database trigg
 PostgreSQL 16 (`tests/audit.rs` and the console tests). On the test host the audit log recorded
 the device approval. Console actions beyond that were exercised on the Mac only.
 
+## 9. You run an agent Engram has no adapter for, and want to be able to undo the run
+**Need.** Codex, aider or a script edits your tree. Engram has no session adapter for it, so there is
+no prompt to find, and you want to go back to just before it started.
+**Steps ([guide §20](USER-GUIDE.md#20-engram-run-record-any-command-as-one-intent)).**
+1. Run it under `engram run`, with a label you will recognise: `engram run --label "add retries" -- <command> [args...]`.
+   The first run in a repository attaches it. Use `--agent <name>` if the command name is not the agent's name.
+2. When it ends, read the summary: how many paths changed between the start and end snapshots, and how
+   many would be restored automatically.
+3. `engram list` shows it with the marker `run`; `engram show <run id>` lists the paths.
+4. `engram restore --before <run id> --dry-run`, then `engram restore --before <run id>`. `engram undo` reverses it.
+**What to read in the output.** The plan lists the run's paths only. Anything outside them is counted
+and left alone. If a path was changed by someone else while the run was going, it is still in the
+plan: read it before you confirm.
+**What it cannot do.**
+- Attribution is by time window, so your own edits during the run are attributed to it. Engram cannot tell which process wrote a file.
+- The worktree is scanned before and after, which adds seconds on a large repository.
+- Arguments are not stored (only the command name and the count) unless you pass `--record-args`, and a secret
+  in a positional argument is then stored as typed.
+- `nohup engram run -- job &` is not shielded from the hangup; use `engram run -- nohup job`.
+**Verified.** With shell scripts standing in for the agent (user guide §20.1 to §20.4). No real Codex or aider was run.
+## 10. Two agents ran at once, and you want to undo one of them
+**Need.** Two runs overlapped in the same repository, one produced a bad change, and you do not want the
+restore to take the other's work with it.
+**Steps ([guide §20.5](USER-GUIDE.md#20-engram-run-record-any-command-as-one-intent)).**
+1. Start both under `engram run`, each with its own `--label`.
+2. Read the end block of the run that finished last. It lists contested paths: files both runs changed.
+   The run that finished first says the contested paths are unknown until the other one ends.
+3. `engram restore --before <run id> --dry-run` for the run you want to undo. The plan shows the paths that are only
+   that run's, and lists the contested ones with the other run's id.
+4. To include a contested path on purpose, add `--paths <path>`.
+**What to read in the output.** A restore of the run whose paths are all contested is refused and says
+so. An overlapping run that is still going makes the restore refuse and name it.
+**What it cannot do.** It cannot say which of two runs wrote a contested file; it over-reports rather than
+guess. Two runs that do not overlap in time never contest each other even if they changed the same file;
+the earlier run's plan then says the file was changed again after it.
+**Verified.** Two shell scripts that wrote overlapping files (user guide §20.5). Not verified with real agents.
+## 11. You want to go back to before one prompt, files and conversation
+**Need.** A Claude Code session did three things; the second one took a wrong turn. You want the files
+as they were before it, and a conversation you can resume from before it.
+**Steps ([guide §21](USER-GUIDE.md#21-engram-rewind-and-the-conversation-fork)).**
+1. `engram adapters` (once, so the session is ingested), then `engram rewind` to list sessions.
+2. `engram rewind --session <session id>` lists the prompts, newest first, with the files each changed.
+3. `engram rewind --session <session id> --to <prompt id> --both --dry-run` shows both plans and writes nothing.
+4. Run it without `--dry-run` and confirm (or add `--yes`). It writes the conversation fork first, then restores the
+   files, and prints `claude --resume <new session id>`.
+5. `engram undo` brings the files back. To drop the fork, delete the new transcript file it names.
+**What to read in the output.** The code scope is the chosen prompt **and every later prompt of the session**.
+The conversation plan says how many records it keeps and drops and prints the limits. The state "before a prompt" is
+the newest snapshot at or before it, so it is approximate.
+**What it cannot do.** The fork keeps the conversation text up to the chosen point. It cannot reconstruct the
+model's context beyond that, tool state, or anything Claude Code keeps outside the transcript. It is a new
+file, not a rewind of the running session. There are no Summarize actions, and Cursor sessions cannot be forked.
+It is refused for the first prompt, for a prompt with no matching transcript record, and when the conversation
+before the prompt ends in a tool call with no result.
+**Verified.** Against a synthetic transcript written by a script (user guide §21): the fork is created, the original
+is byte-identical, the new session id is in every record. **Not verified: that a real `claude --resume` loads the
+fork.** No `claude` was installed on the machine and no model was called.
 ## When to use something else
 
 - **One agent, good built-in checkpoints, frequent commits.** The agent's own undo (Claude Code
   `/rewind`, Cursor checkpoints) plus `git` covers most of what Engram would. `/rewind` also
-  rewinds the conversation, which Engram cannot. Engram still adds value here when the agent
-  changes files through bash commands, which `/rewind` does not cover.
+  rewinds the conversation in place and can summarise it; Engram only writes a best-effort copy of
+  a Claude Code transcript (case 11). Per Claude Code's
+  [checkpointing docs](https://code.claude.com/docs/en/checkpointing), `/rewind` does not track a file
+  that only Bash commands changed (changes Bash makes to a file Claude had already edited are
+  rewound), and does not restore subagent edits, external edits, or symlinked or hard-linked files.
+  Engram can still add value here when the agent changes files that way, because it watches the
+  filesystem.
 - **History shared across a team.** *Superseded (2026-10-28):* in `local` mode the index stays on one
   machine and nothing syncs it. In `client` mode, metadata for repositories you opt in is pushed to
   your team's server (cases 6 to 8). The server never has file contents or diffs, so it is not a way to
