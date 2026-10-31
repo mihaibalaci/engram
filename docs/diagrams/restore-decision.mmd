@@ -4,9 +4,10 @@ title: Engram — which restore to run
 graph TD
     START{"What do you want back?"}
 
-    START -->|"undo one agent session"| BEFORE["engram restore --before &lt;intent&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched;<br/>other changes are counted and left alone"]
+    START -->|"undo one agent session or one engram run"| BEFORE["engram restore --before &lt;intent or run&gt;<br/>the intent's before-snapshot,<br/>only the paths that intent touched (for a run: the paths its start and end snapshots differ in,<br/>minus contested ones); other changes are counted and left alone"]
     START -->|"a session's end state"| AFTER["engram restore &lt;intent&gt;<br/>the intent's last burst snapshot, same paths;<br/>falls back to the before-snapshot,<br/>without saying so, once gc has dropped it"]
     START -->|"the whole tree as it was at a moment"| SNAP["engram restore &lt;snapshot&gt;<br/>whole worktree;<br/>deletes files created after that snapshot"]
+    START -->|"go back to just before one prompt of a session"| REWIND["engram rewind --session &lt;id&gt; --to &lt;prompt&gt; --code<br/>restore --before over that prompt's files and every later prompt's, after a plan and a confirmation;<br/>--conversation and --both also fork the Claude Code transcript into a new file"]
     START -->|"I just restored and regret it"| UNDO["engram undo<br/>only the paths that restore wrote (restore_op);<br/>files written since are left alone"]
     UNDO -->|"changed my mind again"| REDO["engram redo<br/>re-applies the undone restore, same paths"]
 
@@ -27,3 +28,4 @@ graph TD
     AFTER --- NEVER
     SNAP --- NEVER
     UNDO --- NEVER
+    REWIND --- NEVER

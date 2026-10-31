@@ -25,7 +25,7 @@ graph TD
     subgraph surfaces["external surfaces on a laptop"]
         WT["working tree<br/>files only, never HEAD/index/stash"]
         ODB["git object store<br/>refs/engram/*"]
-        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v6)"]
+        DB["SQLite (WAL)<br/>index + journal + sync_outbox (schema v7)"]
         UI["web UI<br/>127.0.0.1 only, token-authenticated"]
     end
 

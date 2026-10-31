@@ -1,0 +1,33 @@
+---
+title: Engram — how engram run decides which changes belong to a run
+---
+graph TD
+    CMD["engram run -- &lt;command&gt;"]
+    S0["start snapshot S0<br/>a full scan of the worktree, on an RPC thread,<br/>never on the burst-settling thread"]
+    CHILD["the command runs<br/>terminal inherited, no pty, output never captured<br/>SIGINT, SIGQUIT, SIGHUP and SIGTERM are forwarded"]
+    S1["end snapshot S1<br/>a full scan again, after the command exits or is killed"]
+    DIFF["D = the paths that differ between the tree of S0 and the tree of S1<br/>a tree diff; no burst row is read"]
+    OVL{"does another run's overlap window<br/>intersect this run's overlap window?"}
+    PEND{"is that run still running,<br/>or did it end without an end snapshot?"}
+    REFUSE["restore --before refuses<br/>and names the run it cannot yet tell apart"]
+    CONT["contested paths: in another overlapping run's diff,<br/>declared by an MCP intent in the window,<br/>or rewritten by an Engram restore in the window<br/>listed, never restored automatically, include one with --paths"]
+    EXCL["paths saved from an editor during the window<br/>are excluded and listed"]
+    AUTO["automatic scope = D minus contested minus excluded"]
+    PLAN["restore plan, then a pre-restore snapshot, then the restore<br/>engram undo reverses it"]
+    WIN["overlap window: from before the start scan to after the end scan<br/>child lifetime: from the command's start to its exit"]
+    ADAPT["Claude Code prompt intents, written by the adapter as before<br/>linked to the run when read: same repository, agent family claude,<br/>prompt time inside the child lifetime<br/>two matching runs: shown as ambiguous and linked to none"]
+    CMD --> S0
+    S0 --> CHILD
+    CHILD --> S1
+    S1 --> DIFF
+    DIFF --> OVL
+    OVL -->|"no"| CONT
+    OVL -->|"yes"| PEND
+    PEND -->|"yes"| REFUSE
+    PEND -->|"no"| CONT
+    CONT --> EXCL
+    EXCL --> AUTO
+    AUTO --> PLAN
+    S0 -.- WIN
+    S1 -.- WIN
+    CHILD -.- ADAPT

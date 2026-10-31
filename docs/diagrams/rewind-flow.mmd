@@ -1,0 +1,36 @@
+---
+title: Engram — engram rewind, from the session list to the result
+---
+graph TD
+    LIST["engram rewind<br/>the repository's sessions, newest first:<br/>agent sessions and runs"]
+    PROMPTS["engram rewind --session &lt;id&gt;<br/>prompts, newest first, with the files each changed<br/>and the snapshot taken before it"]
+    PICK["--to &lt;prompt id&gt; with --code, --conversation or --both<br/>on a terminal: numbered lists instead of flags"]
+    PLAN["the plan is printed<br/>--dry-run stops here"]
+    CONFIRM{"confirm<br/>always, unless --yes"}
+    NOCHANGE["nothing changed, exit 0<br/>not a terminal and no --yes: exit 1, nothing changed"]
+    WHICH{"which action?"}
+    FORK["conversation fork, Claude Code only<br/>reads the original transcript, writes one new file<br/>validated against fixtures only"]
+    FOK{"can the fork be made?"}
+    REFUSED["exit 1, nothing written<br/>no record maps to the prompt, first prompt,<br/>unanswered tool call, Cursor session, or a run<br/>with --both, no file is restored either"]
+    NEWFILE["new session id, mode 0600, original untouched<br/>prints the claude --resume commands"]
+    CODE["code restore: restore --before over the files of the chosen prompt<br/>and of every later prompt of the session<br/>a pre-restore snapshot is taken first"]
+    COK{"did the restore succeed?"}
+    DONE["done, exit 0<br/>engram undo reverses the code restore"]
+    FAILED["exit 1 when nothing was changed<br/>exit 3 when --both had already written the fork:<br/>the unused fork file is named"]
+    LIST --> PROMPTS
+    PROMPTS --> PICK
+    PICK --> PLAN
+    PLAN --> CONFIRM
+    CONFIRM -->|"no"| NOCHANGE
+    CONFIRM -->|"yes"| WHICH
+    WHICH -->|"--code"| CODE
+    WHICH -->|"--conversation"| FORK
+    WHICH -->|"--both: fork first"| FORK
+    FORK --> FOK
+    FOK -->|"no"| REFUSED
+    FOK -->|"yes"| NEWFILE
+    NEWFILE -->|"--conversation"| DONE
+    NEWFILE -->|"--both"| CODE
+    CODE --> COK
+    COK -->|"yes"| DONE
+    COK -->|"no"| FAILED

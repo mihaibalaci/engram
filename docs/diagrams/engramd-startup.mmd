@@ -22,7 +22,7 @@ graph TD
     PATHS -->|"error"| PATHSFAIL["print the error<br/>exit 1"]
     PATHS --> FITS{"socket path within the sockaddr_un limit?"}
     FITS -->|"no"| TOOLONG["exit 1"]
-    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 6"]
+    FITS -->|"yes"| OPEN["Store::open_writer(engram.db)<br/>apply pragmas, then migrations up to SCHEMA_VERSION 7"]
     OPEN -->|"error"| OPENFAIL["engramd: cannot open index<br/>exit 1"]
     OPEN -->|"index ready"| LOCK{"server::run: flock on the lock file"}
     LOCK -->|"another daemon holds it"| RUNNING["another daemon already holds the lock<br/>exit 0"]

@@ -1,5 +1,5 @@
 ---
-title: Engram — index schema, version 6
+title: Engram — index schema, version 7
 ---
 erDiagram
     repo ||--o{ intent : "repo_id"
@@ -17,6 +17,9 @@ erDiagram
     repo ||--o{ sync_outbox : "repo_id"
     repo ||--o{ sync_view_summary : "repo_id"
 
+    repo ||--o{ run : "repo_id"
+    intent ||--o| run : "intent_id"
+    run }o--o| snapshot : "end_snapshot_id (ON DELETE SET NULL)"
     intent ||--o{ burst : "intent_id"
     intent }o--o| snapshot : "before_snapshot_id (no FK)"
     burst ||--o{ file_change : "burst_id"
@@ -47,6 +50,26 @@ erDiagram
         TEXT source
         INTEGER confidence
         TEXT before_snapshot_id "restore --before resolves this"
+    }
+    run {
+        TEXT intent_id PK, FK "migration 0007: one row per engram run"
+        TEXT repo_id FK
+        INTEGER started_at "child lifetime"
+        INTEGER ended_at
+        INTEGER window_start "read before the start scan"
+        INTEGER window_end "read after the end scan; NULL while running"
+        INTEGER last_seen_at "heartbeat"
+        TEXT state "running, exited, signaled, not_started, abandoned"
+        INTEGER exit_code
+        INTEGER exit_signal
+        TEXT argv0 "redacted"
+        INTEGER argc
+        TEXT cwd_rel
+        TEXT end_snapshot_id FK
+        INTEGER end_exact "0 when abandoned"
+        INTEGER changed_paths
+        TEXT agent_family "claude_code or NULL"
+        TEXT args_json "NULL unless --record-args; local only"
     }
     snapshot {
         TEXT id PK
